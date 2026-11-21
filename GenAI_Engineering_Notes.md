@@ -161,7 +161,7 @@ Pretraining (capability) → SFT (format/behaviour) → preference optimisation 
 - **GRPO** (DeepSeekMath, 2024): sample $G$ completions per prompt; $A_i=(r_i-\bar r)/\sigma_r$; PPO-clipped ratio + KL to reference (k3 estimator $\frac{\pi_{ref}}{\pi}-\log\frac{\pi_{ref}}{\pi}-1$); no value network. Variants (Dr. GRPO, DAPO) adjust normalisation, clipping and length bias.
 - Curriculum: filter prompts so groups have mixed outcomes (all-correct/all-wrong groups give zero gradient).
 - Reasoning models (e.g. DeepSeek-R1, 2025): long chain-of-thought emerges under outcome rewards; output length grows; distillation of verified traces into small models works well.
-- Evidence suggests RLVR largely sharpens pass@1 and reduces diversity; pass@k at large k may not improve or can drop — active research.
+- Evidence suggests RLVR largely sharpens pass@1 and reduces diversity; pass@k at large k may not improve or can drop relative to the base model (Yue et al., 2025; Part 8) — active research.
 
 ## 2.7 Test-time compute
 Self-consistency (majority vote), best-of-n with verifier/RM, tree search over steps, longer reasoning. Unbiased **pass@k** estimator from $n\ge k$ samples. Trade inference cost for accuracy; compare at equal compute.
@@ -181,7 +181,7 @@ Model + tools + **harness** (loop, parsing, validation, permissions, context man
 
 ## 3.2 Tools and MCP
 - Tool = name + description + JSON Schema of inputs; validate every call; return errors as tool results so the model can self-correct.
-- **MCP** (Model Context Protocol, introduced by Anthropic, Nov 2024): JSON-RPC 2.0; `initialize`, `tools/list` (name, description, `inputSchema`), `tools/call` (result content + `isError`); servers also expose resources and prompts; transports stdio / HTTP.
+- **MCP** (Model Context Protocol, introduced by Anthropic, Nov 2024; current revision **2026-07-28**, see Part 8): JSON-RPC 2.0, **stateless** — no `initialize` handshake; every request carries the protocol version and client info in `params._meta`; `server/discover` advertises versions, capabilities and identity; `tools/list` (name, description, `inputSchema`; cacheable via `ttlMs`/`cacheScope`); `tools/call` returns `content` (+ optional `structuredContent`) with `isError` for tool-execution errors, while unknown tools are JSON-RPC protocol errors; every result has `resultType`. Servers also expose resources and prompts; transports stdio / Streamable HTTP.
 - Design tools to be: few and well-described, idempotent where possible, scoped (least privilege), with informative errors, paginated outputs.
 
 ## 3.3 Safety in code, not just prompts
@@ -319,7 +319,7 @@ Activation checkpointing (recompute; ~20–40% extra on large GPU layers; saved 
 
 **Why can a distilled student beat its teacher?** Training on verified outputs gives a large, clean dataset.
 
-**What is MCP?** An open JSON-RPC protocol for discovering (`tools/list`) and calling (`tools/call`) tools/resources/prompts from servers.
+**What is MCP?** An open JSON-RPC protocol for discovering (`server/discover`, `tools/list`) and calling (`tools/call`) tools, resources and prompts on servers; since 2026-07-28 it is stateless, with the version in every request's `_meta`.
 
 **Best defence against prompt injection?** Treat tool output as data; enforce permissions/limits in code; minimise capabilities.
 
@@ -367,16 +367,26 @@ Activation checkpointing (recompute; ~20–40% extra on large GPU layers; saved 
 
 # PART 8 — DATED REVIEW LOG (FAST-MOVING TOPICS)
 
-The stable lessons above change slowly; the state of the art changes monthly. Re-check these items against primary sources before relying on them.
+The stable lessons above change slowly; the state of the art changes monthly. This log records **what was checked, against which primary source, and what changed**, so you can judge how fresh each statement is. Re-check before relying on anything here.
 
-| Topic | Status as of the last review | Primary sources to re-check | Last reviewed |
+**How to read an entry.** *Checked* lists exactly what was verified at that review (a document read, a version number looked up). *Changed* lists edits made to these notes or the notebooks as a result. Library versions are the latest releases on PyPI on the review date, looked up with `pip index versions`; they were **not** installed or tested here unless the entry says so. The versions the notebooks were actually tested with are in `requirements-lock.txt`.
+
+## Review of 2026-11-21
+
+| Topic | Primary sources | Checked | Changed |
 |---|---|---|---|
-| Flow matching / rectified flow in image models | standard training objective in several leading open image/video models (e.g. SD3 and Flux use rectified flow) | Lipman et al. 2022; Liu et al. 2022; Esser et al. 2024 (SD3 report) | 2026-11-20 |
-| Diffusion transformers | dominant denoiser backbone; MM-DiT joint text–image attention | Peebles & Xie 2023; SD3 report | 2026-11-20 |
-| Preference optimisation | DPO-family losses widely used; online/iterative variants common | Rafailov et al. 2023; TRL documentation | 2026-11-20 |
-| RL with verifiable rewards | GRPO-style methods standard for reasoning post-training; ongoing debate on what RL adds beyond sampling | Shao et al. 2024 (DeepSeekMath); DeepSeek-AI 2025 (R1); follow-up analyses | 2026-11-20 |
-| Agent tool protocols | MCP widely adopted for tool/resource discovery | modelcontextprotocol.io specification | 2026-11-20 |
-| Serving | continuous batching + paged KV cache + prefix caching are defaults; disaggregated prefill/decode in large deployments | vLLM, SGLang, TensorRT-LLM docs; DistServe/Splitwise papers | 2026-11-20 |
-| Low-precision training | bf16 standard; fp8 training on recent accelerators | framework/hardware docs | 2026-11-20 |
+| **MCP (tool protocol)** | [Specification 2026-07-28 changelog](https://modelcontextprotocol.io/specification/2026-07-28/changelog) · [Tools](https://modelcontextprotocol.io/specification/2026-07-28/server/tools) · [`server/discover`](https://modelcontextprotocol.io/specification/2026-07-28/server/discover) · [release announcement](https://blog.modelcontextprotocol.io/posts/2026-07-28/) | The current revision is **2026-07-28** (general availability, 28 July 2026). It removes the `initialize` handshake and protocol-level sessions; every request carries `io.modelcontextprotocol/protocolVersion`, `clientInfo` and `clientCapabilities` in `params._meta`; servers must implement `server/discover`; every result carries `resultType`; list results carry `ttlMs`/`cacheScope`; tool execution errors stay `isError: true` results, unknown tools are JSON-RPC errors (`-32602`); Roots, Sampling and Logging are deprecated. Python SDK `mcp` latest: 2.3.0. | Notebook 32's server and harness rewritten to the 2026-07-28 message shapes (it previously used the 2025-06-18 `initialize` handshake); §3.2 updated. |
+| **Flow matching / rectified flow** | Lipman et al. 2022, [arXiv:2210.02747](https://arxiv.org/abs/2210.02747) · Liu et al. 2022, [arXiv:2209.03003](https://arxiv.org/abs/2209.03003) · Esser et al. 2024 (SD3), [arXiv:2403.03206](https://arxiv.org/abs/2403.03206) · Black Forest Labs, FLUX.1 Kontext, [arXiv:2506.15742](https://arxiv.org/abs/2506.15742) | Paper identities and the claim that SD3 is trained with rectified flow on an MM-DiT backbone; FLUX.1 Kontext describes flow matching in latent space. `diffusers` latest: 0.43.0. | Sources linked; no content change. |
+| **Diffusion transformers** | Peebles & Xie 2023, [arXiv:2212.09748](https://arxiv.org/abs/2212.09748) | adaLN-Zero conditioning and patch-based design as described in §1.4. | Sources linked. |
+| **Preference optimisation** | Rafailov et al. 2023, [arXiv:2305.18290](https://arxiv.org/abs/2305.18290) · [TRL documentation](https://huggingface.co/docs/trl/index) | DPO loss as in §2.5; TRL provides SFT, reward-model, DPO and GRPO trainers. `trl` latest: 1.18.2; `transformers` 5.23.0; `peft` 0.22.0. | Sources and versions linked. |
+| **RL with verifiable rewards** | Shao et al. 2024 (DeepSeekMath, GRPO), [arXiv:2402.03300](https://arxiv.org/abs/2402.03300) · DeepSeek-AI 2025 (R1), [arXiv:2501.12948](https://arxiv.org/abs/2501.12948) · Yu et al. 2025 (DAPO), [arXiv:2503.14476](https://arxiv.org/abs/2503.14476) · Liu et al. 2025 (Dr. GRPO), [arXiv:2503.20783](https://arxiv.org/abs/2503.20783) · Yue et al. 2025, [arXiv:2504.13837](https://arxiv.org/abs/2504.13837) | GRPO's group-normalised advantage; DAPO and Dr. GRPO as modifications; Yue et al.'s finding that RLVR improves pass@1 but not pass@k at large k relative to the base model (the source for the "sharpening" statement in §2.6). | The §2.6 claim about pass@k now has a named source. |
+| **LLM serving** | Kwon et al. 2023 (vLLM / PagedAttention), [arXiv:2309.06180](https://arxiv.org/abs/2309.06180) · Zhong et al. 2024 (DistServe), [arXiv:2401.09670](https://arxiv.org/abs/2401.09670) | PagedAttention and prefill/decode disaggregation as described in §4.4 and §4.7. `vllm` latest: 0.34.0; `sglang` 0.5.23. | Sources and versions linked. |
+| **Distributed training libraries** | [PyTorch distributed docs](https://pytorch.org/docs/stable/distributed.html) | Versions only: `deepspeed` 0.20.0, `accelerate` 1.16.0. | Versions listed. |
+
+**Not checked at this review** (statements in these notes that still rest on the author's knowledge rather than a re-read source): fp8 training practice (§6.4), current default batching features of specific serving engines, and which current production image models use which training objective beyond those linked above.
+
+## Review of 2026-11-20
+
+First version of this log: topics and sources named without links or version numbers. Superseded by the review above.
 
 Changes to these notes are logged in `CHANGELOG.md`.

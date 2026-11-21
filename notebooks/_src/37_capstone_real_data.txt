@@ -1,7 +1,7 @@
 %%md
 # 37 · Capstone — An Independent Project on Real Data
 
-Every earlier project used data whose generating process we knew. This one doesn't. The data is the **RAND Health Insurance Experiment** (1974–1982), one of the largest randomised social experiments ever run: families were randomly assigned to health-insurance plans with different **coinsurance rates** (the share of medical bills the family pays), and their use of medical care was recorded. The extract used here (shipped with `statsmodels`, from Cameron & Trivedi's econometrics textbook) has 20,190 person-years.
+Every earlier project used data whose generating process we knew. This one doesn't. The data is the **RAND Health Insurance Experiment** (1974–1982), one of the largest randomised social experiments ever run: families were randomly assigned to health-insurance plans with different **coinsurance rates** (the share of medical bills the family pays), and their use of medical care was recorded. The extract used here (shipped with `statsmodels`, from Cameron & Trivedi's econometrics textbook) has 20,190 person-years. `statsmodels` leaves out the person identifiers, so we add them from the identical extract distributed with the R package `sampleSelection` (`data/rand_hie_ids.csv`, created by `data/fetch_rand_hie_ids.py`; see that script for provenance). Neither source contains **family** identifiers, which matters because families, not individuals, were randomised — we'll deal with that explicitly.
 
 Nobody here knows the "right" model. You'll make the decisions a real project needs, and the notebook gives one reasonable answer for each, with the reasoning, so you can compare.
 
@@ -30,27 +30,51 @@ plt.rcParams["axes.grid"] = True; plt.rcParams["grid.alpha"] = 0.3
 rng = np.random.default_rng(0)
 
 raw = sm.datasets.randhie.load_pandas().data
+ids = pd.read_csv("data/rand_hie_ids.csv")
+assert len(ids) == len(raw) and (ids.mdvis.values == raw.mdvis.values).all(), "identifier file is not aligned with the extract"
 print(raw.shape); print(sm.datasets.randhie.NOTE)
 raw.head()
 
 %%md
 ## Step 1 · Understand the data before modelling
 
-**Decision: what is a row?** The documentation says "person-years", but there's no person ID. The first five rows have *identical* features — the same person in different years (insurance plan, chronic diseases and self-rated health were measured at enrolment, so they repeat). If the same person appears in train and test, we'll overestimate how well the model generalises to *new* people (notebook 36, case 3).
+**Decision: what is a row?** Each row is a person-year, so most people appear several times (the experiment enrolled families for 3 or 5 years). If the same person appears in training and test data, we overestimate how well the model generalises to *new* people (notebook 36, case 3). We need group identifiers.
 
-Let's reconstruct approximate person IDs by grouping identical feature vectors that appear in consecutive rows.
+**Real person IDs** (`zper`) come from the identifier file. To see why it was worth finding them, first try what you'd do without them: infer "people" from runs of consecutive rows with identical enrolment features — then check that guess against the truth.
 
 %%code
 features = ["lncoins", "idp", "lpi", "fmde", "physlm", "disea", "hlthg", "hlthf", "hlthp"]
 d = raw.copy()
-new_person = (d[features].diff().abs().sum(1) > 0) | (d.index == 0)
-d["person"] = new_person.cumsum()
-sizes = d.groupby("person").size()
-print(f"{d.person.nunique():,} reconstructed people; rows per person: {sizes.value_counts().sort_index().to_dict()}")
-print(f"identical feature rows overall: {d.duplicated(features).mean():.0%} of rows duplicate another row's features")
+d["person"] = ids.zper.values
+inferred = ((d[features].diff().abs().sum(axis=1) > 0) | (d.index == 0)).cumsum()
+purity = d.groupby(inferred).person.nunique()
+pieces = pd.Series(inferred.values, index=d.index).groupby(d.person).nunique()
+print(f"real people: {d.person.nunique():,} | inferred 'people': {inferred.nunique():,}")
+print(f"inferred groups that actually mix two or more real people: {(purity > 1).mean():.1%} (covering {d[inferred.map(purity) > 1].shape[0] / len(d):.1%} of rows)")
+print(f"real people split across several inferred groups: {(pieces > 1).mean():.1%}")
+print(f"rows per real person: {d.groupby('person').size().value_counts().sort_index().to_dict()}")
 
 %%md
-Most "people" have 3 or 5 rows — the experiment enrolled families for 3 or 5 years. Some reconstructed groups may merge two real people with identical features, or split one person whose record changed; it's an approximation, and we'll say so in the write-up.
+The heuristic never splits a real person here, but about one inferred group in eleven merges two or more different people — covering a fifth of the rows — typically relatives in the same plan with identical recorded health variables. A split based on it would put some people's relatives, and occasionally people indistinguishable from them, on both sides. Without the real IDs we could not have known how good the guess was — which is the general point: **an inferred grouping can't establish that the split separates people correctly.** From here on we use the real person IDs.
+
+### Families: the unit of randomisation
+Families were assigned to plans, and family members' outcomes are correlated (shared illness, shared habits, shared doctors). Neither source has a family ID. We build an **approximate family** from people with consecutive IDs who share plan, site, family size and family income, and check it against the recorded family size. It is an approximation, so later we also use a grouping that is guaranteed to contain whole families: the **plan × site** cell (families were assigned to plans within sites, so every family lies inside one cell).
+
+%%code
+people = (d.assign(zper=ids.zper, plan=ids.plan, site=ids.site, num=ids.num, income=ids.income)
+            .groupby("person")[["plan", "site", "num", "income"]].first().sort_index())
+new_family = people.ne(people.shift()).any(axis=1)
+people["family"] = new_family.cumsum()
+fam_size = people.groupby("family").size()
+agree = (fam_size == people.groupby("family").num.first()).mean()
+d["family"] = d.person.map(people.family)
+d["cell"] = ids.plan.astype(str).values + "-" + ids.site.astype(str).values
+print(f"approximate families: {d.family.nunique():,} (mean {fam_size.mean():.2f} people) | "
+      f"size matches the recorded family size for {agree:.0%} of them")
+print(f"plan × site cells: {d.cell.nunique()} (each contains whole families)")
+
+%%md
+The approximate families agree with the recorded family size about seven times in ten, so they're a reasonable but imperfect proxy — **an illustrative grouping, not a verified one.** We'll use them for splitting (keeping likely relatives together is cautious) and report causal uncertainty under all three groupings: person, approximate family, and plan × site cell.
 
 **Look at the target.** Counts with many zeros and a long tail call for a model and metric that respect that.
 
@@ -73,17 +97,18 @@ Observations:
 ## Step 2 · Frame the prediction problem
 
 **Decisions:**
-- **Split by person** (GroupKFold / GroupShuffleSplit on the reconstructed IDs), keeping a held-out **test set of people** untouched until the end.
+- **Split by approximate family** (GroupShuffleSplit / GroupKFold). Because each approximate family is a union of whole real persons, no person is ever in both training and test data; keeping likely relatives together guards against family-level leakage too, as far as the proxy is right. A test set is kept untouched until the end.
 - **Metric**: mean **Poisson deviance** — the natural loss for counts, it rewards getting the *mean* right — plus MAE for an interpretable number. MSE would be dominated by the few people with 50+ visits.
 - **Baselines**: predict the overall mean; predict the median (which is optimal for MAE, not for deviance).
 
 %%code
 gss = GroupShuffleSplit(1, test_size=0.2, random_state=0)
-tr_idx, te_idx = next(gss.split(d, groups=d.person))
+tr_idx, te_idx = next(gss.split(d, groups=d.family))
 train, test = d.iloc[tr_idx], d.iloc[te_idx]
-Xtr, ytr, gtr = train[features], train.mdvis, train.person
+Xtr, ytr, gtr, ptr = train[features], train.mdvis, train.family, train.person
 Xte, yte = test[features], test.mdvis
-print(f"train {len(train):,} rows ({train.person.nunique():,} people) | test {len(test):,} rows ({test.person.nunique():,} people) | overlap of people: {len(set(train.person) & set(test.person))}")
+print(f"train {len(train):,} rows ({train.person.nunique():,} people) | test {len(test):,} rows ({test.person.nunique():,} people)")
+print(f"real people in both: {len(set(train.person) & set(test.person))} | approximate families in both: {len(set(train.family) & set(test.family))}")
 
 def scores(y, p, name):
     p = np.clip(p, 1e-6, None)
@@ -119,7 +144,7 @@ scores(yte, glm_sk.predict(Xte), "Poisson GLM")
 
 %%md
 ### Gradient boosting, tuned with grouped cross-validation
-We tune a couple of hyperparameters by **grouped** 5-fold CV on the training set — and, as a check, also by ordinary random CV to see how much the person-level leakage would have flattered us.
+We tune a couple of hyperparameters by 5-fold CV **grouped by approximate family** on the training set. As checks, we also run CV grouped by person only, and ordinary random CV, to see how much each kind of leakage would flatter us.
 
 %%code
 def cv_deviance(model, cv, groups=None):
@@ -129,8 +154,9 @@ for lr_ in [0.03, 0.1]:
     for leaves in [8, 31]:
         m = HistGradientBoostingRegressor(loss="poisson", learning_rate=lr_, max_leaf_nodes=leaves, max_iter=300,
                                           early_stopping=True, validation_fraction=0.15, random_state=0)
-        results.append((lr_, leaves, cv_deviance(m, GroupKFold(5), gtr), cv_deviance(m, KFold(5, shuffle=True, random_state=0))))
-res = pd.DataFrame(results, columns=["learning_rate", "max_leaf_nodes", "grouped CV deviance", "random CV deviance"])
+        results.append((lr_, leaves, cv_deviance(m, GroupKFold(5), gtr), cv_deviance(m, GroupKFold(5), ptr),
+                        cv_deviance(m, KFold(5, shuffle=True, random_state=0))))
+res = pd.DataFrame(results, columns=["learning_rate", "max_leaf_nodes", "grouped CV deviance", "by-person CV", "random CV deviance"])
 print(res.round(4).to_string(index=False))
 print(f"\nPoisson GLM, grouped CV deviance: {cv_deviance(PoissonRegressor(alpha=0, max_iter=1000), GroupKFold(5), gtr):.4f}")
 best = res.sort_values("grouped CV deviance").iloc[0]
@@ -140,7 +166,7 @@ scores(yte, gbm.predict(Xte), "gradient boosting (Poisson loss)")
 
 %%md
 Two lessons:
-- **Random CV is optimistic** by a visible margin for the more flexible models, which can memorise individual people's feature combinations, and it would have picked the most flexible (worst) configuration. Grouped CV gives the honest ranking. (The held-out test deviance comes out higher than either CV estimate: with heavy-tailed counts, one split of about 1,000 people is noisy — another reason to report uncertainty, not just a point estimate.)
+- **Random CV is optimistic** for the more flexible models, which can memorise individual people's feature combinations, and it favours the more flexible configurations. Grouping removes that particular leak: by person it is guaranteed (real IDs), by family only as far as the proxy is right — compare the two columns to see how much the family grouping changes the estimate. Grouped CV is therefore *less* optimistic, not proven unbiased. (The held-out test deviance also differs from the CV estimates: with heavy-tailed counts, a single test split of a thousand-odd people is noisy — report uncertainty, not just a point estimate.)
 - Gradient boosting beats the GLM, but **modestly**. With only nine features measured at enrolment, much of the year-to-year variation in visits is simply unpredictable (illness is random). That's a real finding: the ceiling is low, and more model complexity won't move it much. More *information* (past visits, diagnoses) would.
 
 ## Step 4 · Check calibration and slices
@@ -154,7 +180,7 @@ tab = cal.groupby("bin")[["gbm", "glm", "y"]].mean()
 plt.plot(tab.gbm, tab.y, "o-", label="gradient boosting"); plt.plot(cal.groupby(pd.qcut(cal.glm, 10, labels=False, duplicates="drop"))[["glm", "y"]].mean().values.T[0],
                                                                  cal.groupby(pd.qcut(cal.glm, 10, labels=False, duplicates="drop")).y.mean(), "s-", label="Poisson GLM")
 lim = [0, tab.y.max() * 1.1]; plt.plot(lim, lim, "k--", lw=1); plt.xlabel("mean predicted visits (decile)"); plt.ylabel("mean actual visits")
-plt.legend(fontsize=8); plt.title("Calibration on held-out people"); plt.show()
+plt.legend(fontsize=8); plt.title("Calibration on the held-out families"); plt.show()
 
 health = np.select([test.hlthp == 1, test.hlthf == 1, test.hlthg == 1], ["poor", "fair", "good"], "excellent")
 sl = pd.DataFrame({"health": health, "y": yte.values, "glm": p_glm, "gbm": p_gbm})
@@ -164,7 +190,7 @@ summary = sl.groupby("health").apply(lambda g: pd.Series({
 print(summary.round(3).loc[["excellent", "good", "fair", "poor"]].to_string())
 
 %%md
-Both models are well calibrated in the aggregate. The slice table tells a different story: both **under-predict** for people in fair and poor health (by roughly a fifth), and errors are largest for the "fair" group. These groups are small (about 7% and 2% of test rows), so their numbers are uncertain, but the direction is consistent. If the model were used for budgeting, that's exactly where an under-estimate costs the most — so it belongs in the write-up, and it suggests trying interactions or more health detail.
+Both models are well calibrated in the aggregate. The slice table tells a different story: both **under-predict** for people in fair and poor health (by about a fifth and two-fifths respectively), and errors are largest for the "poor" group. These groups are small (about 7% and 2% of test rows), so their numbers are uncertain, but the direction is consistent. If the model were used for budgeting, that's exactly where an under-estimate costs the most — so it belongs in the write-up, and it suggests trying interactions or more health detail.
 
 **A classification view.** Many decisions only need "will this person see a doctor at all this year?". Same split, same features:
 
@@ -186,38 +212,43 @@ The second line is an **assumption check**: a Poisson distribution with the righ
 **Prediction ≠ explanation.** A feature can be highly predictive without its coefficient being a causal effect (confounding, notebook 36 case 10). Here, though, the **coinsurance rate was randomly assigned**, so differences in visits between plans are caused by the plans. That is the whole reason the experiment was run.
 
 In the Poisson GLM, a coefficient $\beta$ on `lncoins` means: increasing $\ln(1 + \text{coinsurance})$ by 1 multiplies expected visits by $e^\beta$. Two practical issues:
-1. **Standard errors.** Rows of the same person (and, in the real experiment, the same *family* — randomisation was by family) are correlated, and the data are overdispersed. Naive Poisson standard errors are far too small. We use **cluster-robust** standard errors by person and a **person-level bootstrap**.
+1. **Standard errors.** Rows of the same person are correlated, members of the same family are correlated, and — most importantly — **treatment was assigned to families**, so the family is the right unit for uncertainty. The data are also overdispersed. Naive Poisson standard errors are far too small. With no true family IDs, we report **cluster-robust** standard errors under three groupings: person (too fine: ignores family correlation), approximate family (the right level, but approximate), and plan × site cell (guaranteed to contain whole families, so conservative — but with only 70 clusters the variance estimate itself is noisy). We also run a **bootstrap over approximate families**.
 2. **Which plan variables to include.** `idp`, `fmde` and `lpi` describe other features of the plans and the payments made for participating; they are part of the plan assignment, so they're legitimate controls. Health variables are measured at enrolment (before treatment), so adjusting for them is fine and improves precision.
 
 %%code
 X_all = sm.add_constant(d[features]); y_all = d.mdvis
 naive = sm.GLM(y_all, X_all, family=sm.families.Poisson()).fit()
-robust = sm.GLM(y_all, X_all, family=sm.families.Poisson()).fit(cov_type="cluster", cov_kwds={"groups": d.person})
+def clustered(groups):
+    return sm.GLM(y_all, X_all, family=sm.families.Poisson()).fit(cov_type="cluster", cov_kwds={"groups": pd.factorize(groups)[0]})
+fits = {"person": clustered(d.person), "approximate family": clustered(d.family), "plan × site cell": clustered(d.cell)}
+robust = fits["approximate family"]
 b = robust.params["lncoins"]
 print(f"lncoins coefficient {b:+.4f}  → visits × {math.exp(b):.3f} per unit of ln(1 + coinsurance%)")
-print(f"standard error: naive {naive.bse['lncoins']:.4f} | cluster-robust by person {robust.bse['lncoins']:.4f} "
-      f"({robust.bse['lncoins'] / naive.bse['lncoins']:.1f}× larger)")
+print(f"standard error, naive (independent rows): {naive.bse['lncoins']:.4f}")
+for name, f in fits.items():
+    print(f"standard error, clustered by {name:>18}: {f.bse['lncoins']:.4f} ({f.bse['lncoins'] / naive.bse['lncoins']:.1f}× naive) "
+          f"→ 95% CI [{b - 1.96 * f.bse['lncoins']:+.4f}, {b + 1.96 * f.bse['lncoins']:+.4f}]")
 mu0 = robust.predict(X_all.assign(lncoins=0, fmde=0)).mean()                     # everyone on free care (and no deductible term)
 mu95 = robust.predict(X_all.assign(lncoins=np.log(96), fmde=d.fmde.where(d.lncoins > 0, d.fmde[d.lncoins > 0].median()))).mean()
 print(f"model-implied average visits: free care {mu0:.2f} vs 95% coinsurance {mu95:.2f} ({mu95 / mu0 - 1:+.0%})")
 
-# person-level bootstrap of the coefficient
-people = d.person.unique(); by_person = {p: g for p, g in d.groupby("person")}
+# bootstrap over approximate families (resample whole families with replacement)
+families = d.family.unique(); by_family = {f: g for f, g in d.groupby("family")}
 boot = []
 for rep in range(100):
-    sample = pd.concat([by_person[p] for p in rng.choice(people, len(people))])
+    sample = pd.concat([by_family[f] for f in rng.choice(families, len(families))])
     boot.append(sm.GLM(sample.mdvis, sm.add_constant(sample[features]), family=sm.families.Poisson()).fit().params["lncoins"])
 lo, hi = np.percentile(boot, [2.5, 97.5])
-print(f"person-level bootstrap 95% CI for the lncoins coefficient: [{lo:+.4f}, {hi:+.4f}] (100 resamples)")
+print(f"family-level bootstrap 95% CI for the lncoins coefficient: [{lo:+.4f}, {hi:+.4f}] (100 resamples)")
 
 # simple, assumption-light comparison by plan
 by_plan = d.groupby((np.exp(d.lncoins) - 1).round().astype(int)).mdvis.agg(["mean", "count"])
 print("\nmean visits by assigned coinsurance plan:"); print(by_plan.round(2).to_string())
 
 %%md
-Higher cost-sharing clearly reduces doctor visits, and the plan-by-plan means for the 0–95% coinsurance plans (which need no model at all) fall steadily, telling the same story as the regression. (The 100% individual-deductible plan is a different design and sits apart.) This matches the experiment's famous headline: people on free care used substantially more outpatient care than people facing high coinsurance. The cluster-robust standard error is several times the naive one; reporting the naive one would badly overstate the certainty.
+Higher cost-sharing clearly reduces doctor visits, and the plan-by-plan means for the 0–95% coinsurance plans (which need no model at all) fall steadily, telling the same story as the regression. (The 100% individual-deductible plan is a different design and sits apart.) This matches the experiment's famous headline: people on free care used substantially more outpatient care than people facing high coinsurance. The clustered standard errors are several times the naive one, and they grow as the clusters get coarser — person, then family, then plan × site — because each coarser grouping captures more of the correlation the design induced. Reporting the naive, or even the person-level, interval would overstate the certainty. The sign and rough size of the effect are robust to every choice; the exact width of the interval depends on a family grouping we could only approximate, so the write-up should say so.
 
-**What we can't conclude from this:** whether the visits that were avoided were *necessary* ones (that needs health-outcome data); and the extract's plan variables are transformations used in Cameron & Trivedi's analysis, not the full plan design. A real analysis would also account for family-level randomisation and for attrition (people leaving the experiment). Say these things in the write-up.
+**What we can't conclude from this:** whether the visits that were avoided were *necessary* ones (that needs health-outcome data); and the extract's plan variables are transformations used in Cameron & Trivedi's analysis, not the full plan design. A definitive analysis would use the original public-use files (ICPSR study 6439), whose documentation describes the full design, would cluster on true family identifiers, and would account for attrition (people leaving the experiment). Say these things in the write-up.
 
 ### Interpretation of the predictive model is a different question
 Partial dependence of the boosting model on `lncoins` shows the predictive relationship. Because coinsurance was randomised and so is (nearly) independent of the other features, it agrees with the GLM here — on observational data, a partial-dependence plot would *not* be a causal effect.
@@ -237,19 +268,19 @@ A short model card is part of the deliverable. Fill this in from the numbers abo
 
 %%code
 card = f"""MODEL CARD — outpatient visit prediction (RAND HIE extract)
-Data: {len(d):,} person-years, ~{d.person.nunique():,} people (IDs reconstructed from repeated enrolment features — approximate).
-Split: 80/20 by person; hyperparameters tuned by 5-fold GroupKFold on the training people only.
+Data: {len(d):,} person-years, {d.person.nunique():,} people (real IDs), ~{d.family.nunique():,} approximate families (inferred, not verified).
+Split: 80/20 by approximate family (no person in both sets); hyperparameters tuned by 5-fold GroupKFold on training families only.
 Target: doctor visits per year (31% zeros, overdispersed).
 Metric: mean Poisson deviance (primary), MAE (secondary).
-Results on held-out people:
+Results on the held-out families:
   baseline (training mean): deviance {mean_poisson_deviance(yte, np.full(len(yte), ytr.mean())):.3f}, MAE {mean_absolute_error(yte, np.full(len(yte), ytr.mean())):.3f}
   Poisson GLM:              deviance {mean_poisson_deviance(yte, p_glm):.3f}, MAE {mean_absolute_error(yte, p_glm):.3f}
   gradient boosting:        deviance {mean_poisson_deviance(yte, p_gbm):.3f}, MAE {mean_absolute_error(yte, p_gbm):.3f}
 Calibration: good by decile in aggregate; under-predicts for the small fair/poor-health groups.
 Limitations: only enrolment-time features; low predictive ceiling; Poisson under-predicts zeros;
-  person IDs approximate; data from 1974–82 US — not representative of current populations or prices.
+  family grouping approximate (affects leakage control and causal uncertainty); data from 1974–82 US — not representative of current populations or prices.
 Causal finding (separate from the predictive model): with randomised plans, higher coinsurance reduces visits
-  (lncoins coefficient {b:+.3f}, person-bootstrap 95% CI [{lo:+.3f}, {hi:+.3f}]).
+  (lncoins coefficient {b:+.3f}; 95% CI [{lo:+.3f}, {hi:+.3f}] from a bootstrap over approximate families; wider if clustered by plan × site).
 Intended use: teaching. Not for decisions about individuals."""
 print(card)
 
@@ -273,11 +304,11 @@ print("(a zero-truncated count model would be more correct for the second part; 
 
 %%md
 ## Key takeaways
-- **Understand the rows first**: repeated measurements of the same people required grouped splits — and the data didn't come with IDs.
+- **Understand the rows first**: repeated measurements of the same people required grouped splits. Finding the **real** IDs beat inferring them — and showed how often the inference was wrong.
 - **Match the metric to the target** (Poisson deviance for counts) and always report **baselines**.
-- **Random CV flattered** the flexible models; grouped CV was honest.
+- **Random CV flattered** the flexible models; grouping removes the leaks you can identify — no more than that.
 - A **low predictive ceiling** is a legitimate result; more information beats more model.
-- **Prediction and causation are different questions.** Randomisation made the causal one answerable here; **cluster-robust** uncertainty was essential.
+- **Prediction and causation are different questions.** Randomisation made the causal one answerable; uncertainty must be computed at the **unit of randomisation** (families), and when that unit is only approximately known, say so and show how the answer depends on it.
 - Finish with a **model card** that states limitations plainly.
 
 **Interview track:** `ML_Interview_Notes.md` Parts 2–3 · `Probability_Statistics_Notes.md` (GLMs, bootstrap, causal inference) · `ML_System_Design_Notes.md` (framing and metrics).

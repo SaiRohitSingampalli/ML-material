@@ -279,7 +279,7 @@ evaluate(s_dit, labels_eval, "DiT, w = 3")
 show(s_dit.view(10, 40, 64)[:, :4].permute(1, 0, 2).reshape(-1, 64), "DiT samples, w = 3")
 
 %%md
-At this tiny scale the DiT is behind the MLP for the same training budget: a 64-pixel image doesn't need attention, and transformers have weaker built-in assumptions, so they need more data and compute before they pay off. The point of DiT is **scaling**: its quality improves predictably with model size and compute (measured in GFLOPs per forward pass), like language models, and the same architecture handles video by adding a time axis to the patches (Sora's "spacetime patches"). Models like Stable Diffusion 3 and Flux combine DiT-style blocks with rectified-flow training, which is exactly the combination built here.
+At this tiny scale the DiT is clearly behind the MLP for the same training budget (compare the Fréchet distances at $w = 3$ above: lower is better): a 64-pixel image doesn't need attention, and transformers have weaker built-in assumptions, so they need more data and compute before they pay off. The point of DiT is **scaling**: its quality improves predictably with model size and compute (measured in GFLOPs per forward pass), like language models, and the same architecture handles video by adding a time axis to the patches (Sora's "spacetime patches"). Models like Stable Diffusion 3 and Flux combine DiT-style blocks with rectified-flow training, which is exactly the combination built here.
 
 ## 6. Editing with a generative model
 

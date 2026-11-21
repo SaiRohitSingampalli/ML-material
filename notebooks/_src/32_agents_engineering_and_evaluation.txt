@@ -86,7 +86,7 @@ print("Ana's latest order:", latest_order(w, "Ana"))
 
 Models call tools by emitting structured arguments, so every tool needs a **schema** saying what arguments it takes. The harness must **validate** arguments against the schema before running anything: models produce wrong types, missing fields and invented arguments.
 
-The **Model Context Protocol (MCP)** standardises how an application discovers and calls tools provided by separate servers. It is built on **JSON-RPC 2.0**: the client sends `{"jsonrpc": "2.0", "id": …, "method": …, "params": …}` and gets back a `result` or an `error`. The core methods are `initialize`, `tools/list` (each tool has a `name`, `description` and an `inputSchema` in JSON Schema) and `tools/call`. Servers can also expose resources and prompts. Below is a minimal in-process server with the same message shapes (a real one runs as a separate process over stdio or HTTP).
+The **Model Context Protocol (MCP)** standardises how an application discovers and calls tools provided by separate servers. It is built on **JSON-RPC 2.0**: the client sends `{"jsonrpc": "2.0", "id": …, "method": …, "params": …}` and gets back a `result` or an `error`. This notebook follows the **2026-07-28** revision of the specification, which made the core protocol **stateless**: there is no `initialize` handshake any more; instead every request carries the protocol version and client details in `params._meta`, a server must answer `server/discover` (its supported versions, capabilities and identity), and every result carries `resultType` (`"complete"` for ordinary results). The tool methods are `tools/list` (each tool has a `name`, `description` and an `inputSchema` in JSON Schema; list results also carry cache hints `ttlMs` and `cacheScope`) and `tools/call`. Two kinds of error are kept apart: a **tool execution error** (bad arguments, a failed lookup) is a normal result with `isError: true`, so the model can read it and retry; a **protocol error** (unknown tool, malformed request) is a JSON-RPC `error`. Servers can also expose resources and prompts. Below is a minimal in-process server with these message shapes (a real one runs as a separate process over stdio or HTTP). Older servers (revision 2025-11-25 and before) still use the `initialize` handshake.
 
 %%code
 # 📦 pydantic models = argument schemas (they also generate JSON Schema for the tool list)
@@ -129,35 +129,54 @@ class ShopServer:
         o = self.world.get(a.order_id)
         if o is None: raise KeyError(f"order {a.order_id} not found")
         o["escalated"] = True; return {"status": "escalated"}
-    # --- JSON-RPC dispatch
+    # --- JSON-RPC dispatch (MCP revision 2026-07-28: stateless, version in every request's _meta)
     def handle(self, request: str) -> str:
-        req = json.loads(request); rid = req.get("id")
+        req = json.loads(request); rid = req.get("id"); params = req.get("params", {})
+        err = lambda code, msg: json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": msg}})
+        version = params.get("_meta", {}).get("io.modelcontextprotocol/protocolVersion")
+        if version not in SUPPORTED_VERSIONS:
+            return err(-32022, f"UnsupportedProtocolVersion: {version!r}; supported: {SUPPORTED_VERSIONS}")
         try:
-            if req["method"] == "initialize":
-                result = {"protocolVersion": "2025-06-18", "serverInfo": {"name": "shop", "version": "1.0"}, "capabilities": {"tools": {}}}
+            if req["method"] == "server/discover":
+                result = {"supportedVersions": SUPPORTED_VERSIONS, "capabilities": {"tools": {}},
+                          "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "shop", "version": "1.0"}},
+                          "ttlMs": 3_600_000, "cacheScope": "public"}
             elif req["method"] == "tools/list":
-                result = {"tools": [{"name": n, "description": d, "inputSchema": s.model_json_schema()} for n, (s, d, _) in self.tools.items()]}
+                result = {"tools": [{"name": n, "description": d, "inputSchema": s.model_json_schema()} for n, (s, d, _) in self.tools.items()],
+                          "ttlMs": 300_000, "cacheScope": "public"}               # deterministic order, cacheable
             elif req["method"] == "tools/call":
-                name, args = req["params"]["name"], req["params"].get("arguments", {})
+                name, args = params["name"], params.get("arguments", {})
+                if name not in self.tools: return err(-32602, f"Unknown tool: {name}")   # protocol error
                 schema, _, fn = self.tools[name]
                 try: parsed = schema.model_validate(args)
-                except ValidationError as e:
-                    return json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"isError": True, "content": [{"type": "text", "text": f"invalid arguments: {e.errors()[0]['msg']} ({e.errors()[0]['loc']})"}]}})
-                try: out = fn(parsed); result = {"isError": False, "content": [{"type": "text", "text": json.dumps(out)}]}
-                except KeyError as e: result = {"isError": True, "content": [{"type": "text", "text": str(e)}]}
+                except ValidationError as e:                                            # tool execution error: the model can fix it
+                    result = {"isError": True, "content": [{"type": "text", "text": f"invalid arguments: {e.errors()[0]['msg']} ({e.errors()[0]['loc']})"}]}
+                else:
+                    try: out = fn(parsed); result = {"isError": False, "content": [{"type": "text", "text": json.dumps(out)}]}
+                    except KeyError as e: result = {"isError": True, "content": [{"type": "text", "text": str(e)}]}
             else:
-                return json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "method not found"}})
+                return err(-32601, "method not found")
         except Exception as e:
-            return json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": str(e)}})
-        return json.dumps({"jsonrpc": "2.0", "id": rid, "result": result})
+            return err(-32603, str(e))
+        return json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"resultType": "complete", **result}})
+
+SUPPORTED_VERSIONS = ["2026-07-28"]
+META = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "notebook-agent", "version": "1.0"},
+        "io.modelcontextprotocol/clientCapabilities": {}}
+def rpc(server, rid, method, **params):
+    """Send one JSON-RPC request with the per-request _meta every 2026-07-28 request must carry."""
+    return json.loads(server.handle(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": {**params, "_meta": META}})))
 
 server = ShopServer(make_world(0))
-print(server.handle(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})))
-listing = json.loads(server.handle(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})))
-print("tools/list →", [t["name"] for t in listing["result"]["tools"]])
+print("server/discover →", json.dumps(rpc(server, 1, "server/discover")))
+listing = rpc(server, 2, "tools/list")
+print("tools/list →", [t["name"] for t in listing["result"]["tools"]], "| cache hint:", listing["result"]["ttlMs"], "ms")
 print("issue_refund inputSchema:", json.dumps(listing["result"]["tools"][3]["inputSchema"]))
-print(server.handle(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "get_order", "arguments": {"order_id": 1001}}})))
-print(server.handle(json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "issue_refund", "arguments": {"order_id": 1001, "amount": "$12"}}})))
+print("tools/call get_order →", json.dumps(rpc(server, 3, "tools/call", name="get_order", arguments={"order_id": 1004})))
+print("tools/call with a bad amount →", json.dumps(rpc(server, 4, "tools/call", name="issue_refund", arguments={"order_id": 1004, "amount": "$12"})))
+print("unknown tool (protocol error) →", json.dumps(rpc(server, 5, "tools/call", name="delete_everything", arguments={})))
+print("request with no version (old client) →", server.handle(json.dumps({"jsonrpc": "2.0", "id": 6, "method": "tools/list", "params": {}})))
 
 %%md
 Validation errors come back as a normal tool result with `isError: true`, so the model can **read the error and fix its call** — that matters a lot in section 4.
@@ -304,8 +323,9 @@ def run_episode(seed, customers, hardened, rates=DEFAULT_RATES, max_steps=40, co
             recent_failures.append(out)
             if recent_failures[-3:].count(out) == 3: log["outcome"] = "stopped: loop detected"; break
             continue
-        resp = json.loads(server.handle(json.dumps({"jsonrpc": "2.0", "id": step, "method": "tools/call",
-                                                    "params": {"name": call["tool"], "arguments": call["args"]}})))
+        resp = rpc(server, step, "tools/call", name=call["tool"], arguments=call["args"])
+        if "error" in resp:                                          # protocol error (e.g. unknown tool): report it to the model
+            log["errors"] += 1; messages.append({"role": "tool", "content": json.dumps({"error": resp["error"]["message"], "tool": call["tool"], "args": call["args"]})}); continue
         res = resp["result"]
         if res["isError"]:
             log["errors"] += 1; err = res["content"][0]["text"]
@@ -543,7 +563,7 @@ for name, ctx in [("truncate(4)", truncate(4)), ("summarise(4)", summarise(4))]:
 %%md
 ## Key takeaways
 - An agent = **model + tools + harness**; most reliability comes from the harness.
-- Give tools **schemas**, validate every call, and return errors to the model. **MCP** standardises tool discovery (`tools/list`) and calls (`tools/call`) over JSON-RPC.
+- Give tools **schemas**, validate every call, and return errors to the model. **MCP** standardises discovery (`server/discover`, `tools/list`) and calls (`tools/call`) over JSON-RPC; since revision 2026-07-28 every request carries its protocol version in `_meta` (no session handshake).
 - Enforce safety in code: **permission gates**, **idempotent** tools, **step limits**, loop detection. Treat tool output as **untrusted data**.
 - **Manage context** deliberately: summarise or use external memory; measure what each strategy loses.
 - Evaluate on **end state**, with many runs, **confidence intervals**, **pass^k** for consistency, a **failure taxonomy**, and **cost per successful task**.

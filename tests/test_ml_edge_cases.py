@@ -45,6 +45,23 @@ def test_r2_constant_target_follows_sklearn(module, y, p):
     assert module.r2_score(y, p) == pytest.approx(skm.r2_score(y, p))
 
 
+@pytest.mark.parametrize("module", [M, M2])
+def test_r2_small_scale_target_is_not_treated_as_constant(module):
+    y, p = [1e-7, 2e-7, 3e-7], [0.0, 0.0, 0.0]                # reported bug: returned 1.0
+    assert module.r2_score(y, p) == pytest.approx(skm.r2_score(y, p)) == pytest.approx(-6.0)
+
+
+@pytest.mark.parametrize("module", [M, M2])
+@pytest.mark.parametrize("scale", [1e-12, 1e-7, 1e-3, 1.0, 1e3, 1e9])
+@pytest.mark.parametrize("y, p", [([1, 2, 3], [0, 0, 0]), ([1, 2, 3, 4], [1.1, 1.9, 3.2, 3.7]),
+                                  ([5, 5, 5], [5, 5, 5]), ([5, 5, 5], [4, 5, 6])])
+def test_r2_is_scale_invariant(module, scale, y, p):
+    """Rescaling targets and predictions together must not change R^2 (and must match scikit-learn)."""
+    ys, ps = [v * scale for v in y], [v * scale for v in p]
+    assert module.r2_score(ys, ps) == pytest.approx(module.r2_score(y, p), rel=1e-9, abs=1e-12)
+    assert module.r2_score(ys, ps) == pytest.approx(skm.r2_score(ys, ps), rel=1e-9, abs=1e-12)
+
+
 def test_precision_recall_f1_with_no_predicted_positives():
     p, r, f = M.precision_recall_f1([1, 0, 1], [0, 0, 0])
     assert (p, r, f) == (0.0, 0.0, 0.0)

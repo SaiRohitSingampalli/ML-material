@@ -336,8 +336,11 @@ def r2_score(y, p):
     m = sum(y) / len(y)
     ss_res = sum((a - b) ** 2 for a, b in zip(y, p))
     ss_tot = sum((a - m) ** 2 for a in y)
-    if ss_tot < EPS:                   # constant target: R^2 is undefined.
-        return 1.0 if ss_res < EPS else 0.0   # scikit-learn's convention
+    # Constant target: R^2 is undefined; follow scikit-learn (1.0 if perfect, else 0.0).
+    # Test constancy exactly, not with an absolute tolerance: an absolute EPS would call
+    # small-scale targets such as [1e-7, 2e-7, 3e-7] "constant" and break scale invariance.
+    if all(a == y[0] for a in y):
+        return 1.0 if all(a == b for a, b in zip(y, p)) else 0.0
     return 1 - ss_res / ss_tot
 
 
