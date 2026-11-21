@@ -1,0 +1,546 @@
+%%md
+# 28 · Classical AI II — Constraints, Logic and Planning
+
+Notebook 27 searched through states one at a time. Many problems have more structure than that: a timetable is a set of variables that must not clash; a diagnosis follows from rules; a robot's task is a sequence of actions with preconditions and effects. This notebook covers the three classical tools for such problems. Each one turns knowledge into a form a general-purpose algorithm can exploit.
+
+**What you'll learn**
+1. **Constraint satisfaction problems (CSPs)**: backtracking, the **MRV/LCV** heuristics, **forward checking** and **AC-3** — solving map colouring and Sudoku
+2. **Propositional logic**: models, entailment by truth tables, **CNF** and **resolution**
+3. A **DPLL SAT solver** from scratch, checked against SymPy, and SAT as a universal encoding
+4. **Horn clauses** with forward and backward chaining
+5. **First-order logic**: unification and a tiny Prolog
+6. **Automated planning** with STRIPS: forward search and the **ignore-delete-lists** heuristic in blocks world
+7. Where these ideas live today, including LLM tool use and agents (notebook 32)
+
+Prerequisites: notebook 27 (search).
+
+%%code
+import itertools, math, random, time
+from collections import deque, defaultdict
+import numpy as np
+import matplotlib.pyplot as plt
+import networkx as nx
+plt.rcParams["figure.figsize"] = (5.5, 3.6)
+random.seed(0)
+
+%%md
+## 1. Constraint satisfaction problems
+
+A **CSP** has **variables**, each with a **domain** of allowed values, and **constraints** that restrict combinations of values. A solution assigns every variable a value satisfying every constraint. Examples: timetabling, register allocation in compilers, configuring products, Sudoku.
+
+The classic first example: colour the map of Australia with three colours so that no two neighbouring states share a colour.
+
+**Backtracking search** assigns variables one at a time and backs up as soon as a constraint is violated. Three improvements make it fast:
+- **MRV** (minimum remaining values): next, assign the variable with the *fewest* legal values left ("fail first").
+- **LCV** (least constraining value): try first the value that rules out the fewest options for neighbours.
+- **Inference**: after each assignment, remove now-impossible values from other domains. **Forward checking** prunes the neighbours' domains; **arc consistency (AC-3)** propagates further.
+
+%%code
+AUS = {"WA": ["NT", "SA"], "NT": ["WA", "SA", "Q"], "SA": ["WA", "NT", "Q", "NSW", "V"],
+       "Q": ["NT", "SA", "NSW"], "NSW": ["Q", "SA", "V"], "V": ["SA", "NSW"], "T": []}
+
+# 🐍 a general backtracking CSP solver over binary "not equal"-style constraints
+class CSP:
+    def __init__(self, domains, neighbours, ok):
+        self.domains, self.neighbours, self.ok = domains, neighbours, ok      # ok(X, x, Y, y) → bool
+        self.nodes = 0
+
+    def consistent(self, var, val, assignment):
+        return all(self.ok(var, val, n, assignment[n]) for n in self.neighbours[var] if n in assignment)
+
+    def solve(self, mrv=True, lcv=True, inference="forward", max_nodes=None):
+        self.nodes, self.max_nodes = 0, max_nodes
+        return self._backtrack({}, {v: list(d) for v, d in self.domains.items()}, mrv, lcv, inference)
+
+    def _backtrack(self, assignment, domains, mrv, lcv, inference):
+        if len(assignment) == len(self.domains): return assignment
+        unassigned = [v for v in self.domains if v not in assignment]
+        var = min(unassigned, key=lambda v: (len(domains[v]), -len(self.neighbours[v]))) if mrv else unassigned[0]
+        values = domains[var]
+        if lcv:
+            values = sorted(values, key=lambda x: sum(not self.ok(var, x, n, y) for n in self.neighbours[var]
+                                                     if n not in assignment for y in domains[n]))
+        for val in values:
+            self.nodes += 1
+            if self.max_nodes and self.nodes > self.max_nodes: raise TimeoutError("node budget exhausted")
+            if not self.consistent(var, val, assignment): continue
+            new_domains = {v: list(d) for v, d in domains.items()}; new_domains[var] = [val]
+            if inference == "forward":
+                for n in self.neighbours[var]:
+                    if n not in assignment:
+                        new_domains[n] = [y for y in new_domains[n] if self.ok(var, val, n, y)]
+                if any(not new_domains[n] for n in self.neighbours[var] if n not in assignment): continue
+            elif inference == "ac3":
+                if not self.ac3(new_domains, [(n, var) for n in self.neighbours[var] if n not in assignment]): continue
+            result = self._backtrack({**assignment, var: val}, new_domains, mrv, lcv, inference)
+            if result: return result
+        return None
+
+    def ac3(self, domains, queue=None):
+        """Make every arc X→Y consistent: each value of X has some supporting value in Y."""
+        queue = deque(queue if queue is not None else [(x, y) for x in self.domains for y in self.neighbours[x]])
+        while queue:
+            x, y = queue.popleft()
+            revised = [vx for vx in domains[x] if any(self.ok(x, vx, y, vy) for vy in domains[y])]
+            if len(revised) < len(domains[x]):
+                domains[x] = revised
+                if not revised: return False
+                queue.extend((z, x) for z in self.neighbours[x] if z != y)
+        return True
+
+different = lambda X, x, Y, y: x != y
+csp = CSP({s: ["red", "green", "blue"] for s in AUS}, AUS, different)
+sol = csp.solve()
+print("colouring:", sol, f"(nodes tried: {csp.nodes})")
+print("valid:", all(sol[a] != sol[b] for a in AUS for b in AUS[a]))
+# 📦 networkx greedy colouring for comparison (heuristic: may use more colours than necessary)
+print("networkx greedy colouring uses", len(set(nx.greedy_color(nx.Graph(AUS), strategy="largest_first").values())), "colours")
+
+%%md
+### Sudoku: where inference does most of the work
+Sudoku is a CSP with 81 variables, domains {1..9}, and "all different" constraints on every row, column and 3×3 box. Each cell has 20 neighbours. Let's compare the solver settings on a hard puzzle.
+
+%%code
+PUZZLE = ("4.....8.5" ".3......." "...7....." ".2.....6." "....8.4.." "....1...." "...6.3.7." "5..2....." "1.4......")
+cells = [(r, c) for r in range(9) for c in range(9)]
+peers = {cell: [p for p in cells if p != cell and (p[0] == cell[0] or p[1] == cell[1] or (p[0] // 3, p[1] // 3) == (cell[0] // 3, cell[1] // 3))]
+         for cell in cells}
+def sudoku_csp(puzzle):
+    doms = {cell: ([int(puzzle[cell[0] * 9 + cell[1]])] if puzzle[cell[0] * 9 + cell[1]] != "." else list(range(1, 10))) for cell in cells}
+    return CSP(doms, peers, different)
+
+def show(sol):
+    return "\n".join(" ".join(str(sol[(r, c)]) for c in range(9)) for r in range(9))
+
+for settings in [dict(mrv=False, lcv=False, inference=None), dict(mrv=True, lcv=False, inference=None),
+                 dict(mrv=True, lcv=False, inference="forward"), dict(mrv=True, lcv=False, inference="ac3")]:
+    s = sudoku_csp(PUZZLE); t0 = time.perf_counter()
+    try:
+        sol = s.solve(**settings, max_nodes=200_000)
+        print(f"{str(settings):>58}: {s.nodes:>7,} values tried, {time.perf_counter() - t0:.2f} s")
+    except TimeoutError:
+        print(f"{str(settings):>58}: gave up after 200,000 values tried ({time.perf_counter() - t0:.1f} s)")
+valid = all(sol[a] != sol[b] for a in cells for b in peers[a])
+print("solution valid:", valid); print(show(sol))
+
+%%md
+Without inference, plain backtracking gives up after 200,000 tries even with MRV (run to completion, MRV alone needed about 88 million tries and almost five minutes). With forward checking, the solver needs only about 500. AC-3 does the most work per node but needs the fewest nodes. Easy newspaper Sudokus are solved by AC-3 alone, with no search at all — the "logical deductions" a human makes are exactly constraint propagation.
+
+### 🔢 NumPy: Sudoku candidates as a boolean tensor
+A vectorised representation is handy for propagation: `cand[r, c, d]` is True if digit d+1 is still possible in cell (r, c). Placing a digit clears it from the row, column and box in three slicing operations.
+
+%%code
+def candidates_numpy(puzzle):
+    cand = np.ones((9, 9, 9), bool)
+    for i, ch in enumerate(puzzle):
+        if ch != ".":
+            r, c, d = i // 9, i % 9, int(ch) - 1
+            cand[r, :, d] = False; cand[:, c, d] = False
+            cand[r // 3 * 3:r // 3 * 3 + 3, c // 3 * 3:c // 3 * 3 + 3, d] = False
+            cand[r, c, :] = False; cand[r, c, d] = True
+    return cand
+def propagate_singles(cand):
+    """Repeatedly place 'naked singles': cells with exactly one candidate."""
+    placed = set()
+    while True:
+        singles = [(r, c) for r, c in zip(*np.where(cand.sum(2) == 1)) if (r, c) not in placed]
+        if not singles: return cand
+        for r, c in singles:
+            d = cand[r, c].argmax(); placed.add((r, c))
+            mask = cand[r, c].copy()
+            cand[r, :, d] = False; cand[:, c, d] = False; cand[r // 3 * 3:r // 3 * 3 + 3, c // 3 * 3:c // 3 * 3 + 3, d] = False
+            cand[r, c] = mask
+EASY = "..3.2.6..9..3.5..1..18.64....81.29..7.......8..67.82....26.95..8..2.3..9..5.1.3.."
+c_easy = propagate_singles(candidates_numpy(EASY)); c_hard = propagate_singles(candidates_numpy(PUZZLE))
+print(f"easy puzzle: {np.sum(c_easy.sum(2) == 1)}/81 cells solved by propagation alone")
+print(f"hard puzzle: {np.sum(c_hard.sum(2) == 1)}/81 cells solved by propagation alone → search is needed")
+
+%%md
+## 2. Propositional logic
+
+Logic lets an agent store **facts** and derive new ones with guaranteed correctness.
+- **Sentences** are built from symbols (P, Q, …) with ¬ (not), ∧ (and), ∨ (or), ⇒ (implies), ⇔ (iff).
+- A **model** assigns True/False to every symbol.
+- A knowledge base KB **entails** α (written KB ⊨ α) if α is true in **every** model where KB is true.
+
+The simplest correct inference algorithm, **model checking**, enumerates all $2^n$ models. Example, from a cave with pits: "a square is breezy iff a neighbouring square has a pit". We feel no breeze at [1,1] but a breeze at [2,1].
+
+%%code
+# 🐍 sentences as nested tuples: ("not", A), ("and", A, B), ("or", A, B), ("implies", A, B), ("iff", A, B), or a symbol string
+def evaluate(s, model):
+    if isinstance(s, str): return model[s]
+    op, *args = s
+    if op == "not": return not evaluate(args[0], model)
+    a, b = (evaluate(x, model) for x in args)
+    return {"and": a and b, "or": a or b, "implies": (not a) or b, "iff": a == b}[op]
+
+def symbols(s): return {s} if isinstance(s, str) else set().union(*(symbols(a) for a in s[1:]))
+
+def entails(kb, alpha):
+    syms = sorted(symbols(kb) | symbols(alpha)); checked = 0
+    for vals in itertools.product([True, False], repeat=len(syms)):
+        m = dict(zip(syms, vals)); checked += 1
+        if evaluate(kb, m) and not evaluate(alpha, m): return False, checked
+    return True, checked
+
+def AND(*xs):
+    out = xs[0]
+    for x in xs[1:]: out = ("and", out, x)
+    return out
+def OR(*xs):
+    out = xs[0]
+    for x in xs[1:]: out = ("or", out, x)
+    return out
+
+KB = AND(("not", "B11"), "B21",
+         ("iff", "B11", OR("P12", "P21")),
+         ("iff", "B21", OR("P11", "P22", "P31")),
+         ("not", "P11"))
+for q in ["P12", ("not", "P12"), ("not", "P21"), "P22", OR("P22", "P31")]:
+    ok, n = entails(KB, q)
+    print(f"KB ⊨ {q}?  {ok}   ({n} models checked)")
+
+%%md
+No breeze at [1,1] proves that [1,2] and [2,1] are safe. The breeze at [2,1] proves there's a pit in [2,2] *or* [3,1], but not which one. Logic says exactly what is known and nothing more, which is its main strength and also its main weakness: it has no notion of "probably". (Notebook 24's graphical models add probabilities.)
+
+### CNF and resolution
+Model checking is exponential. **Resolution** is an inference rule that works on sentences in **conjunctive normal form** (CNF: an AND of clauses, each an OR of literals):
+$$ \frac{A \lor x \qquad B \lor \lnot x}{A \lor B} $$
+To prove KB ⊨ α, add ¬α to KB and resolve until the **empty clause** (a contradiction) appears. Resolution is **complete** for propositional logic: if the entailment holds, this procedure will find the contradiction.
+
+%%code
+# 🐍 clauses as frozensets of literals; a literal is "P" or "~P"
+def neg(l): return l[1:] if l.startswith("~") else "~" + l
+
+def to_cnf(s):
+    """Return a list of clauses (frozensets). Steps: remove ⇔ and ⇒, push ¬ inwards, distribute ∨ over ∧."""
+    def elim(s):
+        if isinstance(s, str): return s
+        op, *a = s; a = [elim(x) for x in a]
+        if op == "iff": return ("and", ("or", ("not", a[0]), a[1]), ("or", ("not", a[1]), a[0]))
+        if op == "implies": return ("or", ("not", a[0]), a[1])
+        return (op, *a)
+    def push_not(s):
+        if isinstance(s, str): return s
+        op, *a = s
+        if op == "not":
+            x = a[0]
+            if isinstance(x, str): return s
+            if x[0] == "not": return push_not(x[1])
+            if x[0] == "and": return ("or", push_not(("not", x[1])), push_not(("not", x[2])))
+            if x[0] == "or": return ("and", push_not(("not", x[1])), push_not(("not", x[2])))
+        return (op, *[push_not(x) for x in a])
+    def clauses(s):
+        if isinstance(s, str): return [frozenset([s])]
+        if s[0] == "not": return [frozenset(["~" + s[1]])]
+        if s[0] == "and": return clauses(s[1]) + clauses(s[2])
+        left, right = clauses(s[1]), clauses(s[2])                                  # "or": distribute
+        return [a | b for a in left for b in right]
+    return [c for c in clauses(push_not(elim(s))) if not any(neg(l) in c for l in c)]  # drop tautologies
+
+def resolution_entails(kb, alpha):
+    cl = set(to_cnf(AND(kb, ("not", alpha)))); steps = 0
+    while True:
+        new = set()
+        for a, b in itertools.combinations(cl, 2):
+            for l in a:
+                if neg(l) in b:
+                    r = (a - {l}) | (b - {neg(l)}); steps += 1
+                    if not r: return True, steps
+                    if not any(neg(x) in r for x in r): new.add(frozenset(r))
+        if new <= cl: return False, steps
+        cl |= new
+
+print("CNF of KB:", sorted(sorted(c) for c in to_cnf(KB)))
+for q in ["P12", ("not", "P12"), OR("P22", "P31")]:
+    print(f"resolution: KB ⊨ {q}? {resolution_entails(KB, q)}")
+
+%%md
+## 3. SAT solving with DPLL
+
+**Satisfiability** (SAT) asks whether *some* model makes a CNF formula true. Entailment reduces to it (KB ⊨ α iff KB ∧ ¬α is unsatisfiable), and so do scheduling, hardware verification, planning and many puzzles. SAT is NP-complete, yet modern solvers handle formulas with millions of variables.
+
+**DPLL** (Davis–Putnam–Logemann–Loveland) is backtracking with two key simplifications:
+- **unit propagation**: a clause with one remaining literal forces that literal's value;
+- **pure literals**: a symbol that appears with only one sign can be set to satisfy it.
+
+Modern **CDCL** solvers add clause learning from conflicts, restarts and clever data structures, but DPLL is the core.
+
+%%code
+# 🐍 DPLL
+def dpll(clauses, assignment=None, stats=None):
+    assignment = dict(assignment or {}); stats = stats if stats is not None else {"decisions": 0}
+    clauses = [set(c) for c in clauses]
+    while True:                                                                    # simplify with the current assignment
+        new = []
+        for c in clauses:
+            if any(assignment.get(l.lstrip("~")) == (not l.startswith("~")) for l in c): continue   # clause satisfied
+            rest = {l for l in c if l.lstrip("~") not in assignment}
+            if not rest: return None                                               # clause falsified: conflict
+            new.append(rest)
+        clauses = new
+        if not clauses: return assignment
+        unit = next((c for c in clauses if len(c) == 1), None)
+        if unit:
+            l = next(iter(unit)); assignment[l.lstrip("~")] = not l.startswith("~"); continue
+        lits = {l for c in clauses for l in c}
+        pure = next((l for l in lits if neg(l) not in lits), None)
+        if pure:
+            assignment[pure.lstrip("~")] = not pure.startswith("~"); continue
+        break
+    var = max(((l.lstrip("~")) for c in clauses for l in c), key=lambda v: sum(v == l.lstrip("~") for c in clauses for l in c))
+    for val in (True, False):
+        stats["decisions"] += 1
+        res = dpll(clauses, {**assignment, var: val}, stats)
+        if res is not None: return res
+    return None
+
+# Encode N-queens as SAT: variable Q_r_c = queen at (r, c)
+def queens_cnf(n):
+    v = lambda r, c: f"Q{r}_{c}"; cl = []
+    for r in range(n): cl.append({v(r, c) for c in range(n)})                       # each row has a queen
+    for (r1, c1), (r2, c2) in itertools.combinations([(r, c) for r in range(n) for c in range(n)], 2):
+        if r1 == r2 or c1 == c2 or abs(r1 - r2) == abs(c1 - c2):
+            cl.append({"~" + v(r1, c1), "~" + v(r2, c2)})                            # no two queens attack each other
+    return cl
+for n in [4, 8, 10]:
+    cnf = queens_cnf(n); stats = {"decisions": 0}; t0 = time.perf_counter(); model = dpll(cnf, stats=stats)
+    queens = sorted(k for k, val in model.items() if val and k.startswith("Q"))
+    print(f"{n}-queens: {len(cnf):,} clauses over {n * n} variables → {len(queens)} queens placed, "
+          f"{stats['decisions']} decisions, {time.perf_counter() - t0:.2f} s")
+print("3-queens satisfiable?", dpll(queens_cnf(3)) is not None)
+
+# 📦 SymPy's SAT solver as a check
+from sympy import symbols as sp_symbols
+from sympy.logic.boolalg import Or, And, Not
+from sympy.logic.inference import satisfiable
+def to_sympy(cnf):
+    names = sorted({l.lstrip("~") for c in cnf for l in c}); S = dict(zip(names, sp_symbols(names)))
+    return And(*[Or(*[Not(S[l[1:]]) if l.startswith("~") else S[l] for l in c]) for c in cnf])
+for n in [3, 4, 6]:
+    print(f"{n}-queens: our DPLL {'SAT' if dpll(queens_cnf(n)) else 'UNSAT'}, SymPy {'SAT' if satisfiable(to_sympy(queens_cnf(n))) else 'UNSAT'}")
+
+%%md
+## 4. Horn clauses: fast inference with rules
+
+A **Horn clause** has at most one positive literal; equivalently, it is a rule $p_1 \land \dots \land p_k \Rightarrow q$ or a fact. Restricting to Horn clauses gives up some expressiveness but makes inference **linear time**:
+- **Forward chaining** (data-driven): start from known facts, fire every rule whose premises are all known, repeat until nothing new appears. Used in production-rule and business-rule systems.
+- **Backward chaining** (goal-driven): to prove q, find a rule concluding q and recursively prove its premises. Used by Prolog, and efficient when you only care about one question.
+
+%%code
+RULES = [  # (premises, conclusion)
+    (["fever", "cough"], "flu_suspected"),
+    (["flu_suspected", "positive_test"], "flu"),
+    (["flu"], "rest_advised"),
+    (["rash", "fever"], "measles_suspected"),
+    (["flu", "high_risk"], "antivirals_advised"),
+]
+FACTS = {"fever", "cough", "positive_test", "high_risk"}
+
+def forward_chain(rules, facts):
+    known, order = set(facts), []
+    count = {i: len(p) for i, (p, _) in enumerate(rules)}              # premises not yet known, per rule
+    agenda = deque(facts)
+    while agenda:
+        f = agenda.popleft()
+        for i, (prem, concl) in enumerate(rules):
+            if f in prem:
+                count[i] -= 1
+                if count[i] == 0 and concl not in known:
+                    known.add(concl); order.append(concl); agenda.append(concl)
+    return known, order
+
+def backward_chain(goal, rules, facts, depth=0, trace=None):
+    trace = trace if trace is not None else []
+    trace.append("  " * depth + f"prove {goal}?")
+    if goal in facts: trace.append("  " * depth + "  ✓ known fact"); return True, trace
+    for prem, concl in rules:
+        if concl == goal and all(backward_chain(p, rules, facts, depth + 1, trace)[0] for p in prem):
+            trace.append("  " * depth + f"  ✓ by rule {' ∧ '.join(prem)} ⇒ {concl}"); return True, trace
+    trace.append("  " * depth + "  ✗"); return False, trace
+
+known, order = forward_chain(RULES, FACTS)
+print("forward chaining derives, in order:", order)
+ok, trace = backward_chain("antivirals_advised", RULES, FACTS)
+print("\nbackward chaining for 'antivirals_advised':"); print("\n".join(trace))
+
+%%md
+Rule systems like this are transparent — every conclusion has a proof — which is why they survive in regulated domains (credit decisions, medical guidelines) even when an ML model does the scoring.
+
+## 5. First-order logic, unification and a tiny Prolog
+
+Propositional logic needs a separate symbol for every fact ("Tom_is_parent_of_Bob"). **First-order logic** adds **objects**, **relations** and **variables** with quantifiers (∀, ∃), so one rule covers everything:
+$$ \forall x, y, z:\ \text{parent}(x, y) \land \text{ancestor}(y, z) \Rightarrow \text{ancestor}(x, z). $$
+Inference needs **unification**: finding a substitution that makes two expressions identical. `parent(X, bob)` unifies with `parent(tom, bob)` under {X: tom}. Combined with backward chaining, that's the core of Prolog.
+
+%%code
+def is_var(t): return isinstance(t, str) and t[0].isupper()
+
+def walk(t, s):
+    while is_var(t) and t in s: t = s[t]
+    return t
+
+def unify(a, b, s):
+    """Return an extended substitution making a and b equal, or None."""
+    if s is None: return None
+    a, b = walk(a, s), walk(b, s)
+    if a == b: return s
+    if is_var(a): return {**s, a: b}
+    if is_var(b): return {**s, b: a}
+    if isinstance(a, tuple) and isinstance(b, tuple) and len(a) == len(b):
+        for x, y in zip(a, b): s = unify(x, y, s)
+        return s
+    return None
+
+PROGRAM = [
+    (("parent", "tom", "bob"), []), (("parent", "tom", "liz"), []), (("parent", "bob", "ann"), []),
+    (("parent", "bob", "pat"), []), (("parent", "pat", "jim"), []),
+    (("ancestor", "X", "Y"), [("parent", "X", "Y")]),
+    (("ancestor", "X", "Z"), [("parent", "X", "Y"), ("ancestor", "Y", "Z")]),
+]
+fresh = itertools.count()
+def rename(term, mapping):
+    if is_var(term): return mapping.setdefault(term, f"{term}_{next(fresh)}")
+    if isinstance(term, tuple): return tuple(rename(t, mapping) for t in term)
+    return term
+
+def solve(goals, s):
+    """Yield every substitution that proves all goals (depth-first, like Prolog)."""
+    if not goals: yield s; return
+    first, rest = goals[0], goals[1:]
+    for head, body in PROGRAM:
+        m = {}; head_r, body_r = rename(head, m), [rename(b, m) for b in body]
+        s2 = unify(first, head_r, s)
+        if s2 is not None: yield from solve(body_r + rest, s2)
+
+def resolve(t, s):
+    t = walk(t, s)
+    return tuple(resolve(x, s) for x in t) if isinstance(t, tuple) else t
+
+print("unify(parent(X, bob), parent(tom, Y)) =", unify(("parent", "X", "bob"), ("parent", "tom", "Y"), {}))
+print("tom's descendants:", sorted({resolve("Who", s) for s in solve([("ancestor", "tom", "Who")], {})}))
+print("jim's ancestors:  ", sorted({resolve("Who", s) for s in solve([("ancestor", "Who", "jim")], {})}))
+print("is liz an ancestor of jim?", any(True for _ in solve([("ancestor", "liz", "jim")], {})))
+
+%%md
+Full first-order inference is only *semi-decidable*: if something is entailed, a complete procedure will eventually prove it, but if it isn't, the search may never end. Description logics (behind knowledge graphs and the semantic web) and Datalog (behind many database query engines and static-analysis tools) are decidable fragments chosen for exactly that reason.
+
+## 6. Automated planning
+
+A **planning** problem describes actions by their **preconditions** and **effects** instead of hard-coding a transition function. In the classic **STRIPS** representation:
+- a state is a set of true facts,
+- an action has a set of **preconditions**, an **add list** and a **delete list**,
+- applying it: $s' = (s \setminus \text{del}) \cup \text{add}$.
+
+Because actions are described *declaratively*, one domain-independent planner works for logistics, robotics, or games. **PDDL** is the standard language for writing such domains.
+
+**Blocks world**: blocks on a table; a robot hand can pick up a clear block and put it on the table or on another clear block.
+
+%%code
+from typing import NamedTuple
+class Action(NamedTuple):
+    name: str; pre: frozenset; add: frozenset; delete: frozenset
+
+def blocks_actions(blocks):
+    acts = []
+    for b in blocks:
+        acts.append(Action(f"pickup({b})", frozenset({f"clear({b})", f"ontable({b})", "handempty"}),
+                           frozenset({f"holding({b})"}), frozenset({f"clear({b})", f"ontable({b})", "handempty"})))
+        acts.append(Action(f"putdown({b})", frozenset({f"holding({b})"}),
+                           frozenset({f"clear({b})", f"ontable({b})", "handempty"}), frozenset({f"holding({b})"})))
+        for c in blocks:
+            if b != c:
+                acts.append(Action(f"unstack({b},{c})", frozenset({f"on({b},{c})", f"clear({b})", "handempty"}),
+                                   frozenset({f"holding({b})", f"clear({c})"}), frozenset({f"on({b},{c})", f"clear({b})", "handempty"})))
+                acts.append(Action(f"stack({b},{c})", frozenset({f"holding({b})", f"clear({c})"}),
+                                   frozenset({f"on({b},{c})", f"clear({b})", "handempty"}), frozenset({f"holding({b})", f"clear({c})"})))
+    return acts
+
+def h_ignore_deletes(state, goal, actions):
+    """Relaxed-plan heuristic (h_add): cost of each fact if delete lists are ignored, summed over goal facts."""
+    cost = {f: 0 for f in state}; changed = True
+    while changed:
+        changed = False
+        for a in actions:
+            if all(p in cost for p in a.pre):
+                c = 1 + sum(cost[p] for p in a.pre)
+                for f in a.add:
+                    if c < cost.get(f, math.inf): cost[f] = c; changed = True
+    return sum(cost.get(g, math.inf) for g in goal)
+
+def plan(init, goal, actions, heuristic=None, weight=1.0):
+    counter = itertools.count(); start = frozenset(init)
+    h0 = heuristic(start, goal, actions) if heuristic else 0
+    frontier = [(h0, next(counter), 0, start, [])]; seen = {start: 0}; expanded = 0
+    import heapq
+    while frontier:
+        _, _, g, s, path = heapq.heappop(frontier); expanded += 1
+        if goal <= s: return path, expanded
+        for a in actions:
+            if a.pre <= s:
+                s2 = (s - a.delete) | a.add
+                if s2 not in seen or g + 1 < seen[s2]:
+                    seen[s2] = g + 1; h = heuristic(s2, goal, actions) if heuristic else 0
+                    heapq.heappush(frontier, (g + 1 + weight * h, next(counter), g + 1, s2, path + [a.name]))
+    return None, expanded
+
+def tower(order):                         # order bottom → top
+    facts = {f"ontable({order[0]})", f"clear({order[-1]})", "handempty"}
+    facts |= {f"on({a},{b})" for b, a in zip(order, order[1:])}
+    return facts
+
+for blocks in [list("ABC"), list("ABCDE"), list("ABCDEF")]:
+    acts = blocks_actions(blocks)
+    init = tower(blocks); goal = frozenset(f"on({a},{b})" for b, a in zip(blocks[::-1], blocks[::-1][1:]))   # reverse the tower
+    p_bfs, e_bfs = plan(init, goal, acts)
+    p_h, e_h = plan(init, goal, acts, h_ignore_deletes, weight=1.0)
+    print(f"{len(blocks)} blocks, reverse the tower: uniform-cost {len(p_bfs)} steps / {e_bfs:,} expanded | "
+          f"with relaxed-plan heuristic {len(p_h)} steps / {e_h:,} expanded")
+print("plan:", " → ".join(p_h))
+
+%%md
+The **ignore-delete-lists** heuristic solves a relaxed problem in which facts, once true, stay true forever. It is cheap to compute, domain-independent, and highly informative, and it is the basis of the FF planner and most of its successors. (The additive version used here can overestimate, so the plans are not guaranteed optimal; the max version, $h_{max}$, is admissible but weaker.)
+
+### Where classical AI lives today
+- **Planning** runs logistics, space missions (NASA's Remote Agent), and game AI; **hierarchical task networks** decompose goals into sub-goals.
+- **SAT/SMT solvers** verify hardware, software and smart contracts, and solve scheduling problems.
+- **Constraint solvers** schedule airlines, sports leagues and factories (e.g. OR-Tools, MiniZinc).
+- **LLM agents** (notebook 32) face the same problems — choosing actions with preconditions, checking plans, knowing when a goal is reached. A common robust design lets the LLM *translate* a request into a formal problem (PDDL, SQL, constraints) and lets a classical solver *solve* it, because solvers are correct by construction and LLMs are not.
+
+## Pitfalls
+- **Choosing variable order by hand.** MRV almost always beats a fixed order; let the solver choose.
+- **Forgetting that logic is monotonic.** Adding facts never removes conclusions, so classical logic can't express defaults ("birds fly… except penguins") without extensions.
+- **Exponential CNF conversion.** Distributing ∨ over ∧ can blow up; real systems use the Tseitin transformation, which adds variables to stay linear.
+- **Infinite loops in backward chaining** with left-recursive rules (`ancestor(X,Z) :- ancestor(X,Y), parent(Y,Z)` loops forever in Prolog). Order goals carefully or use tabling.
+- **Assuming a planner's heuristic is admissible.** Most fast ones aren't; their plans are good, not optimal.
+
+## Exercises
+
+**1.** Is the map of Australia 2-colourable? Check with the CSP solver.
+
+**2.** Use DPLL to show that "P ⇒ Q, Q ⇒ R" entails "P ⇒ R" (check that KB ∧ ¬(P ⇒ R) is unsatisfiable).
+
+**3.** Add a `grandparent(X, Z)` rule to the Prolog program and find all of tom's grandchildren.
+
+%%code
+# Exercise 1
+csp2 = CSP({s: ["red", "green"] for s in AUS}, AUS, different)
+print("Ex 1: 2-colouring of Australia:", csp2.solve(), "(None = impossible: WA, NT, SA form a triangle)")
+
+# Exercise 2
+kb2 = AND(("implies", "P", "Q"), ("implies", "Q", "R"), ("not", ("implies", "P", "R")))
+print("Ex 2: KB ∧ ¬(P ⇒ R) satisfiable?", dpll(to_cnf(kb2)) is not None, "→ so KB ⊨ (P ⇒ R)")
+
+# Exercise 3
+PROGRAM.append((("grandparent", "X", "Z"), [("parent", "X", "Y"), ("parent", "Y", "Z")]))
+print("Ex 3: tom's grandchildren:", sorted({resolve("G", s) for s in solve([("grandparent", "tom", "G")], {})}))
+
+%%md
+## Key takeaways
+- **CSPs** separate *what* (variables, domains, constraints) from *how* (a generic solver). MRV + propagation (forward checking, AC-3) beat naive backtracking by orders of magnitude.
+- **Logic** gives guaranteed-correct inference: model checking, **resolution** (complete), and **DPLL** for SAT. Many problems are best solved by *encoding* them as SAT.
+- **Horn clauses** allow linear-time forward and backward chaining; **unification** extends this to first-order rules (Prolog).
+- **STRIPS planning** describes actions declaratively; the **ignore-delete-lists** relaxation gives powerful domain-independent heuristics.
+- Modern systems combine learned components with these solvers for correctness.
+
+**Interview track:** `AI_Foundations_Notes.md` Part 6 · next: notebook 29 (normalizing flows and flow matching), the start of the GenAI track.

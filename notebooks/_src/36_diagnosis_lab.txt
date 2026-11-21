@@ -1,0 +1,419 @@
+%%md
+# 36 · The Diagnosis Lab — Find What's Wrong
+
+Knowing algorithms is half the job. The other half is noticing when a result is **too good, too bad, or inconsistent**, and finding out why. This notebook is a set of cases. Each one shows a pipeline or a claim that looks reasonable and is wrong.
+
+**How to use it.** For each case:
+1. Read the **setup** and run its code.
+2. Stop at **🕵️ Your diagnosis** and write down what you think is wrong *before* reading further. (Interviewers ask exactly these questions.)
+3. Then read the **explanation**, run the **proof** (code that confirms the cause) and the **fix**.
+
+| # | Case | Category |
+|---|---|---|
+| 1 | 85% accuracy on pure noise | leakage: preprocessing outside cross-validation |
+| 2 | The near-perfect churn model | leakage: a feature from the future |
+| 3 | Patients in both train and test | leakage: grouped data |
+| 4 | The forecast that knew tomorrow | leakage: time |
+| 5 | Higher AUC, lower accuracy | metrics that disagree |
+| 6 | Better log-loss, worse decisions | metric vs business objective |
+| 7 | The "significant" sensor test | broken assumption: independence |
+| 8 | K-means can't find the obvious clusters | broken assumption: scale and shape |
+| 9 | The loss that won't go down | training failure |
+| 10 | The treatment that helps everyone and hurts on average | Simpson's paradox |
+| 11 | Great offline, poor online | training–serving skew |
+
+Prerequisites: notebooks 03, 08–09 and 13 (and 22 for case 11).
+
+%%code
+import math, warnings
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy import stats
+from sklearn.model_selection import cross_val_score, train_test_split, KFold, GroupKFold, TimeSeriesSplit
+from sklearn.linear_model import LogisticRegression, LinearRegression, Ridge
+from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
+from sklearn.preprocessing import StandardScaler
+from sklearn.feature_selection import SelectKBest, f_classif
+from sklearn.pipeline import make_pipeline
+from sklearn.metrics import roc_auc_score, accuracy_score, log_loss, average_precision_score
+warnings.filterwarnings("ignore")
+plt.rcParams["figure.figsize"] = (5.5, 3.6)
+plt.rcParams["axes.grid"] = True; plt.rcParams["grid.alpha"] = 0.3
+rng = np.random.default_rng(0)
+
+%%md
+---
+## Case 1 · 85% accuracy on pure noise
+
+**Setup.** A genomics team has 100 samples and 5,000 gene-expression features. To keep the model simple they select the 20 features most correlated with the label, then evaluate logistic regression with 5-fold cross-validation.
+
+%%code
+X1 = rng.normal(size=(100, 5000)); y1 = rng.integers(0, 2, 100)                  # labels are pure coin flips
+selector = SelectKBest(f_classif, k=20).fit(X1, y1)
+X1_sel = selector.transform(X1)
+cv_acc = cross_val_score(LogisticRegression(max_iter=2000), X1_sel, y1, cv=5).mean()
+print(f"5-fold CV accuracy: {cv_acc:.3f}")
+
+%%md
+🕵️ **Your diagnosis:** the labels are random, so the true accuracy is 50%. Where did the other 35 points come from?
+
+**Explanation.** The feature selection looked at **all 100 labels**, including those of the samples later used as validation folds. With 5,000 noise features, some correlate with the labels by chance, and the selector picks exactly those, *using the validation labels*. Cross-validation then measures how well the model fits noise it was tuned to. Any step that learns from data — selection, scaling, imputation, target encoding, oversampling — must happen **inside** each training fold.
+
+%%code
+proper = make_pipeline(SelectKBest(f_classif, k=20), LogisticRegression(max_iter=2000))   # selection refit inside every fold
+print(f"fix — selection inside the CV pipeline: {cross_val_score(proper, X1, y1, cv=5).mean():.3f}  (≈ 0.5, the truth)")
+
+%%md
+---
+## Case 2 · The near-perfect churn model
+
+**Setup.** A subscription company predicts which customers will cancel next month. A gradient-boosting model reaches an AUC of 0.99 on a random test split. Here is the data.
+
+%%code
+n = 5000
+d2 = pd.DataFrame({
+    "tenure_months": rng.integers(1, 60, n),
+    "monthly_fee": rng.choice([10, 20, 40], n),
+    "support_tickets_90d": rng.poisson(1.0, n),
+})
+logit = -1.5 - 0.04 * d2.tenure_months + 0.6 * d2.support_tickets_90d + 0.02 * d2.monthly_fee
+d2["churned"] = (rng.random(n) < 1 / (1 + np.exp(-logit))).astype(int)
+d2["days_since_last_login"] = np.where(d2.churned == 1, rng.integers(20, 60, n), rng.integers(0, 25, n))   # recorded at extraction time
+X2, y2 = d2.drop(columns="churned"), d2.churned
+Xtr2, Xte2, ytr2, yte2 = train_test_split(X2, y2, test_size=0.3, random_state=0)
+gb = GradientBoostingClassifier(random_state=0).fit(Xtr2, ytr2)
+print(f"test AUC: {roc_auc_score(yte2, gb.predict_proba(Xte2)[:, 1]):.3f}")
+print(pd.Series(gb.feature_importances_, X2.columns).sort_values(ascending=False).round(3).to_string())
+
+%%md
+🕵️ **Your diagnosis:** is 0.99 believable for churn prediction? Which feature would you question, and what would you ask the data engineer?
+
+**Explanation.** `days_since_last_login` was computed when the table was **extracted**, *after* the outcome happened: customers who already cancelled stopped logging in. At prediction time (the start of the month) that value isn't known yet, or means something different. This is **target leakage** through a feature from the future. Warning signs: one feature dominating the importances, and performance far above what the domain makes plausible. The fix is to rebuild every feature **as of the prediction time** (a point-in-time join).
+
+%%code
+gb_ok = GradientBoostingClassifier(random_state=0).fit(Xtr2.drop(columns="days_since_last_login"), ytr2)
+print(f"fix — without the leaked feature: test AUC {roc_auc_score(yte2, gb_ok.predict_proba(Xte2.drop(columns='days_since_last_login'))[:, 1]):.3f}"
+      "  (a realistic number, and the one you'd actually get in production)")
+
+%%md
+---
+## Case 3 · Patients in both train and test
+
+**Setup.** A hospital collects several scans per patient (5–15 each) and wants to predict a diagnosis from the scans. Random 5-fold CV of a random forest looks excellent.
+
+%%code
+n_pat = 120; rows = []
+for p in range(n_pat):
+    diag = rng.integers(0, 2); signature = rng.normal(size=10) * 2                  # each patient has a distinctive "look"
+    for s in range(rng.integers(5, 16)):
+        rows.append(np.r_[signature + rng.normal(size=10) * 0.3 + 0.25 * diag, diag, p])
+A3 = np.array(rows); X3, y3, groups = A3[:, :10], A3[:, 10].astype(int), A3[:, 11].astype(int)
+rf = RandomForestClassifier(200, random_state=0)
+print(f"{len(X3)} scans from {n_pat} patients")
+print(f"random 5-fold CV accuracy: {cross_val_score(rf, X3, y3, cv=KFold(5, shuffle=True, random_state=0)).mean():.3f}")
+
+%%md
+🕵️ **Your diagnosis:** the diagnosis effect is weak compared with the differences between patients. Why is CV so high, and what will happen with a *new* patient?
+
+**Explanation.** Scans of the same patient are nearly identical and share a label. Random splitting puts scans of the same patient in both training and validation folds, so the model **recognises the patient** rather than the disease. The question that matters is "how well does it work on a patient it has never seen?", which requires splitting **by patient**: `GroupKFold`.
+
+%%code
+print(f"fix — GroupKFold by patient: {cross_val_score(rf, X3, y3, cv=GroupKFold(5), groups=groups).mean():.3f}")
+
+%%md
+The same trap appears with multiple photos of the same object, several sessions per user, sentences from the same document, and near-duplicate web pages in LLM training and test sets.
+
+---
+## Case 4 · The forecast that knew tomorrow
+
+**Setup.** Daily demand forecasting. The team adds a "7-day rolling average" feature and evaluates a model predicting tomorrow's demand with a random train/test split.
+
+%%code
+t = np.arange(1000); demand = 100 + 10 * np.sin(2 * np.pi * t / 7) + np.cumsum(rng.normal(0, 2, 1000)) + rng.normal(0, 5, 1000)
+d4 = pd.DataFrame({"demand": demand})
+d4["rolling7"] = d4.demand.rolling(7, center=True).mean()                         # ← look closely
+d4["lag1"] = d4.demand.shift(1); d4["target"] = d4.demand.shift(-1)
+d4 = d4.dropna()
+Xtr4, Xte4, ytr4, yte4 = train_test_split(d4[["rolling7", "lag1"]], d4.target, test_size=0.2, random_state=0)
+m4 = LinearRegression().fit(Xtr4, ytr4)
+print(f"random-split MAE: {np.mean(np.abs(m4.predict(Xte4) - yte4)):.2f}")
+
+%%md
+🕵️ **Your diagnosis:** two problems. One is in the feature, one in the split.
+
+**Explanation.**
+1. `rolling(7, center=True)` averages days $t-3 \dots t+3$: it contains **tomorrow's demand**, the very value being predicted. Rolling features must only use the past (`center=False`, and shifted so the window ends at $t$).
+2. A **random split** lets the model train on days after the test days. Neighbouring days are strongly correlated, so it interpolates instead of forecasting. Use a time-ordered split (train on the past, test on the future), or walk-forward validation (notebook 12).
+
+%%code
+d4b = pd.DataFrame({"demand": demand})
+d4b["rolling7"] = d4b.demand.rolling(7).mean()                                    # days t−6 … t: known at prediction time
+d4b["lag1"] = d4b.demand.shift(1); d4b["target"] = d4b.demand.shift(-1); d4b = d4b.dropna()
+cut = int(len(d4b) * 0.8)
+m4b = LinearRegression().fit(d4b[["rolling7", "lag1"]][:cut], d4b.target[:cut])
+naive = np.mean(np.abs(d4b.demand[cut:] - d4b.target[cut:]))
+print(f"fix — past-only features + time split: MAE {np.mean(np.abs(m4b.predict(d4b[['rolling7', 'lag1']][cut:]) - d4b.target[cut:])):.2f} "
+      f"(naive 'tomorrow = today' baseline: {naive:.2f})")
+print("the honest model doesn't beat the naive baseline — that, not the leaky 7.42, is the real finding")
+
+%%md
+---
+## Case 5 · Higher AUC, lower accuracy
+
+**Setup.** Two fraud models are compared on the same test set (2% fraud).
+
+%%code
+n5 = 20_000; y5 = (rng.random(n5) < 0.02).astype(int)
+score = rng.normal(0, 1, n5) + 2.2 * y5                                            # one underlying signal
+p_A = 1 / (1 + np.exp(-(score * 1.6 - 1.0)))                                        # model A: good ranking, badly scaled probabilities
+p_B = 1 / (1 + np.exp(-(score * 0.9 + rng.normal(0, 0.8, n5) - 4.6)))             # model B: noisier ranking, sensible scale
+for name, p in [("A", p_A), ("B", p_B)]:
+    print(f"model {name}: ROC-AUC {roc_auc_score(y5, p):.3f} | PR-AUC {average_precision_score(y5, p):.3f} | "
+          f"accuracy at 0.5 {accuracy_score(y5, p > 0.5):.3f} | log-loss {log_loss(y5, p):.3f}")
+print(f"'always not fraud' accuracy: {1 - y5.mean():.3f}")
+
+%%md
+🕵️ **Your diagnosis:** which model is better, and why do the metrics disagree?
+
+**Explanation.** The metrics answer different questions:
+- **ROC-AUC / PR-AUC** measure **ranking**: does the model put frauds above non-frauds? A ranks better.
+- **Accuracy at 0.5** measures one **threshold**. A's probabilities are inflated, so at 0.5 it flags far too many cases; B's are smaller, so 0.5 flags almost nothing and its accuracy is close to "always not fraud" — which also beats A.
+- **Log-loss** measures **calibration** and ranking together.
+
+Accuracy at a fixed 0.5 is the wrong metric for a 2% problem. Choose the threshold from costs (notebook 09), and if probabilities are used directly, **recalibrate** (Platt or isotonic). After recalibration, A is better on every metric, because calibration can fix scale but not ranking.
+
+%%code
+from sklearn.isotonic import IsotonicRegression
+half = n5 // 2
+for name, p in [("A", p_A), ("B", p_B)]:
+    iso = IsotonicRegression(out_of_bounds="clip").fit(p[:half], y5[:half]); pc = np.clip(iso.predict(p[half:]), 1e-6, 1 - 1e-6)
+    print(f"model {name} after isotonic calibration (on held-out half): log-loss {log_loss(y5[half:], pc):.4f} | "
+          f"ROC-AUC {roc_auc_score(y5[half:], pc):.3f}")
+
+%%md
+---
+## Case 6 · Better log-loss, worse decisions
+
+**Setup.** A retention team sends a discount to customers predicted to churn. A missed churner costs \$200; a discount sent to someone who'd have stayed costs \$20. A new model has better log-loss than the old one. Ship it?
+
+%%code
+n6 = 20_000; y6 = (rng.random(n6) < 0.15).astype(int); s6 = rng.normal(0, 1, n6) + 1.4 * y6
+old = 1 / (1 + np.exp(-(1.4 * s6 - 2.6)))
+z_old = 1.4 * s6 - 2.6
+sharper_at_top = np.where(old > 0.3, np.where(y6 == 1, 1.5, -1.5), 0.0)            # new model: much better on confident cases…
+noisier_borderline = np.where((old > 0.03) & (old < 0.25), rng.normal(0, 1.2, n6), 0.0)   # …but noisier for borderline customers
+new = 1 / (1 + np.exp(-(z_old + sharper_at_top + noisier_borderline)))
+def cost(p, y, thr): return ((p >= thr) & (y == 0)).sum() * 20 + ((p < thr) & (y == 1)).sum() * 200
+thr_bayes = 20 / (20 + 200)
+for name, p in [("old", old), ("new", new)]:
+    print(f"{name}: log-loss {log_loss(y6, p):.4f} | ROC-AUC {roc_auc_score(y6, p):.3f} | cost at the cost-optimal threshold "
+          f"{thr_bayes:.3f}: ${cost(p, y6, thr_bayes):,}")
+
+%%md
+🕵️ **Your diagnosis:** how can a model with a better overall metric cost more money?
+
+**Explanation.** With these costs the decision threshold is $20/(20+200) \approx 0.09$: only the **low-probability region** matters — deciding whether borderline customers get a discount. Log-loss and AUC average over *all* customers, including confident ones whose decision never changes. The new model improved where it doesn't matter and got worse in the region that does. **Evaluate the decision, not just the score**: expected cost at the operating threshold, or the cost curve around it. (A variant of this in LLM work: a better benchmark average, worse on the slice your product actually uses.)
+
+%%code
+thrs = np.linspace(0.01, 0.5, 50)
+plt.plot(thrs, [cost(old, y6, t) / 1000 for t in thrs], label="old"); plt.plot(thrs, [cost(new, y6, t) / 1000 for t in thrs], label="new")
+plt.axvline(thr_bayes, ls="--", c="gray"); plt.xlabel("threshold"); plt.ylabel("cost ($ thousands)"); plt.legend(); plt.title("Cost curves"); plt.show()
+
+%%md
+---
+## Case 7 · The "significant" sensor test
+
+**Setup.** An engineer compares a machine's vibration before and after maintenance: 200 readings each, one per second. A t-test gives a tiny p-value, so "maintenance changed the vibration". In fact, nothing changed. Let's check how often this test raises a false alarm when nothing changes.
+
+%%code
+def ar1(n, phi, r):
+    x = np.zeros(n); e = r.normal(size=n)
+    for i in range(1, n): x[i] = phi * x[i - 1] + e[i]
+    return x
+r7 = np.random.default_rng(7)
+false_alarms = np.mean([stats.ttest_ind(ar1(200, 0.95, r7), ar1(200, 0.95, r7)).pvalue < 0.05 for _ in range(500)])
+print(f"false-alarm rate of a 5% t-test when nothing changed: {false_alarms:.1%}")
+
+%%md
+🕵️ **Your diagnosis:** the test is supposed to be wrong 5% of the time. Which assumption is broken?
+
+**Explanation.** The t-test assumes **independent** observations. Sensor readings one second apart are strongly **autocorrelated**: 200 readings carry the information of far fewer independent ones, so the standard error is badly underestimated and "significance" is everywhere. Fixes: use block means (average over windows *much* longer than the correlation time, which for φ = 0.95 is tens of readings), a test that models the dependence, or compute the **effective sample size** $n_{\text{eff}} \approx n\,\frac{1-\phi}{1+\phi}$. The same failure appears with repeated measurements per user in A/B tests (randomise and analyse at the user level).
+
+%%code
+def block_means(x, size=200): return x[: len(x) // size * size].reshape(-1, size).mean(1)
+fa_40 = np.mean([stats.ttest_ind(block_means(ar1(4000, 0.95, r7), 40), block_means(ar1(4000, 0.95, r7), 40)).pvalue < 0.05 for _ in range(500)])
+fa_200 = np.mean([stats.ttest_ind(block_means(ar1(4000, 0.95, r7)), block_means(ar1(4000, 0.95, r7))).pvalue < 0.05 for _ in range(500)])
+print(f"fix — t-test on block means of a longer recording: 40-second blocks {fa_40:.1%} (still correlated), 200-second blocks {fa_200:.1%}")
+print(f"effective sample size of 200 readings with φ = 0.95: ≈ {200 * (1 - 0.95) / (1 + 0.95):.0f}")
+
+%%md
+---
+## Case 8 · K-means can't find the obvious clusters
+
+**Setup.** Customer segmentation on two features: yearly spend (dollars) and number of visits. The scatter plot shows three obvious groups, but k-means returns something odd.
+
+%%code
+from sklearn.cluster import KMeans
+from sklearn.metrics import adjusted_rand_score
+centres = np.array([[2000, 5], [2000, 25], [2000, 45]]); truth8 = rng.integers(0, 3, 900)
+X8 = centres[truth8] + rng.normal(0, 1, (900, 2)) * [600, 3]
+km = KMeans(3, n_init=10, random_state=0).fit(X8)
+print(f"agreement with the true groups (adjusted Rand index, 1 = perfect): {adjusted_rand_score(truth8, km.labels_):.3f}")
+fig, axes = plt.subplots(1, 2, figsize=(10, 3.6))
+axes[0].scatter(*X8.T, c=truth8, s=4, cmap="tab10"); axes[0].set_title("true groups"); axes[0].set_xlabel("spend ($)"); axes[0].set_ylabel("visits")
+axes[1].scatter(*X8.T, c=km.labels_, s=4, cmap="tab10"); axes[1].set_title("k-means on raw features")
+plt.tight_layout(); plt.show()
+
+%%md
+🕵️ **Your diagnosis:** look at the axis ranges.
+
+**Explanation.** K-means minimises **Euclidean** distance. Spend varies over thousands of dollars, visits over tens, so distances are almost entirely about spend, which carries no group information; k-means slices the data along the spend axis. Standardising the features makes both count — but it doesn't finish the job: after scaling, each group is a long, thin band (spend varies a lot within a group, visits very little), and k-means assumes **round, similar-sized** clusters. A GMM with full covariances *can* represent such bands, but its fitting starts from a k-means-like split and gets stuck in the same wrong solution. Here the real fix is to notice that spend carries no grouping information at all and leave it out. Clustering has no labels to tell you a feature is useless; **look at each feature's distribution** before clustering, and choose features (and their scaling) deliberately.
+
+%%code
+from sklearn.mixture import GaussianMixture
+X8s = StandardScaler().fit_transform(X8)
+km_s = KMeans(3, n_init=10, random_state=0).fit(X8s)
+gmm = GaussianMixture(3, covariance_type="full", n_init=5, random_state=0).fit(X8s)
+print(f"standardised + k-means:            adjusted Rand index {adjusted_rand_score(truth8, km_s.labels_):.3f}  (better, but the clusters are long and thin)")
+print(f"standardised + GMM, full covariance: adjusted Rand index {adjusted_rand_score(truth8, gmm.predict(X8s)):.3f}  (started from a k-means-like split, it gets stuck)")
+km_v = KMeans(3, n_init=10, random_state=0).fit(X8s[:, 1:])
+print(f"k-means on the informative feature only: adjusted Rand index {adjusted_rand_score(truth8, km_v.labels_):.3f}")
+
+%%md
+---
+## Case 9 · The loss that won't go down
+
+**Setup.** A small neural network for the digits dataset. Training loss hovers near $\log 10 \approx 2.30$ (chance level) no matter how long it trains. Three runs by three colleagues all fail.
+
+%%code
+import torch
+from torch import nn
+import torch.nn.functional as F
+from sklearn.datasets import load_digits
+torch.manual_seed(0)
+dg = load_digits(); Xd = torch.tensor(dg.data, dtype=torch.float32); yd = torch.tensor(dg.target)
+
+def run(X, y, lr, epochs=60, init_scale=1.0, label_fn=lambda y: y):
+    torch.manual_seed(0); net = nn.Sequential(nn.Linear(64, 128), nn.ReLU(), nn.Linear(128, 10))
+    with torch.no_grad():
+        for p in net.parameters(): p.mul_(init_scale)
+    opt = torch.optim.SGD(net.parameters(), lr=lr); yy = label_fn(y)
+    for ep in range(epochs):
+        loss = F.cross_entropy(net(X), yy); opt.zero_grad(); loss.backward(); opt.step()
+    acc = (net(X).argmax(1) == y).float().mean().item()
+    dead = (net[1](net[0](X)) == 0).all(0).float().mean().item()
+    return loss.item(), acc, dead
+
+print("colleague 1 (raw pixels 0–16, lr = 0.5):              loss %.3f, train acc %.3f, dead ReLUs %.0f%%" % (lambda r: (r[0], r[1], 100 * r[2]))(run(Xd, yd, 0.5)))
+yd_sorted = yd.sort().values                                                      # colleague 2 sorted the labels to "check the class balance"
+print("colleague 2 (scaled pixels, lr = 0.1, labels sorted):  loss %.3f, train acc %.3f" % run(Xd / 16, yd, 0.1, label_fn=lambda y: yd_sorted)[:2])
+print("colleague 3 (scaled pixels, lr = 1e-4):                loss %.3f, train acc %.3f" % run(Xd / 16, yd, 1e-4)[:2])
+
+%%md
+🕵️ **Your diagnosis:** each colleague has a different bug. Name them.
+
+**Explanation.**
+1. **Unscaled inputs + large learning rate.** Pixel values up to 16 give huge pre-activations and gradients; the first steps throw the weights so far that most ReLU units are **dead** (output 0 for every input) — the network has nothing left to learn with. Scale inputs; lower the learning rate; check for NaNs.
+2. **Labels no longer aligned with the inputs.** Sorting the label column on its own scrambled the pairing; the model is fitting random labels. Always shuffle or sort *(X, y) together*, and sanity-check a few examples by eye.
+3. **Learning rate far too small.** The loss is falling, just imperceptibly slowly.
+
+A standard debugging recipe: (a) check that the loss at initialisation is $\approx \log(\#\text{classes})$; (b) **overfit a single small batch** — if a network can't reach ~zero loss on 32 examples, there's a bug, not a modelling problem; (c) plot the loss on a log scale; (d) look at gradient and activation statistics per layer.
+
+%%code
+print("fix — scaled inputs, aligned labels, lr = 0.1:          loss %.3f, train acc %.3f" % run(Xd / 16, yd, 0.1, epochs=300)[:2])
+torch.manual_seed(0); net = nn.Sequential(nn.Linear(64, 128), nn.ReLU(), nn.Linear(128, 10)); opt = torch.optim.Adam(net.parameters(), 1e-2)
+xb, yb = Xd[:32] / 16, yd[:32]
+for i in range(200): loss = F.cross_entropy(net(xb), yb); opt.zero_grad(); loss.backward(); opt.step()
+print(f"sanity check — overfit one batch of 32: loss {loss.item():.4f} (should approach 0)")
+
+%%md
+---
+## Case 10 · The treatment that helps everyone and hurts on average
+
+**Setup.** An observational study of a new treatment. Overall, treated patients recover *less* often. A manager wants to stop the treatment.
+
+%%code
+rows = []
+for severity, n_t, n_c, p_t, p_c in [("mild", 100, 700, 0.95, 0.90), ("severe", 700, 100, 0.55, 0.45)]:
+    rows += [{"severity": severity, "treated": 1, "recovered": int(r)} for r in rng.random(n_t) < p_t]
+    rows += [{"severity": severity, "treated": 0, "recovered": int(r)} for r in rng.random(n_c) < p_c]
+d10 = pd.DataFrame(rows)
+print("overall recovery rate:"); print(d10.groupby("treated").recovered.mean().round(3).to_string())
+
+%%md
+🕵️ **Your diagnosis:** what would you look at before deciding?
+
+**Explanation.** **Simpson's paradox.** Doctors gave the treatment mostly to *severe* cases, who recover less often whatever you do. Within each severity group, the treatment helps; the overall comparison mixes groups with very different baselines. Severity is a **confounder** (it affects both treatment and outcome). Compare within strata, adjust for confounders (regression, matching, weighting), or — best — randomise. Which variables to adjust for is a causal question (notebook 24's graphs): adjusting for a *collider* or a *mediator* can create the opposite error.
+
+%%code
+print(d10.groupby(["severity", "treated"]).recovered.mean().unstack().round(3).rename(columns={0: "control", 1: "treated"}).to_string())
+w = d10.groupby("severity").size() / len(d10)
+effect = sum(w[s] * (d10[(d10.severity == s) & (d10.treated == 1)].recovered.mean() - d10[(d10.severity == s) & (d10.treated == 0)].recovered.mean()) for s in w.index)
+print(f"severity-adjusted effect of treatment on recovery: {effect:+.3f}")
+
+%%md
+---
+## Case 11 · Great offline, poor online
+
+**Setup.** A model scores loan applications. Offline AUC is about 0.78. After deployment, the online AUC (measured later on the same kind of applicants) is far lower, although the applicant population hasn't changed.
+
+%%code
+n11 = 8000
+income = rng.lognormal(10.5, 0.5, n11); debt = rng.lognormal(9.5, 0.8, n11)
+y11 = (rng.random(n11) < 1 / (1 + np.exp(-(-2 + 3 * debt / income)))).astype(int)
+train_feats = pd.DataFrame({"income_k": income / 1000, "debt_ratio": debt / income})   # training pipeline: income in thousands
+model11 = make_pipeline(StandardScaler(), LogisticRegression()).fit(train_feats, y11)
+print(f"offline AUC: {roc_auc_score(y11, model11.predict_proba(train_feats)[:, 1]):.3f}")
+
+# the serving code was written separately by another team:
+serve_feats = pd.DataFrame({"income_k": income, "debt_ratio": debt / income})          # ← income sent in dollars
+online = model11.predict_proba(serve_feats)[:, 1]
+print(f"online AUC: {roc_auc_score(y11, online):.3f} | mean predicted risk offline {model11.predict_proba(train_feats)[:, 1].mean():.3f}, online {online.mean():.3f}")
+
+%%md
+🕵️ **Your diagnosis:** the population is the same. What else differs between offline and online?
+
+**Explanation.** **Training–serving skew**: the serving code computes a feature differently (dollars instead of thousands). The model receives inputs a thousand times larger than anything it saw, and its outputs shift. Defences (notebook 22): one shared feature-computation library (or a feature store) for training and serving, **logging served features** and comparing their distributions with training data, schema checks with expected ranges, and shadow deployment before launch.
+
+%%code
+def range_check(train, served):
+    for c in train:
+        lo, hi = train[c].quantile([0.001, 0.999]); out = ((served[c] < lo) | (served[c] > hi)).mean()
+        print(f"  {c:>11}: {out:.1%} of served values outside the training range" + ("   ← investigate" if out > 0.05 else ""))
+print("monitoring check on served features:"); range_check(train_feats, serve_feats)
+
+%%md
+---
+## Mystery cases (solutions below — try first)
+
+**Mystery A.** A text classifier gets 99% accuracy on its test set but 70% when users try it. The data came from a site where each category's posts were written in a different month, and every post contains its date.
+
+**Mystery B.** Your model's validation loss is *lower* than its training loss throughout training. Is that a bug?
+
+**Mystery C.** After oversampling the minority class with SMOTE, cross-validated recall jumps from 0.40 to 0.85. On the untouched test set, recall is 0.45.
+
+%%code
+print("""Mystery A — shortcut learning: the model learned the date (or month words), which identifies the category in this
+            dataset but not in real use. Check: remove dates and re-test; use explanations (notebook 10) to see what it relies on.
+
+Mystery B — usually not a bug: dropout and augmentation are active during training but off during validation, and the
+            training loss is averaged over an epoch while the model was still improving. It IS a bug if validation data
+            leaked into training or is much easier (e.g. duplicates of training data).
+
+Mystery C — oversampling before splitting the CV folds: synthetic points interpolated from a validation example's
+            neighbours end up in the training folds, so validation recall is inflated (Case 1 again). Oversample inside
+            each training fold (imblearn's Pipeline), or use class weights and a cost-based threshold instead.""")
+
+%%md
+## A diagnostic checklist
+When a result surprises you (in either direction):
+1. **Compare with a baseline** (majority class, "tomorrow = today", a linear model). Big gaps in either direction need an explanation.
+2. **Ask "would I have this at prediction time?"** for every feature.
+3. **Check the split**: groups, time, duplicates, and whether any preprocessing saw validation data.
+4. **Check the metric** matches the decision: threshold, costs, slices, calibration.
+5. **Check assumptions**: independence, scale, distribution shape, stationarity.
+6. **Look at examples**, not just aggregates: the worst errors, the most confident predictions, a few random rows.
+7. **Shrink the problem until it works** (one batch, one feature, one week), then grow it back.
+
+**Interview track:** `ML_Interview_Notes.md` Part 2 (evaluation, leakage) · `ML_System_Design_Notes.md` (skew, monitoring) · next: notebook 37 (a capstone on real data).

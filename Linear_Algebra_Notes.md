@@ -52,6 +52,40 @@
 4. **Conditioning is a property of the problem; stability is a property of the algorithm.** An ill-conditioned problem cannot be solved accurately by anyone. A well-conditioned problem can still be ruined by an unstable algorithm.
 5. **Never invert, never square.** Solving is cheaper and more accurate than inverting, and forming `AᵀA` squares the condition number.
 
+<!-- toc -->
+**Contents**
+
+- [PART 0 — CHEAT SHEET](#part-0--cheat-sheet)
+- [PART 1 — VECTORS, NORMS, INNER PRODUCTS](#part-1--vectors-norms-inner-products)
+- [PART 2 — MATRICES AS LINEAR MAPS](#part-2--matrices-as-linear-maps)
+- [PART 3 — THE FOUR FUNDAMENTAL SUBSPACES](#part-3--the-four-fundamental-subspaces)
+- [PART 4 — SOLVING LINEAR SYSTEMS](#part-4--solving-linear-systems)
+  - [4.1 Elimination and pivoting](#41-elimination-and-pivoting)
+  - [4.2 LU and Cholesky](#42-lu-and-cholesky)
+  - [4.3 Why you (almost) never compute an inverse](#43-why-you-almost-never-compute-an-inverse)
+- [PART 5 — ORTHOGONALITY AND QR](#part-5--orthogonality-and-qr)
+- [PART 6 — LEAST SQUARES](#part-6--least-squares)
+- [PART 7 — EIGENVALUES AND EIGENVECTORS](#part-7--eigenvalues-and-eigenvectors)
+  - [7.1 Definitions and facts](#71-definitions-and-facts)
+  - [7.2 The spectral theorem](#72-the-spectral-theorem)
+  - [7.3 Power iteration and the eigengap](#73-power-iteration-and-the-eigengap)
+- [PART 8 — POSITIVE SEMIDEFINITE MATRICES AND QUADRATIC FORMS](#part-8--positive-semidefinite-matrices-and-quadratic-forms)
+- [PART 9 — THE SINGULAR VALUE DECOMPOSITION](#part-9--the-singular-value-decomposition)
+  - [9.1 Definition and geometry](#91-definition-and-geometry)
+  - [9.2 Don't compute it from AᵀA](#92-dont-compute-it-from-aᵀa)
+  - [9.3 Eckart–Young: optimal low-rank approximation](#93-eckartyoung-optimal-low-rank-approximation)
+  - [9.4 Pseudo-inverse and minimum-norm solutions](#94-pseudo-inverse-and-minimum-norm-solutions)
+  - [9.5 PCA via SVD](#95-pca-via-svd)
+- [PART 10 — CONDITIONING AND NUMERICAL STABILITY](#part-10--conditioning-and-numerical-stability)
+  - [10.1 Condition number](#101-condition-number)
+  - [10.2 Conditioning vs stability](#102-conditioning-vs-stability)
+  - [10.3 The determinant trap](#103-the-determinant-trap)
+- [PART 11 — WHERE LINEAR ALGEBRA SHOWS UP IN ML](#part-11--where-linear-algebra-shows-up-in-ml)
+- [PART 12 — RAPID-FIRE Q&A](#part-12--rapid-fire-qa)
+- [PART 13 — COVERAGE INDEX](#part-13--coverage-index)
+- [PART 14 — 7-DAY PLAN](#part-14--7-day-plan)
+<!-- /toc -->
+
 ---
 
 # PART 0 — CHEAT SHEET

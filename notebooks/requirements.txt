@@ -22,3 +22,4 @@ networkx>=3.0
 fastapi>=0.110
 httpx>=0.27
 pydantic>=2.0
+# Parts 6–7 and the labs (notebooks 23–37) need nothing beyond the packages above

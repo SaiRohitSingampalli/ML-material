@@ -1,0 +1,283 @@
+%%md
+# 37 · Capstone — An Independent Project on Real Data
+
+Every earlier project used data whose generating process we knew. This one doesn't. The data is the **RAND Health Insurance Experiment** (1974–1982), one of the largest randomised social experiments ever run: families were randomly assigned to health-insurance plans with different **coinsurance rates** (the share of medical bills the family pays), and their use of medical care was recorded. The extract used here (shipped with `statsmodels`, from Cameron & Trivedi's econometrics textbook) has 20,190 person-years.
+
+Nobody here knows the "right" model. You'll make the decisions a real project needs, and the notebook gives one reasonable answer for each, with the reasoning, so you can compare.
+
+**The two questions**
+1. **Prediction:** how many outpatient doctor visits will a person have in a year? (Useful for budgeting and planning.)
+2. **Explanation:** how much does paying a larger share of the bill *reduce* doctor visits? This is a causal question, and the experiment's randomisation is what makes it answerable.
+
+**Decisions you'll make:** what the rows are; how to split; which metric; which baselines; which model family; how to check calibration and slices; what the coefficients do and don't mean.
+
+Prerequisites: Parts 1–2 (especially notebooks 03, 08, 09), notebook 13 (statistics) and notebook 36 (diagnosis).
+
+%%code
+import math, warnings
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import statsmodels.api as sm
+from sklearn.model_selection import GroupKFold, KFold, GroupShuffleSplit, cross_val_score
+from sklearn.linear_model import LinearRegression, PoissonRegressor, LogisticRegression
+from sklearn.ensemble import HistGradientBoostingRegressor, HistGradientBoostingClassifier
+from sklearn.metrics import mean_poisson_deviance, mean_absolute_error, roc_auc_score, brier_score_loss
+from sklearn.inspection import partial_dependence
+warnings.filterwarnings("ignore")
+plt.rcParams["figure.figsize"] = (5.5, 3.6)
+plt.rcParams["axes.grid"] = True; plt.rcParams["grid.alpha"] = 0.3
+rng = np.random.default_rng(0)
+
+raw = sm.datasets.randhie.load_pandas().data
+print(raw.shape); print(sm.datasets.randhie.NOTE)
+raw.head()
+
+%%md
+## Step 1 · Understand the data before modelling
+
+**Decision: what is a row?** The documentation says "person-years", but there's no person ID. The first five rows have *identical* features — the same person in different years (insurance plan, chronic diseases and self-rated health were measured at enrolment, so they repeat). If the same person appears in train and test, we'll overestimate how well the model generalises to *new* people (notebook 36, case 3).
+
+Let's reconstruct approximate person IDs by grouping identical feature vectors that appear in consecutive rows.
+
+%%code
+features = ["lncoins", "idp", "lpi", "fmde", "physlm", "disea", "hlthg", "hlthf", "hlthp"]
+d = raw.copy()
+new_person = (d[features].diff().abs().sum(1) > 0) | (d.index == 0)
+d["person"] = new_person.cumsum()
+sizes = d.groupby("person").size()
+print(f"{d.person.nunique():,} reconstructed people; rows per person: {sizes.value_counts().sort_index().to_dict()}")
+print(f"identical feature rows overall: {d.duplicated(features).mean():.0%} of rows duplicate another row's features")
+
+%%md
+Most "people" have 3 or 5 rows — the experiment enrolled families for 3 or 5 years. Some reconstructed groups may merge two real people with identical features, or split one person whose record changed; it's an approximation, and we'll say so in the write-up.
+
+**Look at the target.** Counts with many zeros and a long tail call for a model and metric that respect that.
+
+%%code
+fig, axes = plt.subplots(1, 3, figsize=(15, 3.6))
+axes[0].hist(d.mdvis, bins=np.arange(0, 41) - 0.5); axes[0].set_title("doctor visits per year"); axes[0].set_xlabel("mdvis")
+axes[1].hist(np.exp(d.lncoins) - 1, bins=20); axes[1].set_title("coinsurance rate (%)")
+d.groupby(pd.cut(d.disea, [-1, 5, 10, 15, 20, 60])).mdvis.mean().plot.bar(ax=axes[2]); axes[2].set_title("mean visits by # chronic diseases")
+plt.tight_layout(); plt.show()
+print(f"share with zero visits: {(d.mdvis == 0).mean():.1%} | mean {d.mdvis.mean():.2f} | variance {d.mdvis.var():.1f} | max {d.mdvis.max()}")
+print("coinsurance plans in the data (%):", sorted((np.exp(d.lncoins.unique()) - 1).round().astype(int).tolist()))
+print(d[features + ["mdvis"]].corr()["mdvis"].drop("mdvis").round(3).sort_values().to_string())
+
+%%md
+Observations:
+- 31% of person-years have **zero** visits; the variance (≈ 20) is far larger than the mean (≈ 2.9) — **overdispersion**. A Poisson model's *mean* can still be fine, but its standard errors will be too small unless corrected.
+- Coinsurance takes a handful of values (0, 25, 50, 95 and 100%) — the **randomised plans**. All the 100% rows are individual-deductible plans (`idp = 1`), a different plan design, so they shouldn't be read as "slightly more than 95%".
+- Health measures (chronic diseases, physical limitation, poor health) correlate with visits, as expected.
+
+## Step 2 · Frame the prediction problem
+
+**Decisions:**
+- **Split by person** (GroupKFold / GroupShuffleSplit on the reconstructed IDs), keeping a held-out **test set of people** untouched until the end.
+- **Metric**: mean **Poisson deviance** — the natural loss for counts, it rewards getting the *mean* right — plus MAE for an interpretable number. MSE would be dominated by the few people with 50+ visits.
+- **Baselines**: predict the overall mean; predict the median (which is optimal for MAE, not for deviance).
+
+%%code
+gss = GroupShuffleSplit(1, test_size=0.2, random_state=0)
+tr_idx, te_idx = next(gss.split(d, groups=d.person))
+train, test = d.iloc[tr_idx], d.iloc[te_idx]
+Xtr, ytr, gtr = train[features], train.mdvis, train.person
+Xte, yte = test[features], test.mdvis
+print(f"train {len(train):,} rows ({train.person.nunique():,} people) | test {len(test):,} rows ({test.person.nunique():,} people) | overlap of people: {len(set(train.person) & set(test.person))}")
+
+def scores(y, p, name):
+    p = np.clip(p, 1e-6, None)
+    print(f"{name:>36}: Poisson deviance {mean_poisson_deviance(y, p):.3f} | MAE {mean_absolute_error(y, p):.3f} | mean prediction {p.mean():.2f}")
+scores(yte, np.full(len(yte), ytr.mean()), "baseline: training mean")
+scores(yte, np.full(len(yte), ytr.median()), "baseline: training median")
+
+%%md
+## Step 3 · Models
+
+**Linear regression** on the raw counts is the first thing many people try. **Poisson regression** (a GLM with a log link, $\log \mathbb E[y\mid x] = w^\top x + b$) respects that counts are non-negative and that effects are multiplicative. We fit it three ways: 🔢 our own NumPy implementation (iteratively reweighted least squares, i.e. Newton's method), 📦 scikit-learn, and 📦 statsmodels (which also gives standard errors). Then **gradient boosting** with a Poisson loss, which can find non-linearities and interactions.
+
+%%code
+# 🔢 Poisson regression by IRLS (Newton's method on the log-likelihood)
+def poisson_irls(X, y, iters=25, ridge=1e-6):
+    Xb = np.c_[np.ones(len(X)), X]; w = np.zeros(Xb.shape[1]); w[0] = np.log(y.mean())
+    for _ in range(iters):
+        mu = np.exp(Xb @ w); grad = Xb.T @ (y - mu); H = (Xb * mu[:, None]).T @ Xb + ridge * np.eye(len(w))
+        step = np.linalg.solve(H, grad); w += step
+        if np.abs(step).max() < 1e-10: break
+    return w
+w_np = poisson_irls(Xtr.values, ytr.values.astype(float))
+glm_sk = PoissonRegressor(alpha=0, max_iter=1000).fit(Xtr, ytr)
+glm_sm = sm.GLM(ytr, sm.add_constant(Xtr), family=sm.families.Poisson()).fit()
+print("coefficients — ours vs scikit-learn vs statsmodels (first 4):")
+for name, a, b, c in zip(["const"] + features[:3], w_np, np.r_[glm_sk.intercept_, glm_sk.coef_], glm_sm.params):
+    print(f"  {name:>8}: {a:+.5f}  {b:+.5f}  {c:+.5f}")
+
+lin = LinearRegression().fit(Xtr, ytr)
+print(f"\nlinear regression predicts negative visits for {(lin.predict(Xte) < 0).mean():.1%} of test rows")
+scores(yte, lin.predict(Xte), "linear regression (clipped)")
+scores(yte, glm_sk.predict(Xte), "Poisson GLM")
+
+%%md
+### Gradient boosting, tuned with grouped cross-validation
+We tune a couple of hyperparameters by **grouped** 5-fold CV on the training set — and, as a check, also by ordinary random CV to see how much the person-level leakage would have flattered us.
+
+%%code
+def cv_deviance(model, cv, groups=None):
+    return -cross_val_score(model, Xtr, ytr, cv=cv, groups=groups, scoring="neg_mean_poisson_deviance").mean()
+results = []
+for lr_ in [0.03, 0.1]:
+    for leaves in [8, 31]:
+        m = HistGradientBoostingRegressor(loss="poisson", learning_rate=lr_, max_leaf_nodes=leaves, max_iter=300,
+                                          early_stopping=True, validation_fraction=0.15, random_state=0)
+        results.append((lr_, leaves, cv_deviance(m, GroupKFold(5), gtr), cv_deviance(m, KFold(5, shuffle=True, random_state=0))))
+res = pd.DataFrame(results, columns=["learning_rate", "max_leaf_nodes", "grouped CV deviance", "random CV deviance"])
+print(res.round(4).to_string(index=False))
+print(f"\nPoisson GLM, grouped CV deviance: {cv_deviance(PoissonRegressor(alpha=0, max_iter=1000), GroupKFold(5), gtr):.4f}")
+best = res.sort_values("grouped CV deviance").iloc[0]
+gbm = HistGradientBoostingRegressor(loss="poisson", learning_rate=best.learning_rate, max_leaf_nodes=int(best.max_leaf_nodes), max_iter=300,
+                                    early_stopping=True, validation_fraction=0.15, random_state=0).fit(Xtr, ytr)
+scores(yte, gbm.predict(Xte), "gradient boosting (Poisson loss)")
+
+%%md
+Two lessons:
+- **Random CV is optimistic** by a visible margin for the more flexible models, which can memorise individual people's feature combinations, and it would have picked the most flexible (worst) configuration. Grouped CV gives the honest ranking. (The held-out test deviance comes out higher than either CV estimate: with heavy-tailed counts, one split of about 1,000 people is noisy — another reason to report uncertainty, not just a point estimate.)
+- Gradient boosting beats the GLM, but **modestly**. With only nine features measured at enrolment, much of the year-to-year variation in visits is simply unpredictable (illness is random). That's a real finding: the ceiling is low, and more model complexity won't move it much. More *information* (past visits, diagnoses) would.
+
+## Step 4 · Check calibration and slices
+
+An average metric can hide systematic errors. For counts, **calibration** means: among people predicted to have about 4 visits, the average should be about 4. And performance should be checked on important **slices** — here, self-rated health.
+
+%%code
+p_glm, p_gbm = glm_sk.predict(Xte), gbm.predict(Xte)
+cal = pd.DataFrame({"y": yte.values, "glm": p_glm, "gbm": p_gbm}); cal["bin"] = pd.qcut(cal.gbm, 10, labels=False, duplicates="drop")
+tab = cal.groupby("bin")[["gbm", "glm", "y"]].mean()
+plt.plot(tab.gbm, tab.y, "o-", label="gradient boosting"); plt.plot(cal.groupby(pd.qcut(cal.glm, 10, labels=False, duplicates="drop"))[["glm", "y"]].mean().values.T[0],
+                                                                 cal.groupby(pd.qcut(cal.glm, 10, labels=False, duplicates="drop")).y.mean(), "s-", label="Poisson GLM")
+lim = [0, tab.y.max() * 1.1]; plt.plot(lim, lim, "k--", lw=1); plt.xlabel("mean predicted visits (decile)"); plt.ylabel("mean actual visits")
+plt.legend(fontsize=8); plt.title("Calibration on held-out people"); plt.show()
+
+health = np.select([test.hlthp == 1, test.hlthf == 1, test.hlthg == 1], ["poor", "fair", "good"], "excellent")
+sl = pd.DataFrame({"health": health, "y": yte.values, "glm": p_glm, "gbm": p_gbm})
+summary = sl.groupby("health").apply(lambda g: pd.Series({
+    "n": len(g), "mean visits": g.y.mean(), "GBM mean pred": g.gbm.mean(),
+    "GBM deviance": mean_poisson_deviance(g.y, g.gbm), "GLM deviance": mean_poisson_deviance(g.y, g.glm)}))
+print(summary.round(3).loc[["excellent", "good", "fair", "poor"]].to_string())
+
+%%md
+Both models are well calibrated in the aggregate. The slice table tells a different story: both **under-predict** for people in fair and poor health (by roughly a fifth), and errors are largest for the "fair" group. These groups are small (about 7% and 2% of test rows), so their numbers are uncertain, but the direction is consistent. If the model were used for budgeting, that's exactly where an under-estimate costs the most — so it belongs in the write-up, and it suggests trying interactions or more health detail.
+
+**A classification view.** Many decisions only need "will this person see a doctor at all this year?". Same split, same features:
+
+%%code
+clf = HistGradientBoostingClassifier(max_leaf_nodes=8, learning_rate=0.05, max_iter=300, random_state=0).fit(Xtr, ytr > 0)
+p_any = clf.predict_proba(Xte)[:, 1]
+print(f"P(any visit): ROC-AUC {roc_auc_score(yte > 0, p_any):.3f} | Brier {brier_score_loss(yte > 0, p_any):.4f} "
+      f"(baseline Brier {brier_score_loss(yte > 0, np.full(len(yte), (ytr > 0).mean())):.4f})")
+# the Poisson GLM implies P(any visit) = 1 − exp(−μ). Is that consistent with the data?
+p_pois = 1 - np.exp(-p_glm)
+print(f"Poisson GLM's implied P(any visit): mean {p_pois.mean():.3f} vs actual {(yte > 0).mean():.3f} — "
+      "overdispersion means more zeros than a Poisson predicts")
+
+%%md
+The second line is an **assumption check**: a Poisson distribution with the right mean predicts too few zeros, because real visit counts are overdispersed (some people are rarely ill, some often). For predicting the *mean*, the Poisson loss is still fine; for predicting *probabilities* of specific counts, a negative-binomial or a two-part ("hurdle") model is the standard fix.
+
+## Step 5 · The causal question: does paying more reduce visits?
+
+**Prediction ≠ explanation.** A feature can be highly predictive without its coefficient being a causal effect (confounding, notebook 36 case 10). Here, though, the **coinsurance rate was randomly assigned**, so differences in visits between plans are caused by the plans. That is the whole reason the experiment was run.
+
+In the Poisson GLM, a coefficient $\beta$ on `lncoins` means: increasing $\ln(1 + \text{coinsurance})$ by 1 multiplies expected visits by $e^\beta$. Two practical issues:
+1. **Standard errors.** Rows of the same person (and, in the real experiment, the same *family* — randomisation was by family) are correlated, and the data are overdispersed. Naive Poisson standard errors are far too small. We use **cluster-robust** standard errors by person and a **person-level bootstrap**.
+2. **Which plan variables to include.** `idp`, `fmde` and `lpi` describe other features of the plans and the payments made for participating; they are part of the plan assignment, so they're legitimate controls. Health variables are measured at enrolment (before treatment), so adjusting for them is fine and improves precision.
+
+%%code
+X_all = sm.add_constant(d[features]); y_all = d.mdvis
+naive = sm.GLM(y_all, X_all, family=sm.families.Poisson()).fit()
+robust = sm.GLM(y_all, X_all, family=sm.families.Poisson()).fit(cov_type="cluster", cov_kwds={"groups": d.person})
+b = robust.params["lncoins"]
+print(f"lncoins coefficient {b:+.4f}  → visits × {math.exp(b):.3f} per unit of ln(1 + coinsurance%)")
+print(f"standard error: naive {naive.bse['lncoins']:.4f} | cluster-robust by person {robust.bse['lncoins']:.4f} "
+      f"({robust.bse['lncoins'] / naive.bse['lncoins']:.1f}× larger)")
+mu0 = robust.predict(X_all.assign(lncoins=0, fmde=0)).mean()                     # everyone on free care (and no deductible term)
+mu95 = robust.predict(X_all.assign(lncoins=np.log(96), fmde=d.fmde.where(d.lncoins > 0, d.fmde[d.lncoins > 0].median()))).mean()
+print(f"model-implied average visits: free care {mu0:.2f} vs 95% coinsurance {mu95:.2f} ({mu95 / mu0 - 1:+.0%})")
+
+# person-level bootstrap of the coefficient
+people = d.person.unique(); by_person = {p: g for p, g in d.groupby("person")}
+boot = []
+for rep in range(100):
+    sample = pd.concat([by_person[p] for p in rng.choice(people, len(people))])
+    boot.append(sm.GLM(sample.mdvis, sm.add_constant(sample[features]), family=sm.families.Poisson()).fit().params["lncoins"])
+lo, hi = np.percentile(boot, [2.5, 97.5])
+print(f"person-level bootstrap 95% CI for the lncoins coefficient: [{lo:+.4f}, {hi:+.4f}] (100 resamples)")
+
+# simple, assumption-light comparison by plan
+by_plan = d.groupby((np.exp(d.lncoins) - 1).round().astype(int)).mdvis.agg(["mean", "count"])
+print("\nmean visits by assigned coinsurance plan:"); print(by_plan.round(2).to_string())
+
+%%md
+Higher cost-sharing clearly reduces doctor visits, and the plan-by-plan means for the 0–95% coinsurance plans (which need no model at all) fall steadily, telling the same story as the regression. (The 100% individual-deductible plan is a different design and sits apart.) This matches the experiment's famous headline: people on free care used substantially more outpatient care than people facing high coinsurance. The cluster-robust standard error is several times the naive one; reporting the naive one would badly overstate the certainty.
+
+**What we can't conclude from this:** whether the visits that were avoided were *necessary* ones (that needs health-outcome data); and the extract's plan variables are transformations used in Cameron & Trivedi's analysis, not the full plan design. A real analysis would also account for family-level randomisation and for attrition (people leaving the experiment). Say these things in the write-up.
+
+### Interpretation of the predictive model is a different question
+Partial dependence of the boosting model on `lncoins` shows the predictive relationship. Because coinsurance was randomised and so is (nearly) independent of the other features, it agrees with the GLM here — on observational data, a partial-dependence plot would *not* be a causal effect.
+
+%%code
+pd_res = partial_dependence(gbm, Xtr, ["lncoins"], grid_resolution=20)
+grid = pd_res["grid_values"][0]; avg = pd_res["average"][0]
+plt.plot(np.exp(grid) - 1, avg, "o-", label="boosting: partial dependence")
+glm_curve = [robust.predict(X_all.assign(lncoins=g)).mean() for g in grid]
+plt.plot(np.exp(grid) - 1, glm_curve, "s--", label="Poisson GLM")
+plt.xlabel("coinsurance rate (%)"); plt.ylabel("predicted visits per year"); plt.legend(fontsize=8); plt.title("Effect of cost-sharing"); plt.show()
+
+%%md
+## Step 6 · Write it up
+
+A short model card is part of the deliverable. Fill this in from the numbers above (the code prints a draft).
+
+%%code
+card = f"""MODEL CARD — outpatient visit prediction (RAND HIE extract)
+Data: {len(d):,} person-years, ~{d.person.nunique():,} people (IDs reconstructed from repeated enrolment features — approximate).
+Split: 80/20 by person; hyperparameters tuned by 5-fold GroupKFold on the training people only.
+Target: doctor visits per year (31% zeros, overdispersed).
+Metric: mean Poisson deviance (primary), MAE (secondary).
+Results on held-out people:
+  baseline (training mean): deviance {mean_poisson_deviance(yte, np.full(len(yte), ytr.mean())):.3f}, MAE {mean_absolute_error(yte, np.full(len(yte), ytr.mean())):.3f}
+  Poisson GLM:              deviance {mean_poisson_deviance(yte, p_glm):.3f}, MAE {mean_absolute_error(yte, p_glm):.3f}
+  gradient boosting:        deviance {mean_poisson_deviance(yte, p_gbm):.3f}, MAE {mean_absolute_error(yte, p_gbm):.3f}
+Calibration: good by decile in aggregate; under-predicts for the small fair/poor-health groups.
+Limitations: only enrolment-time features; low predictive ceiling; Poisson under-predicts zeros;
+  person IDs approximate; data from 1974–82 US — not representative of current populations or prices.
+Causal finding (separate from the predictive model): with randomised plans, higher coinsurance reduces visits
+  (lncoins coefficient {b:+.3f}, person-bootstrap 95% CI [{lo:+.3f}, {hi:+.3f}]).
+Intended use: teaching. Not for decisions about individuals."""
+print(card)
+
+%%md
+## Your turn: extensions
+
+Pick one or more; each is a realistic next step.
+1. **A hurdle model**: a classifier for "any visit" times a model for the count *given* at least one visit. Does it beat the Poisson GBM on deviance? On predicting the share of zeros?
+2. **Negative-binomial regression** (`sm.families.NegativeBinomial`) for the causal estimate: how do the coefficient and its standard error change?
+3. **Fairness slice**: the extract has no demographic columns. Which would you need to check whether the model under-predicts for some group, and why can't proxies like health status substitute?
+4. **A new dataset.** Repeat this workflow on a dataset you choose — for example, with internet access, `sklearn.datasets.fetch_openml("adult", version=2)` (income prediction) or `fetch_california_housing()`. Write the model card before looking at the test set.
+
+%%code
+# Extension 1, a starting point: the two-part (hurdle) model
+pos = ytr > 0
+count_model = HistGradientBoostingRegressor(loss="poisson", max_leaf_nodes=8, learning_rate=0.05, max_iter=300, random_state=0).fit(Xtr[pos], ytr[pos])
+p_hurdle = clf.predict_proba(Xte)[:, 1] * count_model.predict(Xte)
+scores(yte, p_hurdle, "hurdle: P(any) × E[count | any]")
+scores(yte, p_gbm, "single Poisson GBM")
+print("(a zero-truncated count model would be more correct for the second part; this is the simple version)")
+
+%%md
+## Key takeaways
+- **Understand the rows first**: repeated measurements of the same people required grouped splits — and the data didn't come with IDs.
+- **Match the metric to the target** (Poisson deviance for counts) and always report **baselines**.
+- **Random CV flattered** the flexible models; grouped CV was honest.
+- A **low predictive ceiling** is a legitimate result; more information beats more model.
+- **Prediction and causation are different questions.** Randomisation made the causal one answerable here; **cluster-robust** uncertainty was essential.
+- Finish with a **model card** that states limitations plainly.
+
+**Interview track:** `ML_Interview_Notes.md` Parts 2–3 · `Probability_Statistics_Notes.md` (GLMs, bootstrap, causal inference) · `ML_System_Design_Notes.md` (framing and metrics).

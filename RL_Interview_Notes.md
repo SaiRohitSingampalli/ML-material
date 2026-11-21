@@ -23,6 +23,65 @@ Four problems that exist only here:
 
 **The 5 questions behind every RL interview question:** What's the MDP (states, actions, reward, γ)? Is the method **model-based or model-free**? **On-policy or off-policy**? **Value-based, policy-based, or both**? Does it **bootstrap**, and if so what keeps it stable?
 
+## Key equations (rendered)
+
+| Topic | Equation | Where |
+|---|---|---|
+| Return | $G_t=\sum_{k\ge0}\gamma^kr_{t+k+1}$ | §1.2 |
+| Bellman expectation | $V^\pi(s)=\sum_a\pi(a\mid s)\sum_{s'}P(s'\mid s,a)\,[r+\gamma V^\pi(s')]$ | §1.3 |
+| Bellman optimality | $Q^*(s,a)=\sum_{s'}P(s'\mid s,a)\,[r+\gamma\max_{a'}Q^*(s',a')]$ | §1.3 |
+| TD(0) | $V(s)\leftarrow V(s)+\alpha\,[r+\gamma V(s')-V(s)]$ | §3.2 |
+| Q-learning / SARSA | $Q(s,a)\leftarrow Q+\alpha[r+\gamma\max_{a'}Q(s',a')-Q]$ / $\ \ldots+\gamma Q(s',a')\ldots$ | §4.1 |
+| DQN target | $y=r+\gamma\max_{a'}Q_{\bar\theta}(s',a')$ (target network $\bar\theta$) | §5.3 |
+| Policy gradient | $\nabla_\theta J=\mathbb E_\pi\big[\nabla_\theta\log\pi_\theta(a\mid s)\,(G_t-b(s))\big]$ | §6.2, §6.3 |
+| GAE | $\hat A_t=\sum_{l\ge0}(\gamma\lambda)^l\delta_{t+l},\ \delta_t=r_t+\gamma V(s_{t+1})-V(s_t)$ | §6.4 |
+| PPO clipped objective | $\mathbb E\big[\min(\rho_t\hat A_t,\ \mathrm{clip}(\rho_t,1-\epsilon,1+\epsilon)\hat A_t)\big],\ \rho_t=\frac{\pi_\theta}{\pi_{old}}$ | §6.5 |
+| GRPO advantage | $A_i=\frac{r_i-\mathrm{mean}(r_{1..G})}{\mathrm{std}(r_{1..G})}$ (group of $G$ samples per prompt) | §7.4 |
+| UCB1 | $a=\arg\max_a\ \bar r_a+c\sqrt{\frac{\ln t}{n_a}}$ | §4.5 |
+
+
+<!-- toc -->
+**Contents**
+
+- [PART 0 — CHEAT SHEET](#part-0--cheat-sheet)
+- [PART 1 — THE MDP FRAMEWORK](#part-1--the-mdp-framework)
+  - [1.1 Definition](#11-definition)
+  - [1.2 Policies and values](#12-policies-and-values)
+  - [1.3 The Bellman equations](#13-the-bellman-equations)
+- [PART 2 — DYNAMIC PROGRAMMING (the model is known)](#part-2--dynamic-programming-the-model-is-known)
+- [PART 3 — MODEL-FREE PREDICTION](#part-3--model-free-prediction)
+  - [3.1 Monte Carlo](#31-monte-carlo)
+  - [3.2 Temporal difference — the central idea](#32-temporal-difference--the-central-idea)
+  - [3.3 n-step and TD(λ)](#33-n-step-and-tdλ)
+- [PART 4 — MODEL-FREE CONTROL (tabular)](#part-4--model-free-control-tabular)
+  - [4.1 On-policy vs off-policy — the distinction to nail](#41-on-policy-vs-off-policy--the-distinction-to-nail)
+  - [4.2 The cliff — the canonical demonstration](#42-the-cliff--the-canonical-demonstration)
+  - [4.3 Maximization bias and Double Q-learning](#43-maximization-bias-and-double-q-learning)
+  - [4.4 Convergence conditions](#44-convergence-conditions)
+  - [4.5 Exploration](#45-exploration)
+  - [4.6 Dyna-Q — planning with a learned model](#46-dyna-q--planning-with-a-learned-model)
+- [PART 5 — FUNCTION APPROXIMATION](#part-5--function-approximation)
+  - [5.1 Why](#51-why)
+  - [5.2 The deadly triad](#52-the-deadly-triad)
+  - [5.3 DQN](#53-dqn)
+- [PART 6 — POLICY GRADIENT METHODS](#part-6--policy-gradient-methods)
+  - [6.1 Why optimize the policy directly](#61-why-optimize-the-policy-directly)
+  - [6.2 The policy gradient theorem](#62-the-policy-gradient-theorem)
+  - [6.3 Baselines and the variance ladder](#63-baselines-and-the-variance-ladder)
+  - [6.4 Actor-critic and GAE](#64-actor-critic-and-gae)
+  - [6.5 TRPO and PPO](#65-trpo-and-ppo)
+  - [6.6 Continuous control](#66-continuous-control)
+- [PART 7 — ADVANCED AND APPLIED](#part-7--advanced-and-applied)
+  - [7.1 Model-based RL](#71-model-based-rl)
+  - [7.2 Offline RL](#72-offline-rl)
+  - [7.3 Multi-agent, hierarchy, and the rest](#73-multi-agent-hierarchy-and-the-rest)
+  - [7.4 RLHF — the RL most people now actually ship](#74-rlhf--the-rl-most-people-now-actually-ship)
+  - [7.5 Practical debugging checklist](#75-practical-debugging-checklist)
+- [PART 8 — RAPID-FIRE Q&A](#part-8--rapid-fire-qa)
+- [PART 9 — COVERAGE INDEX](#part-9--coverage-index)
+- [PART 10 — 10-DAY PLAN](#part-10--10-day-plan)
+<!-- /toc -->
+
 ---
 
 # PART 0 — CHEAT SHEET

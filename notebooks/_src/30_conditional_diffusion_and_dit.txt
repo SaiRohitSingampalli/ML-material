@@ -1,0 +1,386 @@
+%%md
+# 30 · Conditional Generation — Guidance, Latent Diffusion, Diffusion Transformers and Evaluation
+
+Real image generators don't sample a random image; they generate *the image you asked for*. This notebook builds the main pieces of a modern text-to-image system in miniature, on 8×8 digits so everything trains on a laptop CPU in a few minutes:
+
+| Piece | Used in | Here |
+|---|---|---|
+| **Conditioning** on a label or prompt | every text-to-image model | class labels 0–9 |
+| **Classifier-free guidance** (CFG) | Stable Diffusion, Imagen, DALL·E | built from scratch, with the quality–diversity trade-off measured |
+| **Latent diffusion** | Stable Diffusion, Flux | an autoencoder + generation in its latent space |
+| **Diffusion transformer** (DiT) | Stable Diffusion 3, Sora, Flux | patches + adaLN conditioning |
+| **Evaluation**: Fréchet distance, precision/recall, memorisation | every paper | from scratch |
+| **Editing**: SDEdit, inpainting | image editors | from scratch |
+
+We use the flow-matching objective from notebook 29 (as Stable Diffusion 3 does); everything carries over to noise-prediction diffusion (notebook 21).
+
+Prerequisites: notebooks 16 (transformers), 21 (diffusion), 29 (flow matching).
+
+%%code
+import math, time
+import numpy as np
+import matplotlib.pyplot as plt
+import torch
+from torch import nn
+import torch.nn.functional as F
+from scipy import linalg
+from sklearn.datasets import load_digits
+plt.rcParams["figure.figsize"] = (5.5, 3.6)
+rng = np.random.default_rng(0); torch.manual_seed(0); torch.set_num_threads(2)
+
+digits = load_digits()
+X = torch.tensor(digits.data / 8.0 - 1.0, dtype=torch.float32)            # pixels scaled to [−1, 1]
+Y = torch.tensor(digits.target)
+perm = torch.randperm(len(X)); tr, te = perm[:1400], perm[1400:]
+X_tr, Y_tr, X_te, Y_te = X[tr], Y[tr], X[te], Y[te]
+
+def show(imgs, title="", n_cols=10, size=0.9):
+    imgs = np.asarray(imgs); n_rows = math.ceil(len(imgs) / n_cols)
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(n_cols * size, n_rows * size + 0.3))
+    for ax in np.atleast_1d(axes).ravel(): ax.axis("off")
+    for ax, im in zip(np.atleast_1d(axes).ravel(), imgs): ax.imshow(im.reshape(8, 8), cmap="gray_r", vmin=-1, vmax=1)
+    plt.suptitle(title, fontsize=10); plt.tight_layout(); plt.show()
+show(X_tr[:20], "real digits")
+
+%%md
+## 1. Measuring generated images first
+
+It is easy to make samples that *look* fine in a grid of 20 and fail in ways only numbers catch (missing classes, copies of the training set, low diversity). So we build the measuring tools before the models.
+
+1. **Feature extractor.** Distances between raw pixels say little about images, so metrics compare **features** from a classifier trained on real data. (FID uses an Inception network trained on ImageNet; here a small MLP trained on digits.)
+2. **Fréchet distance (FD / FID).** Fit a Gaussian to the features of real and of generated images, and compute
+$$ \text{FD} = \|\mu_r - \mu_g\|^2 + \operatorname{tr}\!\left(\Sigma_r + \Sigma_g - 2(\Sigma_r\Sigma_g)^{1/2}\right). $$
+   Lower is better; it penalises both wrong content (means) and wrong variety (covariances).
+3. **Precision and recall** (Kynkäänniemi et al., 2019). Draw a ball around each real image's features reaching its $k$-th nearest real neighbour; the union of balls approximates the "real manifold". **Precision** = fraction of generated images inside it (quality). Swap roles for **recall** (coverage of the real variety). FD mixes the two; these separate them.
+4. **Conditional accuracy**: does the classifier recognise the class we asked for?
+5. **Memorisation**: distance from each sample to its nearest *training* image, compared with real test images' distances.
+
+%%code
+class Classifier(nn.Module):
+    def __init__(self):
+        super().__init__(); self.body = nn.Sequential(nn.Linear(64, 256), nn.ReLU(), nn.Linear(256, 64), nn.ReLU()); self.head = nn.Linear(64, 10)
+    def features(self, x): return self.body(x)
+    def forward(self, x): return self.head(self.body(x))
+torch.manual_seed(0); clf = Classifier(); opt = torch.optim.Adam(clf.parameters(), 1e-3)
+for ep in range(300):
+    noisy = X_tr + 0.1 * torch.randn_like(X_tr)                           # mild noise: features robust to small artefacts
+    loss = F.cross_entropy(clf(noisy), Y_tr); opt.zero_grad(); loss.backward(); opt.step()
+clf.eval()
+with torch.no_grad(): print(f"feature classifier test accuracy: {(clf(X_te).argmax(1) == Y_te).float().mean():.3f}")
+
+@torch.no_grad()
+def feats(x): return clf.features(torch.as_tensor(x, dtype=torch.float32)).numpy().astype(np.float64)
+
+def frechet_distance(fa, fb):
+    mu_a, mu_b = fa.mean(0), fb.mean(0)
+    eye = 1e-6 * np.eye(fa.shape[1])                                     # dead ReLU features make Σ singular: add a tiny offset
+    Sa, Sb = np.cov(fa, rowvar=False) + eye, np.cov(fb, rowvar=False) + eye
+    covmean = linalg.sqrtm(Sa @ Sb).real
+    return float(((mu_a - mu_b) ** 2).sum() + np.trace(Sa + Sb - 2 * covmean))
+
+def precision_recall(real_f, gen_f, k=5):
+    def radii(f): d = np.linalg.norm(f[:, None] - f[None], axis=-1); return np.sort(d, 1)[:, k]
+    r_real, r_gen = radii(real_f), radii(gen_f)
+    d = np.linalg.norm(gen_f[:, None] - real_f[None], axis=-1)            # (gen, real)
+    precision = np.mean((d <= r_real[None]).any(1)); recall = np.mean((d.T <= r_gen[None]).any(1))
+    return precision, recall
+
+@torch.no_grad()
+def evaluate(samples, labels=None, name=""):
+    samples = torch.as_tensor(samples, dtype=torch.float32).clamp(-1, 1)
+    fg, fr = feats(samples), feats(X_te)
+    out = {"FD": frechet_distance(fr, fg)}
+    out["precision"], out["recall"] = precision_recall(fr, fg)
+    if labels is not None: out["cond. acc"] = (clf(samples).argmax(1) == torch.as_tensor(labels)).float().mean().item()
+    print(f"{name:>34}: " + " | ".join(f"{k} {v:.3f}" for k, v in out.items()))
+    return out
+
+# sanity checks of the metrics on things we understand
+evaluate(X_tr[:397], name="real training images (≈ best case)")
+evaluate(X_tr[:397] + 0.4 * torch.randn(397, 64), name="real + heavy noise")
+evaluate(X_tr[Y_tr[:2000] < 3][:397], name="real, but only digits 0–2")
+evaluate(X_tr[:397].mean(0, keepdim=True).repeat(397, 1), name="the average digit, 397 times");
+
+%%md
+The metrics behave as they should: noise hurts precision; three classes out of ten keep precision high but crush recall; a single repeated image is a disaster on every count. Keep this table in mind when reading the numbers below.
+
+## 2. A class-conditional generator
+
+The network now receives three inputs: the noisy image $x_t$, the time $t$, and the **class label** $c$. Training is flow matching as in notebook 29, using the label of each training image:
+$$ \mathcal L = \mathbb E\,\big\|v_\theta(x_t, t, c) - (x_1 - x_0)\big\|^2, \qquad x_t = (1-t)x_0 + t x_1. $$
+**Label dropout:** 10% of the time we replace $c$ with a special "no label" token (index 10). The same network therefore also learns the **unconditional** velocity, which classifier-free guidance needs.
+
+%%code
+NULL = 10                                                                # the "no label" token
+def time_embedding(t, dim=32):
+    freqs = torch.exp(-math.log(1000) * torch.arange(dim // 2) / (dim // 2))
+    ang = t * freqs[None] * 100
+    return torch.cat([ang.sin(), ang.cos()], 1)
+
+class CondMLP(nn.Module):
+    def __init__(self, d_in=64, hidden=512):
+        super().__init__(); self.label = nn.Embedding(11, 64)
+        self.net = nn.Sequential(nn.Linear(d_in + 32 + 64, hidden), nn.SiLU(), nn.Linear(hidden, hidden), nn.SiLU(),
+                                 nn.Linear(hidden, hidden), nn.SiLU(), nn.Linear(hidden, d_in))
+    def forward(self, x, t, c): return self.net(torch.cat([x, time_embedding(t), self.label(c)], 1))
+
+def train_cfm(model, data, labels, steps=4000, batch=256, lr=1e-3, p_uncond=0.1, seed=0):
+    torch.manual_seed(seed); opt = torch.optim.AdamW(model.parameters(), lr); t0 = time.time()
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, steps)
+    for step in range(steps):
+        idx = torch.randint(0, len(data), (batch,)); x1, c = data[idx], labels[idx].clone()
+        c[torch.rand(batch) < p_uncond] = NULL
+        x0 = torch.randn_like(x1); t = torch.rand(batch, 1); xt = (1 - t) * x0 + t * x1
+        loss = ((model(xt, t, c) - (x1 - x0)) ** 2).mean()
+        opt.zero_grad(); loss.backward(); opt.step(); sched.step()
+    print(f"trained {sum(p.numel() for p in model.parameters()):,} parameters for {steps} steps in {time.time() - t0:.0f} s")
+    return model
+
+@torch.no_grad()
+def sample(model, labels, w=1.0, n_steps=50, x0=None, t_start=0.0, d=64):
+    """Euler ODE sampler with classifier-free guidance: v = v_uncond + w (v_cond − v_uncond)."""
+    labels = torch.as_tensor(labels); n = len(labels)
+    x = torch.randn(n, d) if x0 is None else x0.clone()
+    ts = torch.linspace(t_start, 1, n_steps + 1)
+    for i in range(n_steps):
+        t = torch.full((n, 1), ts[i].item()); dt = (ts[i + 1] - ts[i]).item()
+        if w == 1.0: v = model(x, t, labels)
+        else:
+            v_c = model(x, t, labels); v_u = model(x, t, torch.full_like(labels, NULL)); v = v_u + w * (v_c - v_u)
+        x = x + dt * v
+    return x
+
+mlp = train_cfm(CondMLP(), X_tr, Y_tr)
+labels_eval = torch.arange(10).repeat_interleave(40)                    # 40 samples of each class
+torch.manual_seed(1); s_mlp = sample(mlp, labels_eval, w=1.0)
+show(s_mlp.view(10, 40, 64)[:, :6].permute(1, 0, 2).reshape(-1, 64), "conditional samples (columns = asked-for class 0–9), no guidance")
+evaluate(s_mlp, labels_eval, "MLP, conditional, w = 1");
+torch.manual_seed(1); evaluate(sample(mlp, torch.full((400,), NULL), w=1.0), name="MLP, unconditional (null label)");
+
+%%md
+## 3. Classifier-free guidance
+
+Conditional models often produce samples that only weakly reflect the condition. **Guidance** pushes harder. With a conditional velocity $v_c$ and an unconditional one $v_u$, sample with
+$$ v_{\text{guided}} = v_u + w\,(v_c - v_u). $$
+$w = 0$ ignores the label, $w = 1$ is the plain conditional model, and $w > 1$ **extrapolates** away from the unconditional prediction in the direction that makes the image "more like class $c$". In score terms, $w > 1$ samples from a sharpened distribution $\propto p(x)\,p(c\mid x)^w$: images that are very clearly of class $c$.
+
+The trade-off: higher $w$ ⇒ higher **fidelity** to the condition and higher precision, but lower **diversity** (recall). Text-to-image systems typically use $w \approx 3$–$7$.
+
+%%code
+rows = []
+for w in [0.0, 1.0, 1.5, 2.0, 3.0, 5.0, 8.0]:
+    torch.manual_seed(1); s = sample(mlp, labels_eval, w=w)
+    m = evaluate(s, labels_eval, f"guidance w = {w}")
+    within = np.mean([torch.pdist(s[labels_eval == k]).mean().item() for k in range(10)])
+    rows.append((w, m["FD"], m["precision"], m["recall"], m["cond. acc"], within))
+r = np.array(rows)
+fig, axes = plt.subplots(1, 3, figsize=(15, 3.6))
+axes[0].plot(r[:, 0], r[:, 4], "o-"); axes[0].set_title("class accuracy of samples"); axes[0].set_xlabel("guidance w")
+axes[1].plot(r[:, 0], r[:, 2], "o-", label="precision"); axes[1].plot(r[:, 0], r[:, 3], "o-", label="recall"); axes[1].legend(); axes[1].set_xlabel("guidance w")
+axes[2].plot(r[:, 0], r[:, 5], "o-"); axes[2].set_title("diversity within a class (mean pixel distance)"); axes[2].set_xlabel("guidance w")
+plt.tight_layout(); plt.show()
+torch.manual_seed(3); grid = torch.cat([sample(mlp, torch.arange(10), w=w) for w in [0.0, 1.0, 3.0, 8.0]])
+show(grid, "rows: w = 0, 1, 3, 8 (same starting noise)")
+
+%%md
+Class accuracy climbs with $w$ while diversity within each class shrinks; at very large $w$ images become saturated, exaggerated versions of each digit. The Fréchet distance is a compromise and is usually best at a moderate $w$.
+
+**Why it's "classifier-free":** the original *classifier guidance* (Dhariwal & Nichol, 2021) added the gradient of a separate noisy-image classifier. CFG gets the same effect from the generator itself, at the cost of two network evaluations per step (cond and uncond, batched together in practice). With text prompts, the "unconditional" branch is often replaced by a **negative prompt** ("blurry, low quality"), steering away from it.
+
+## 4. Latent diffusion: generate in a compressed space
+
+Generating a 1024×1024 image in pixel space means running a huge network on 3 million numbers at every step. **Latent diffusion** (Rombach et al., 2022 — Stable Diffusion) first trains an **autoencoder** that compresses images (typically 8× per side, so 48× fewer numbers), then runs the generative model in that latent space, and decodes once at the end.
+- The autoencoder handles perceptual detail (it's trained with reconstruction, perceptual and adversarial losses in practice).
+- The generator only has to model the "semantic" content, which is much cheaper.
+
+Here: compress 64 pixels to a 12-dimensional latent.
+
+%%code
+class AE(nn.Module):
+    def __init__(self, d_lat=12):
+        super().__init__()
+        self.enc = nn.Sequential(nn.Linear(64, 256), nn.SiLU(), nn.Linear(256, 128), nn.SiLU(), nn.Linear(128, d_lat))
+        self.dec = nn.Sequential(nn.Linear(d_lat, 128), nn.SiLU(), nn.Linear(128, 256), nn.SiLU(), nn.Linear(256, 64), nn.Tanh())
+torch.manual_seed(0); ae = AE(); opt = torch.optim.Adam(ae.parameters(), 1e-3)
+for step in range(3000):
+    idx = torch.randint(0, len(X_tr), (256,)); xb = X_tr[idx]; z = ae.enc(xb)
+    loss = F.mse_loss(ae.dec(z), xb) + 1e-3 * (z ** 2).mean()           # small penalty keeps the latent scale tame
+    opt.zero_grad(); loss.backward(); opt.step()
+with torch.no_grad():
+    Z_tr = ae.enc(X_tr); z_mu, z_sd = Z_tr.mean(0), Z_tr.std(0); Z_tr_n = (Z_tr - z_mu) / z_sd    # normalise latents (SD's "scale factor")
+    rec = ae.dec(ae.enc(X_te))
+print(f"autoencoder test reconstruction MSE: {F.mse_loss(rec, X_te):.4f}  (64 → 12 numbers)")
+evaluate(rec, name="autoencoder reconstructions (ceiling)");
+
+latent_model = train_cfm(CondMLP(d_in=12, hidden=256), Z_tr_n, Y_tr)
+@torch.no_grad()
+def sample_latent(labels, w):
+    z = sample(latent_model, labels, w=w, d=12); return ae.dec(z * z_sd + z_mu)
+torch.manual_seed(1); s_lat = sample_latent(labels_eval, 3.0)
+evaluate(s_lat, labels_eval, "latent model, w = 3")
+torch.manual_seed(1); evaluate(sample(mlp, labels_eval, w=3.0), labels_eval, "pixel model, w = 3")
+p_pix = sum(p.numel() for p in mlp.parameters()); p_lat = sum(p.numel() for p in latent_model.parameters())
+print(f"generator size: pixel {p_pix:,} params vs latent {p_lat:,} params ({p_pix / p_lat:.1f}× smaller); "
+      f"the decoder runs once, not at every step")
+show(s_lat.view(10, 40, 64)[:, :4].permute(1, 0, 2).reshape(-1, 64), "latent model samples, w = 3")
+
+%%md
+The latent model gets comparable (here even better) quality with a 4× smaller generator. Its ceiling is the autoencoder: it can never produce detail the decoder can't reconstruct (compare its numbers with the "reconstructions" row). That's why Stable Diffusion's VAE quality matters so much, and why newer models use latents with more channels.
+
+## 5. A diffusion transformer (DiT)
+
+U-Nets (convolutional encoder–decoders) were the standard denoiser until **DiT** (Peebles & Xie, 2023) showed that a plain transformer over image **patches** scales better. The recipe:
+1. **Patchify**: cut the (latent) image into $p\times p$ patches, flatten each, and project it to a token; add position embeddings.
+2. Run transformer blocks over the tokens.
+3. **Conditioning by adaLN-Zero**: compute a vector from (time + label) embeddings, and from it a per-block **scale, shift and gate** that modulate each LayerNorm and residual branch. The gates are initialised to **zero**, so every block starts as the identity — this made training much more stable than other conditioning schemes (cross-attention to text tokens is added on top in text-to-image models).
+4. **Unpatchify** the output tokens back into an image-shaped velocity.
+
+Here: 8×8 images → 16 patches of 2×2 pixels.
+
+%%code
+class DiTBlock(nn.Module):
+    def __init__(self, d, heads=4):
+        super().__init__()
+        self.norm1, self.norm2 = nn.LayerNorm(d, elementwise_affine=False), nn.LayerNorm(d, elementwise_affine=False)
+        self.attn = nn.MultiheadAttention(d, heads, batch_first=True)
+        self.mlp = nn.Sequential(nn.Linear(d, 4 * d), nn.GELU(), nn.Linear(4 * d, d))
+        self.ada = nn.Linear(d, 6 * d); nn.init.zeros_(self.ada.weight); nn.init.zeros_(self.ada.bias)   # adaLN-Zero
+    def forward(self, x, cond):
+        s1, b1, g1, s2, b2, g2 = self.ada(cond)[:, None].chunk(6, -1)
+        h = self.norm1(x) * (1 + s1) + b1; x = x + g1 * self.attn(h, h, h, need_weights=False)[0]
+        h = self.norm2(x) * (1 + s2) + b2; return x + g2 * self.mlp(h)
+
+class DiT(nn.Module):
+    def __init__(self, d=96, depth=4, patch=2, img=8):
+        super().__init__(); self.p, self.n = patch, (img // patch) ** 2; self.img = img
+        self.embed = nn.Linear(patch * patch, d); self.pos = nn.Parameter(torch.randn(1, self.n, d) * 0.02)
+        self.t_mlp = nn.Sequential(nn.Linear(32, d), nn.SiLU(), nn.Linear(d, d)); self.label = nn.Embedding(11, d)
+        self.blocks = nn.ModuleList([DiTBlock(d) for _ in range(depth)])
+        self.final_norm = nn.LayerNorm(d, elementwise_affine=False); self.final_ada = nn.Linear(d, 2 * d)
+        self.out = nn.Linear(d, patch * patch); nn.init.zeros_(self.out.weight); nn.init.zeros_(self.out.bias)
+    def patchify(self, x):                                   # (B, 64) → (B, 16, 4)
+        B, p, g = len(x), self.p, self.img // self.p
+        return x.view(B, g, p, g, p).permute(0, 1, 3, 2, 4).reshape(B, g * g, p * p)
+    def unpatchify(self, tok):
+        B, p, g = len(tok), self.p, self.img // self.p
+        return tok.view(B, g, g, p, p).permute(0, 1, 3, 2, 4).reshape(B, -1)
+    def forward(self, x, t, c):
+        cond = self.t_mlp(time_embedding(t)) + self.label(c)
+        h = self.embed(self.patchify(x)) + self.pos
+        for blk in self.blocks: h = blk(h, cond)
+        s, b = self.final_ada(cond)[:, None].chunk(2, -1)
+        return self.unpatchify(self.out(self.final_norm(h) * (1 + s) + b))
+
+dit = DiT(d=64, depth=3)
+xx = torch.randn(3, 64); print("patchify → unpatchify is the identity:", torch.allclose(dit.unpatchify(dit.patchify(xx)), xx))
+dit = train_cfm(dit, X_tr, Y_tr, steps=3000, batch=128, lr=1e-3)
+torch.manual_seed(1); s_dit = sample(dit, labels_eval, w=3.0)
+evaluate(s_dit, labels_eval, "DiT, w = 3")
+show(s_dit.view(10, 40, 64)[:, :4].permute(1, 0, 2).reshape(-1, 64), "DiT samples, w = 3")
+
+%%md
+At this tiny scale the DiT is behind the MLP for the same training budget: a 64-pixel image doesn't need attention, and transformers have weaker built-in assumptions, so they need more data and compute before they pay off. The point of DiT is **scaling**: its quality improves predictably with model size and compute (measured in GFLOPs per forward pass), like language models, and the same architecture handles video by adding a time axis to the patches (Sora's "spacetime patches"). Models like Stable Diffusion 3 and Flux combine DiT-style blocks with rectified-flow training, which is exactly the combination built here.
+
+## 6. Editing with a generative model
+
+A trained generator is also an editor.
+- **SDEdit**: take a real image, *partially* noise it (go back to time $t_0$ along the path), then solve the ODE forward from $t_0$ **with a different condition**. Small $t_0$ (lots of noise) = big changes; $t_0$ near 1 = small changes. The overall layout survives, the details follow the new condition.
+- **Inpainting**: at every step, overwrite the known pixels with a correctly-noised copy of the original, and let the model fill in the rest consistently.
+
+%%code
+@torch.no_grad()
+def sdedit(model, x_real, new_label, t0, w=3.0, n_steps=50):
+    noise = torch.randn_like(x_real); xt = (1 - t0) * noise + t0 * x_real
+    return sample(model, torch.full((len(x_real),), new_label), w=w, n_steps=n_steps, x0=xt, t_start=t0)
+
+@torch.no_grad()
+def inpaint(model, x_real, mask, label, w=3.0, n_steps=100):
+    """mask = 1 where pixels are known."""
+    n = len(x_real); x = torch.randn_like(x_real); noise = torch.randn_like(x_real); labels = torch.full((n,), label)
+    for i in range(n_steps):
+        t_now = i / n_steps; t = torch.full((n, 1), t_now)
+        known_t = (1 - t_now) * noise + t_now * x_real
+        x = mask * known_t + (1 - mask) * x                                         # paste in the known part
+        v_c = model(x, t, labels); v_u = model(x, t, torch.full_like(labels, NULL)); x = x + (v_u + w * (v_c - v_u)) / n_steps
+    return mask * x_real + (1 - mask) * x
+
+threes = X_te[Y_te == 3][:4]
+torch.manual_seed(0); edits = [sdedit(mlp, threes, 8, t0) for t0 in [0.7, 0.5, 0.3]]
+show(torch.cat([threes] + edits), "SDEdit '3' → '8'. Rows: original, t0 = 0.7 (small edit), 0.5, 0.3 (large edit)", n_cols=4, size=1.0)
+with torch.no_grad(): print("classifier reads the edits as:", [clf(e).argmax(1).tolist() for e in edits])
+
+sevens = X_te[Y_te == 7][:5]; mask = torch.zeros(64); mask[:32] = 1                        # keep the top half
+torch.manual_seed(0); filled = inpaint(mlp, sevens, mask, 7)
+show(torch.cat([sevens, sevens * mask - (1 - mask), filled]), "inpainting the bottom half. Rows: original, input, filled in", n_cols=5, size=1.0)
+
+%%md
+## 7. Memorisation, and evaluating other media
+
+Generators trained on small datasets can **copy** training images, a real legal and privacy issue at scale (Carlini et al., 2023, extracted near-copies of training images from Stable Diffusion). A simple check: compare each sample's distance to its nearest training image with the same distance for *real held-out* images.
+
+%%code
+def nn_dist(a, ref): return torch.cdist(a, ref).min(1).values
+d_test = nn_dist(X_te, X_tr); torch.manual_seed(1); d_gen = nn_dist(sample(mlp, labels_eval, w=3.0).clamp(-1, 1), X_tr)
+print(f"median distance to nearest training image: real test images {d_test.median():.2f} | generated {d_gen.median():.2f}")
+print(f"fraction of samples closer to a training image than 99% of real test images are: "
+      f"{(d_gen < d_test.quantile(0.01)).float().mean():.1%}")
+
+%%md
+Typical generated digits are no closer to the training set than fresh real digits are, so there is no wholesale copying. A small excess of very close samples (compare with the 1% expected for real images) is worth watching; inspecting those nearest pairs by eye is the usual next step. (Try training far longer on just 50 images to see the opposite.)
+
+**Evaluating other media** uses the same ideas with different feature extractors:
+| Medium | Common metrics | Caveats |
+|---|---|---|
+| Images | FID, precision/recall, **CLIPScore** (text–image agreement), human preference | FID needs thousands of samples and depends on the feature network; it under-rewards text rendering, hands, counting |
+| Audio | **FAD** (Fréchet audio distance), speaker similarity, word error rate of a speech recogniser | perceptual quality needs listening tests (MOS) |
+| Video | **FVD** (Fréchet video distance), temporal consistency, prompt adherence | short clips; motion quality is poorly captured |
+
+In practice, systems are evaluated with a mix: automatic metrics for regression testing, targeted benchmarks (e.g. counting, spatial relations, text rendering), and human pairwise preference for final decisions.
+
+## Pitfalls
+- **Reporting FID without its sample count and feature network.** FID is biased upward for small samples; only compare at equal sizes.
+- **Tuning guidance on FID alone.** Users usually prefer higher $w$ than the FID-optimal one; report the precision/recall or accuracy/diversity trade-off.
+- **Forgetting label dropout.** Without training the unconditional branch, CFG has nothing to extrapolate from.
+- **A weak autoencoder** caps a latent model's quality no matter how good the generator is.
+- **Never checking for memorisation**, especially on small or duplicated datasets.
+
+## Exercises
+
+**1.** Train the conditional MLP with `p_uncond=0` and then sample with $w = 3$ using the (untrained) null label. What happens?
+
+**2.** Try guidance with a "negative label": $v = v_{c} + w(v_c - v_{c'})$ with $c = 8$, $c' = 3$. Do the 8s look less like 3s?
+
+**3.** Measure FD for the DiT with 10, 25 and 100 sampling steps.
+
+%%code
+# Exercise 1
+no_drop = train_cfm(CondMLP(), X_tr, Y_tr, steps=2000, p_uncond=0.0)
+torch.manual_seed(1); evaluate(sample(no_drop, labels_eval, w=3.0), labels_eval, "Ex 1: no label dropout, w = 3")
+torch.manual_seed(1); evaluate(sample(mlp, labels_eval, w=3.0), labels_eval, "Ex 1: with label dropout, w = 3")
+
+# Exercise 2
+@torch.no_grad()
+def sample_negative(model, c, c_neg, n, w=2.0, n_steps=50):
+    x = torch.randn(n, 64); lc, ln = torch.full((n,), c), torch.full((n,), c_neg)
+    for i in range(n_steps):
+        t = torch.full((n, 1), i / n_steps); v_c = model(x, t, lc); v_n = model(x, t, ln); x = x + (v_c + w * (v_c - v_n)) / n_steps
+    return x
+torch.manual_seed(2); plain8 = sample(mlp, torch.full((200,), 8), w=1.0); torch.manual_seed(2); neg8 = sample_negative(mlp, 8, 3, 200)
+with torch.no_grad():
+    p3 = lambda s: F.softmax(clf(s.clamp(-1, 1)), 1)[:, 3].mean().item()
+print(f"Ex 2: average classifier P(3) for generated 8s — plain {p3(plain8):.4f}, with negative label '3' {p3(neg8):.4f}")
+
+# Exercise 3
+for k in [10, 25, 100]:
+    torch.manual_seed(1); evaluate(sample(dit, labels_eval, w=3.0, n_steps=k), labels_eval, f"Ex 3: DiT, {k} steps")
+
+%%md
+## Key takeaways
+- Measure before you look: **FD** for overall distribution match, **precision/recall** to separate quality from coverage, **conditional accuracy** for prompt adherence, and a **memorisation** check.
+- **Conditioning** is just another input; **label dropout** trains the unconditional model in the same network.
+- **Classifier-free guidance** $v_u + w(v_c - v_u)$ trades diversity for fidelity.
+- **Latent diffusion** moves generation into a compressed space; the autoencoder sets the quality ceiling.
+- **DiT** = patches + transformer + adaLN-Zero conditioning; it scales like language models.
+- Generators double as **editors** (SDEdit, inpainting) by starting the ODE part-way or constraining known pixels.
+
+**Interview track:** `GenAI_Engineering_Notes.md` Part 1 · next: notebook 31 (LLM post-training).

@@ -1,0 +1,420 @@
+%%md
+# 33 · Serving LLMs — Latency, Throughput, Memory and Cost, Measured
+
+Training a model happens once; serving it happens billions of times, so inference efficiency decides what an LLM product costs and how it feels. Notebook 17 introduced the KV cache, batching and quantisation. This notebook **measures** them on a real (small) transformer and builds the cost models behind the main serving techniques.
+
+**What you'll measure**
+1. The two phases of generation: **prefill** (time to first token, TTFT) and **decode** (time per output token, TPOT)
+2. The **KV cache**: speed-up, memory formula, and how grouped-query attention shrinks it
+3. **Batching**: throughput vs latency, and **static vs continuous batching** in a simulator
+4. **Paged attention**: why reserving memory for the maximum length wastes most of it
+5. **Quantisation**: int8 and int4 weights — memory, speed and accuracy
+6. **Speculative decoding**: a small draft model proposes, the big model verifies — identical outputs, fewer big-model steps
+7. Advanced: **chunked prefill** and **prefill/decode disaggregation**
+8. Turning throughput into **cost per million tokens**
+
+**Maturity and caveats.** Sections 1–5 describe techniques in every production serving stack (vLLM, TGI, TensorRT-LLM, SGLang). Sections 6–7 are widely deployed but configuration-dependent. All timings here are on a laptop CPU with a tiny model: absolute numbers will be very different on GPUs, where decode is limited by memory bandwidth rather than by Python overhead. The *shapes* of the curves and the cost models are what carry over.
+
+Prerequisites: notebooks 16–17 (transformers, KV cache).
+
+%%code
+import math, time, random, heapq, statistics
+import numpy as np
+import matplotlib.pyplot as plt
+import torch
+from torch import nn
+import torch.nn.functional as F
+plt.rcParams["figure.figsize"] = (5.5, 3.6)
+plt.rcParams["axes.grid"] = True; plt.rcParams["grid.alpha"] = 0.3
+torch.set_num_threads(2); torch.manual_seed(0); random.seed(0); np.random.seed(0)
+
+from text_data import load_corpus
+text = load_corpus()
+chars = sorted(set(text)); stoi = {c: i for i, c in enumerate(chars)}; V = len(chars)
+data = torch.tensor([stoi[c] for c in text])
+print(f"corpus: {len(text):,} characters, vocabulary {V}")
+
+def timeit(fn, repeat=5, warmup=1):
+    for _ in range(warmup): fn()
+    ts = []
+    for _ in range(repeat):
+        t0 = time.perf_counter(); fn(); ts.append(time.perf_counter() - t0)
+    return statistics.median(ts)
+
+%%md
+## A GPT with an explicit KV cache
+
+The model is a standard decoder-only transformer. The attention layer can run in two modes:
+- **without a cache**: attend over the whole sequence every time;
+- **with a cache**: store each layer's keys and values for past positions, and for a new token compute only its own query, key and value.
+
+It also supports **grouped-query attention** (GQA): several query heads share one key/value head, which shrinks the cache.
+
+%%code
+class Attention(nn.Module):
+    def __init__(self, d, n_heads, n_kv_heads):
+        super().__init__(); self.h, self.kv, self.hd = n_heads, n_kv_heads, d // n_heads
+        self.q = nn.Linear(d, d, bias=False); self.k = nn.Linear(d, n_kv_heads * self.hd, bias=False)
+        self.v = nn.Linear(d, n_kv_heads * self.hd, bias=False); self.o = nn.Linear(d, d, bias=False)
+    def forward(self, x, cache=None):
+        B, T, D = x.shape
+        q = self.q(x).view(B, T, self.h, self.hd).transpose(1, 2)
+        k = self.k(x).view(B, T, self.kv, self.hd).transpose(1, 2); v = self.v(x).view(B, T, self.kv, self.hd).transpose(1, 2)
+        if cache is not None:
+            if "k" in cache: k = torch.cat([cache["k"], k], 2); v = torch.cat([cache["v"], v], 2)
+            cache["k"], cache["v"] = k, v
+        rep = self.h // self.kv                                      # GQA: each KV head serves `rep` query heads
+        k_, v_ = k.repeat_interleave(rep, 1), v.repeat_interleave(rep, 1)
+        causal = T > 1                                               # a single new token may attend to everything cached
+        out = F.scaled_dot_product_attention(q, k_, v_, is_causal=causal and k_.shape[2] == T)
+        return self.o(out.transpose(1, 2).reshape(B, T, D))
+
+class Block(nn.Module):
+    def __init__(self, d, h, kv):
+        super().__init__(); self.n1, self.n2 = nn.LayerNorm(d), nn.LayerNorm(d); self.attn = Attention(d, h, kv)
+        self.mlp = nn.Sequential(nn.Linear(d, 4 * d), nn.GELU(), nn.Linear(4 * d, d))
+    def forward(self, x, cache=None):
+        x = x + self.attn(self.n1(x), cache); return x + self.mlp(self.n2(x))
+
+class GPT(nn.Module):
+    def __init__(self, d=256, layers=4, heads=8, kv_heads=8, ctx=512):
+        super().__init__(); self.ctx = ctx
+        self.tok = nn.Embedding(V, d); self.pos = nn.Embedding(ctx, d)
+        self.blocks = nn.ModuleList([Block(d, heads, kv_heads) for _ in range(layers)]); self.norm = nn.LayerNorm(d); self.head = nn.Linear(d, V, bias=False)
+    def forward(self, idx, caches=None, start=0):
+        x = self.tok(idx) + self.pos(torch.arange(start, start + idx.shape[1]))
+        for i, b in enumerate(self.blocks): x = b(x, None if caches is None else caches[i])
+        return self.head(self.norm(x))
+
+def train_lm(model, steps, batch=32, ctx=128, lr=2e-3, seed=0):
+    torch.manual_seed(seed); opt = torch.optim.AdamW(model.parameters(), lr); t0 = time.time()
+    for s in range(steps):
+        ix = torch.randint(0, len(data) - ctx - 1, (batch,)); x = torch.stack([data[i:i + ctx] for i in ix]); y = torch.stack([data[i + 1:i + ctx + 1] for i in ix])
+        loss = F.cross_entropy(model(x).reshape(-1, V), y.reshape(-1)); opt.zero_grad(); loss.backward(); opt.step()
+    return loss.item(), time.time() - t0
+
+target = GPT(d=256, layers=4, heads=8, kv_heads=8)
+loss, dt = train_lm(target, 300)
+print(f"target model: {sum(p.numel() for p in target.parameters()):,} parameters, trained {dt:.0f} s, final loss {loss:.2f}")
+target.eval();
+
+%%md
+## 1. Prefill and decode
+
+Generating a response has two phases with very different costs:
+- **Prefill** processes the whole prompt in *one* forward pass (all positions in parallel), fills the KV cache and produces the first token. Its cost grows with prompt length; its latency is the **time to first token** (TTFT).
+- **Decode** then generates one token per forward pass. Each pass does little computation (one token), but must read **all the weights** (and the KV cache) from memory. Its latency is the **time per output token** (TPOT, also called inter-token latency).
+
+On GPUs, prefill is **compute-bound** (big matrix multiplications) and decode is **memory-bandwidth-bound** (tiny matrix-vector products that must stream every weight). That asymmetry drives almost every serving optimisation below.
+
+%%code
+@torch.inference_mode()
+def generate(model, prompt_ids, n_new, use_cache=True, greedy=True):
+    idx = prompt_ids.clone(); caches = [dict() for _ in model.blocks] if use_cache else None
+    t0 = time.perf_counter(); logits = model(idx, caches); ttft = None; times = []
+    for i in range(n_new):
+        nxt = logits[:, -1].argmax(-1, keepdim=True)
+        if ttft is None: ttft = time.perf_counter() - t0
+        idx = torch.cat([idx, nxt], 1); t1 = time.perf_counter()
+        logits = model(nxt, caches, start=idx.shape[1] - 1) if use_cache else model(idx)
+        times.append(time.perf_counter() - t1)
+    return idx, ttft, times
+
+prompt_lengths = [16, 64, 128, 256, 384]
+ttfts = []
+for L in prompt_lengths:
+    p = data[:L][None]; ttfts.append(statistics.median(generate(target, p, 1)[1] for _ in range(5)))
+_, _, tpot = generate(target, data[:64][None], 64)
+for L, t in zip(prompt_lengths, ttfts): print(f"prompt of {L:>3} tokens: TTFT {t * 1e3:6.1f} ms  ({t / L * 1e6:5.0f} µs per prompt token)")
+print(f"decode: median TPOT {np.median(tpot) * 1e3:.1f} ms per token  → a 64-token prompt prefills {64 / (ttfts[1] / np.median(tpot)):.0f}× faster per token than decoding")
+
+%%md
+Prefill handles each prompt token far more cheaply than decode handles each output token, because it processes them all in one pass. This is why output tokens are priced several times higher than input tokens by API providers, and why long prompts are relatively cheap but long outputs are slow.
+
+## 2. The KV cache
+
+Without a cache, generating token $t$ re-runs the model over all $t$ previous tokens: total work grows as $O(n^2)$ passes over tokens. With a cache, each step processes one new token and attends over stored keys/values.
+
+%%code
+p = data[:32][None]
+_, _, t_cache = generate(target, p, 200, use_cache=True)
+_, _, t_nocache = generate(target, p, 200, use_cache=False)
+out_c, _, _ = generate(target, p, 50, use_cache=True); out_n, _, _ = generate(target, p, 50, use_cache=False)
+print("cached and uncached generation produce identical tokens:", torch.equal(out_c, out_n))
+print(f"total time for 200 tokens: with cache {sum(t_cache):.2f} s, without {sum(t_nocache):.2f} s ({sum(t_nocache) / sum(t_cache):.1f}× slower)")
+plt.plot(np.array(t_nocache) * 1e3, label="no cache (re-process everything)"); plt.plot(np.array(t_cache) * 1e3, label="KV cache")
+plt.xlabel("output token #"); plt.ylabel("ms per token"); plt.legend(); plt.title("Per-token latency as the sequence grows"); plt.show()
+
+%%md
+### How big is the cache?
+For every token, every layer stores a key and a value vector per KV head:
+$$ \text{KV bytes per token} = 2 \times n_{\text{layers}} \times n_{\text{kv heads}} \times d_{\text{head}} \times \text{bytes per number}. $$
+For large models this dominates GPU memory at long contexts and large batch sizes. **Multi-query attention** (MQA, one KV head) and **grouped-query attention** (GQA, a few KV heads) shrink it proportionally, with little quality loss; most current open models use GQA. (Other approaches compress keys and values into a smaller latent, e.g. DeepSeek's multi-head latent attention.)
+
+%%code
+def kv_bytes_per_token(layers, kv_heads, head_dim, bytes_per=2): return 2 * layers * kv_heads * head_dim * bytes_per
+configs = {   # illustrative shapes in the style of public 7–70B models (fp16/bf16 cache)
+    "7B-class, full multi-head (32 KV heads)": (32, 32, 128),
+    "8B-class, GQA (8 KV heads)": (32, 8, 128),
+    "70B-class, GQA (8 KV heads)": (80, 8, 128),
+    "7B-class, MQA (1 KV head)": (32, 1, 128),
+}
+print(f"{'configuration':>42} | KB/token | 32k-token context | batch 32 × 8k tokens")
+for name, (L, kvh, hd) in configs.items():
+    b = kv_bytes_per_token(L, kvh, hd)
+    print(f"{name:>42} | {b / 1024:>8.0f} | {b * 32_768 / 2 ** 30:>13.1f} GB | {b * 32 * 8192 / 2 ** 30:>15.1f} GB")
+
+# and measured on our model: memory actually held by the cache tensors
+for kvh in [8, 2, 1]:
+    m = GPT(d=256, layers=4, heads=8, kv_heads=kvh).eval(); caches = [dict() for _ in m.blocks]
+    with torch.inference_mode(): m(data[:400][None], caches)
+    used = sum(c["k"].numel() + c["v"].numel() for c in caches) * 4
+    print(f"our model with {kvh} KV heads: cache for 400 tokens = {used / 1024:.0f} KB (formula: {kv_bytes_per_token(4, kvh, 32, 4) * 400 / 1024:.0f} KB)")
+
+%%md
+At 32k tokens, a full multi-head 7B-class model needs 16 GB of cache *per sequence*; GQA cuts it 4×. Memory, not compute, limits how many users a GPU can serve at once.
+
+## 3. Batching: throughput vs latency
+
+Because decode is memory-bound, reading the weights once and applying them to **many sequences at once** is nearly free: throughput (tokens per second across all users) rises almost linearly with batch size, while each user's latency rises only slightly — until compute becomes the bottleneck.
+
+%%code
+@torch.inference_mode()
+def decode_step_time(model, batch, ctx_len=64, steps=8):
+    caches = [dict() for _ in model.blocks]; model(data[:ctx_len][None].repeat(batch, 1), caches)
+    nxt = torch.zeros(batch, 1, dtype=torch.long); t0 = time.perf_counter()
+    for s in range(steps): model(nxt, caches, start=ctx_len + s)
+    return (time.perf_counter() - t0) / steps
+
+batches = [1, 2, 4, 8, 16, 32, 64]
+step_times = [decode_step_time(target, b) for b in batches]
+for b, t in zip(batches, step_times):
+    print(f"batch {b:>3}: {t * 1e3:6.1f} ms per decode step | {b / t:7.0f} tokens/s total | {t * 1e3:6.1f} ms per token for each user")
+fig, ax = plt.subplots(1, 2, figsize=(11, 3.6))
+ax[0].plot(batches, [b / t for b, t in zip(batches, step_times)], "o-"); ax[0].set_xscale("log", base=2); ax[0].set_title("throughput (tokens/s)"); ax[0].set_xlabel("batch size")
+ax[1].plot(batches, np.array(step_times) * 1e3, "o-"); ax[1].set_xscale("log", base=2); ax[1].set_title("latency per token (ms)"); ax[1].set_xlabel("batch size")
+plt.tight_layout(); plt.show()
+
+%%md
+Even on a CPU, a batch of 64 delivers many times the throughput of a single sequence for a modest increase in per-token latency. On GPUs the effect is much larger.
+
+### Static vs continuous batching
+Requests arrive at different times and want different numbers of output tokens. **Static batching** waits to fill a batch, then runs it until the *longest* request finishes: short requests wait for long ones, and slots sit idle. **Continuous batching** (Orca, 2022; vLLM) works at the level of single decode steps: whenever a sequence finishes, its slot is immediately given to a waiting request.
+
+The simulator below uses the step-time curve we just measured as its cost model.
+
+%%code
+step_time_fn = lambda b: float(np.interp(b, batches, step_times)) if b > 0 else 0.0
+
+def simulate(policy, n_requests=400, rate=40.0, max_batch=32, seed=0):
+    r = np.random.default_rng(seed)
+    arrivals = np.cumsum(r.exponential(1 / rate, n_requests))
+    lengths = np.clip(r.lognormal(4.0, 0.8, n_requests).astype(int), 4, 600)       # output lengths: many short, a few very long
+    queue, running, t, i, done = [], [], 0.0, 0, {}
+    while len(done) < n_requests:
+        while i < n_requests and arrivals[i] <= t: queue.append(i); i += 1
+        if policy == "continuous":
+            while queue and len(running) < max_batch: running.append([queue.pop(0), 0])
+        elif not running and queue:                                                   # static: start a new batch only when the old one is finished
+            running = [[queue.pop(0), 0] for _ in range(min(max_batch, len(queue)))]
+        if not running:
+            t = arrivals[i] if i < n_requests else t; continue
+        t += step_time_fn(len(running))
+        for s in running: s[1] += 1
+        finished = [s for s in running if s[1] >= lengths[s[0]]]
+        for s in finished: done[s[0]] = t
+        if policy == "continuous" or len(finished) == len(running): running = [s for s in running if s[1] < lengths[s[0]]]
+        else:                                                                          # static: finished sequences keep their slot (padding) until all are done
+            for s in finished: s[1] = 10 ** 9
+            if all(s[1] >= lengths[s[0]] for s in running): running = []
+    lat = np.array([done[k] - arrivals[k] for k in range(n_requests)]); total = max(done.values()) - arrivals[0]
+    return lengths.sum() / total, np.percentile(lat, 50), np.percentile(lat, 95)
+
+for rate in [5, 15, 30]:
+    for pol in ["static", "continuous"]:
+        thr, p50, p95 = simulate(pol, rate=rate)
+        print(f"arrival rate {rate:>2}/s, {pol:>10} batching: throughput {thr:6.0f} tokens/s | latency p50 {p50:6.1f} s, p95 {p95:6.1f} s")
+
+%%md
+Continuous batching gives much lower latency at the same load, and higher throughput when the system is busy, because no slot ever waits for an unrelated long request. It is the default in every modern serving engine.
+
+## 4. Paged attention: memory without waste
+
+A naive server reserves a contiguous KV-cache buffer for each request's **maximum** possible length (e.g. 2,048 tokens), because it doesn't know in advance how long the output will be. Most requests finish far earlier, so most reserved memory is never used — and that wasted memory is memory that could have held more concurrent requests.
+
+**PagedAttention** (vLLM, 2023) borrows virtual memory from operating systems: the cache is stored in fixed-size **blocks** (e.g. 16 tokens), allocated on demand, with a per-request block table. Waste is at most one partially-filled block per request. Blocks can also be **shared** between requests with the same prefix (e.g. a long system prompt), which is the basis of **prefix caching**.
+
+%%code
+r = np.random.default_rng(1)
+prompt_len = r.integers(50, 800, 10_000); out_len = np.clip(r.lognormal(4.5, 0.9, 10_000).astype(int), 1, 2048 - 800)
+used = prompt_len + out_len
+MAX_LEN, BLOCK = 2048, 16
+reserved_contig = np.full_like(used, MAX_LEN); reserved_paged = np.ceil(used / BLOCK) * BLOCK
+print(f"average tokens actually used per request: {used.mean():.0f}")
+print(f"contiguous max-length reservation: utilisation {used.sum() / reserved_contig.sum():.1%}")
+print(f"paged ({BLOCK}-token blocks):            utilisation {used.sum() / reserved_paged.sum():.1%}")
+mem_tokens = 400_000                                                               # a cache budget, in tokens
+print(f"concurrent requests that fit in a {mem_tokens:,}-token cache: contiguous {mem_tokens // MAX_LEN}, paged ≈ {int(mem_tokens / reserved_paged.mean())}")
+sys_prompt = 1200; n_users = 50
+print(f"prefix caching: {n_users} requests sharing a {sys_prompt}-token system prompt store it once → saves {(n_users - 1) * sys_prompt:,} tokens of cache")
+
+%%md
+## 5. Quantisation: smaller weights, faster decode
+
+Decode speed is bounded by how fast weights can be read from memory, so **storing weights in fewer bits** speeds it up nearly in proportion, and lets bigger models fit on a GPU.
+- **Weight-only int8 / int4** with per-channel (or per-group) scales: $w \approx s \cdot q$, $q$ an integer. Methods like GPTQ and AWQ choose the rounding carefully using calibration data; plain rounding is shown here.
+- **Activations and the KV cache** can be quantised too (int8, fp8), with more care because activations have outliers.
+
+First the maths of the error (🔢 NumPy), then PyTorch's built-in dynamic int8 quantisation applied to our model (📦).
+
+%%code
+def quantise(W, bits, group=None):
+    """Symmetric per-row (or per-group) quantisation. Returns the dequantised matrix."""
+    qmax = 2 ** (bits - 1) - 1
+    Wg = W.reshape(-1, group) if group else W
+    scale = np.abs(Wg).max(1, keepdims=True) / qmax
+    return (np.clip(np.round(Wg / scale), -qmax - 1, qmax) * scale).reshape(W.shape)
+
+W = target.blocks[0].mlp[0].weight.detach().numpy(); x = np.random.default_rng(0).normal(size=(64, W.shape[1])).astype(np.float32)
+ref = x @ W.T
+for bits, group in [(8, None), (4, None), (4, 64), (3, 64)]:
+    Wq = quantise(W, bits, group); err = np.linalg.norm(x @ Wq.T - ref) / np.linalg.norm(ref)
+    label = f"int{bits}" + (f", groups of {group}" if group else ", per row")
+    print(f"{label:>20}: relative output error {err:.4f} | memory {bits / 32:.3f}× of fp32 (+ scales)")
+
+import warnings
+warnings.filterwarnings("ignore", category=DeprecationWarning); warnings.filterwarnings("ignore", message=".*quantize_per")
+from torch.ao.quantization import quantize_dynamic   # deprecated in favour of the torchao package, still works
+q_model = quantize_dynamic(target, {nn.Linear}, dtype=torch.qint8)
+def size_mb(m): return sum(p.numel() * p.element_size() for p in m.state_dict().values() if hasattr(p, "element_size")) / 1e6
+ix = torch.randint(0, len(data) - 129, (16,)); xb = torch.stack([data[i:i + 128] for i in ix]); yb = torch.stack([data[i + 1:i + 129] for i in ix])
+with torch.inference_mode():
+    nll_f = F.cross_entropy(target(xb).reshape(-1, V), yb.reshape(-1)).item()
+    nll_q = F.cross_entropy(q_model(xb).reshape(-1, V), yb.reshape(-1)).item()
+t_f = decode_step_time(target, 8); t_q = decode_step_time(q_model, 8)
+print(f"\nPyTorch dynamic int8: validation loss {nll_f:.4f} → {nll_q:.4f} (perplexity ×{math.exp(nll_q - nll_f):.3f}); "
+      f"decode step {t_f * 1e3:.1f} → {t_q * 1e3:.1f} ms on this CPU")
+
+%%md
+int8 is nearly lossless; 4-bit rounding is much worse. **Grouping** (a separate scale for every 64 weights) helps, and helps more on real large models, whose weights have outlier channels that ruin a single per-row scale. Production 4-bit methods (GPTQ, AWQ) add smarter rounding chosen with calibration data on top of grouping. On this CPU, int8 speed depends on the available kernels; on GPUs with int4/int8 kernels, decode speed-ups of 2–3× are typical.
+
+## 6. Speculative decoding
+
+Decode runs the big model once per token, mostly waiting on memory. **Speculative decoding** (Leviathan et al.; Chen et al., 2023) uses a small, fast **draft** model to guess the next $k$ tokens, then runs the big **target** model **once** over all $k$ guesses (a cheap prefill-like pass) to check them. All guesses up to the first mismatch are accepted, plus the target's own token at the mismatch. With greedy decoding the output is **identical** to the target's own; with sampling, a rejection-sampling rule keeps the output distribution exactly the same.
+
+The speed-up depends on the **acceptance rate** and on how much cheaper the draft is. (Variants: Medusa adds extra prediction heads to the target itself; EAGLE drafts from the target's hidden features; n-gram/"prompt lookup" drafting copies from the prompt.)
+
+%%code
+draft = GPT(d=96, layers=2, heads=4, kv_heads=4)
+dl, ddt = train_lm(draft, 400, seed=1); draft.eval();
+print(f"draft model: {sum(p.numel() for p in draft.parameters()):,} parameters ({sum(p.numel() for p in target.parameters()) / sum(p.numel() for p in draft.parameters()):.0f}× smaller), loss {dl:.2f}")
+
+@torch.inference_mode()
+def speculative_generate(target, draft, prompt, n_new, k=4):
+    seq = prompt.clone(); target_calls = draft_calls = accepted_total = proposed_total = 0
+    while seq.shape[1] - prompt.shape[1] < n_new:
+        guess = seq.clone()
+        for _ in range(k):                                                   # draft proposes k tokens (greedy)
+            guess = torch.cat([guess, draft(guess[:, -draft.ctx:])[:, -1].argmax(-1, keepdim=True)], 1); draft_calls += 1
+        logits = target(guess[:, -target.ctx:]); target_calls += 1           # target scores all k positions in ONE pass
+        L = seq.shape[1]; preds = logits[0, -(k + 1):].argmax(-1)            # target's choice after each prefix
+        n_acc = 0
+        while n_acc < k and guess[0, L + n_acc] == preds[n_acc]: n_acc += 1
+        seq = torch.cat([seq, guess[:, L:L + n_acc], preds[n_acc].view(1, 1)], 1)   # accepted guesses + target's own next token
+        accepted_total += n_acc; proposed_total += k
+    return seq[:, :prompt.shape[1] + n_new], target_calls, draft_calls, accepted_total / proposed_total
+
+@torch.inference_mode()
+def plain_generate(model, prompt, n_new):
+    seq = prompt.clone()
+    for _ in range(n_new): seq = torch.cat([seq, model(seq[:, -model.ctx:])[:, -1].argmax(-1, keepdim=True)], 1)
+    return seq
+
+prompt = data[1000:1064][None]; N = 120
+t0 = time.perf_counter(); ref_out = plain_generate(target, prompt, N); t_plain = time.perf_counter() - t0
+for k in [2, 4, 6]:
+    t0 = time.perf_counter(); spec_out, tc, dc, acc = speculative_generate(target, draft, prompt, N, k); t_spec = time.perf_counter() - t0
+    print(f"k = {k}: identical output: {torch.equal(spec_out, ref_out)} | acceptance rate {acc:.0%} | target passes {tc} instead of {N} "
+          f"| wall time {t_spec:.2f} s vs {t_plain:.2f} s ({t_plain / t_spec:.2f}×)")
+print("sample:", repr("".join(chars[i] for i in spec_out[0, 64:].tolist())[:100]))
+
+%%md
+The output is exactly the target's, with far fewer target passes. But a larger $k$ only pays off when guesses are usually accepted: with this weak draft, $k = 6$ wastes draft work and can end up slower than plain decoding. Wall-clock gains here are modest because, at this tiny size, the target isn't much slower than the draft and both are recomputed without a cache for simplicity; the potential speed-up is roughly (tokens per target pass) when the draft is negligible in cost — production systems report 2–3× for chat workloads.
+
+## 7. Advanced: chunked prefill and prefill/decode disaggregation
+
+Prefill and decode compete for the same GPU. A long prompt (say 30,000 tokens of a document) arriving at a busy server takes one big prefill step, and **every running decode stalls** behind it, so users see a hiccup in their token stream.
+- **Chunked prefill**: split the long prefill into chunks and interleave them with decode steps, bounding the stall at the cost of a slightly slower TTFT for the long request.
+- **Disaggregation** (e.g. DistServe, Splitwise, 2024): run prefill and decode on **separate** GPU pools, sized independently, and transfer the KV cache between them. Prefill pools optimise TTFT, decode pools optimise TPOT. This pays off at large scale and needs a fast interconnect; it is an active area.
+
+A simple cost model (from our measured costs) shows the effect on the *worst* gap between tokens seen by decoding users.
+
+%%code
+per_prefill_token = ttfts[-1] / prompt_lengths[-1]; decode_step = step_time_fn(16)
+def worst_gap(long_prompt, chunk=None):
+    if chunk is None: return decode_step + long_prompt * per_prefill_token                  # one monolithic prefill step
+    return decode_step + chunk * per_prefill_token                                           # each chunk shares a step with decodes
+for L in [2_000, 20_000]:
+    print(f"long prompt of {L:,} tokens arrives while 16 users decode: worst token gap "
+          f"{worst_gap(L) * 1e3:7.0f} ms unchunked | {worst_gap(L, 512) * 1e3:5.0f} ms with 512-token chunks | "
+          f"normal gap {decode_step * 1e3:.0f} ms")
+
+%%md
+## 8. From throughput to cost
+
+Serving cost per token is the hardware cost per second divided by tokens per second. Because throughput depends so strongly on batch size, **utilisation** drives cost.
+
+%%code
+def cost_per_million(gpu_dollars_per_hour, tokens_per_second, utilisation=1.0):
+    return gpu_dollars_per_hour / 3600 / (tokens_per_second * utilisation) * 1e6
+# illustrative numbers only: a GPU rented at $2.50/hour serving a mid-size model
+for name, tps in [("batch 1 (one user at a time)", 60), ("batch 32", 1500), ("batch 32 + int4 weights", 2500)]:
+    for util in [1.0, 0.3]:
+        print(f"{name:>30}, utilisation {util:.0%}: ${cost_per_million(2.50, tps, util):7.2f} per million output tokens")
+
+%%md
+The same hardware can differ in cost per token by 50× depending on batching, quantisation and how busy it is kept. That is why serving at scale is an engineering discipline of its own, and why providers charge less for batch (non-interactive) APIs: they can be scheduled at high utilisation.
+
+**Metrics to report for any serving setup:** TTFT (p50/p95/p99), TPOT or inter-token latency, end-to-end latency, throughput (tokens/s and requests/s) at a stated latency target ("goodput"), memory per request, and cost per million tokens — always with the workload's prompt and output length distributions, because every number depends on them.
+
+## Pitfalls
+- **Benchmarking with one request at a time** hides everything batching does; benchmark under realistic concurrent load.
+- **Averages only.** Users feel tail latency; report p95/p99.
+- **Ignoring the length distribution.** Throughput at 100-token outputs says little about 2,000-token outputs.
+- **Quantising without evaluating.** Check task accuracy, not just perplexity; long-context and reasoning tasks are often more sensitive.
+- **Forgetting KV-cache memory** when sizing: it limits concurrency more than the weights at long contexts.
+- **Speculative decoding with a poorly matched draft**: low acceptance rates can make it *slower*.
+
+## Exercises
+
+**1.** Using the formula, what batch size of 8k-token conversations fits in 40 GB of KV-cache memory for the 8B-class GQA configuration?
+
+**2.** Re-run the batching simulator with `max_batch=8`. What happens to the p95 latency of continuous batching at 30 requests/s?
+
+**3.** Run speculative decoding with a *random, untrained* draft model. What is the acceptance rate, and how many target passes are needed?
+
+%%code
+# Exercise 1
+b = kv_bytes_per_token(32, 8, 128)
+print(f"Ex 1: {b / 1024:.0f} KB/token × 8,192 tokens = {b * 8192 / 2 ** 30:.2f} GB per conversation → {int(40 * 2 ** 30 // (b * 8192))} conversations")
+
+# Exercise 2
+thr, p50, p95 = simulate("continuous", rate=30, max_batch=8)
+print(f"Ex 2: continuous batching, max batch 8, 30 req/s: throughput {thr:.0f} tokens/s, p95 latency {p95:.1f} s")
+
+# Exercise 3
+rand_draft = GPT(d=96, layers=2, heads=4, kv_heads=4).eval()
+out, tc, dc, acc = speculative_generate(target, rand_draft, prompt, 60, k=4)
+print(f"Ex 3: untrained draft: acceptance {acc:.0%}, {tc} target passes for 60 tokens (plain decoding: 60) — output still identical: "
+      f"{torch.equal(out, ref_out[:, :out.shape[1]])}")
+
+%%md
+## Key takeaways
+- **Prefill** is parallel and compute-bound (TTFT); **decode** is sequential and memory-bound (TPOT).
+- The **KV cache** turns $O(n^2)$ recomputation into $O(n)$ but costs memory: $2 \cdot L \cdot n_{kv} \cdot d_h$ numbers per token; **GQA/MQA** shrink it.
+- **Batching** multiplies throughput for a small latency cost; **continuous batching** removes head-of-line blocking; **paged attention** removes memory waste and enables prefix caching.
+- **Quantisation** (int8 nearly free; int4 with small groups) cuts memory and speeds decode.
+- **Speculative decoding** produces identical outputs with fewer target passes.
+- Cost per token depends more on **utilisation and batching** than on the hardware price.
+
+**Interview track:** `GenAI_Engineering_Notes.md` Part 4 · `ML_System_Design_Notes.md` (serving, capacity planning) · next: notebook 34 (self-supervised and multimodal learning).

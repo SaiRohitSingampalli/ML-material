@@ -2000,8 +2000,13 @@ def demo_scalar_autograd():
           f"gradient ACCUMULATES over both paths)")
 
 
-def demo_gradient_checks():
-    _hdr("1. GRADIENT CHECKING — every backward pass verified numerically")
+GRAD_CHECK_TOL = 1e-5
+
+
+def run_gradient_checks():
+    """Run every gradient check and RETURN [(name, relative_error), ...].
+    Used by demo_gradient_checks() for printing and by tests/ for asserting,
+    so a broken backward pass fails the test suite instead of just printing."""
     random.seed(0)
     X = Tensor([[random.gauss(0, 1) for _ in range(4)] for _ in range(5)])
     y = [random.randrange(3) for _ in range(5)]
@@ -2060,8 +2065,13 @@ def demo_gradient_checks():
                    gradient_check(lambda: vae.loss(Xv, fixed_eps=fixed)[0],
                                   vae.parameters(), n_checks=6)))
 
-    for name, err in checks:
-        status = "PASS" if err < 1e-5 else "FAIL"
+    return checks
+
+
+def demo_gradient_checks():
+    _hdr("1. GRADIENT CHECKING — every backward pass verified numerically")
+    for name, err in run_gradient_checks():
+        status = "PASS" if err < GRAD_CHECK_TOL else "FAIL"
         print(f"  {name:<40} rel.err {err:.2e}  {status}")
 
 

@@ -1,0 +1,173 @@
+# Coverage Matrix
+
+What this repository teaches, and how thoroughly. A topic *appearing* somewhere isn't the same as being *taught*, so each topic gets a separate mark for six kinds of evidence:
+
+| Dimension | Evidence required for ✅ |
+|---|---|
+| **Explained** | intuition, terminology and a worked example |
+| **Derived** | the equations, their assumptions, and a derivation where one is appropriate |
+| **Implemented** | runnable code: from scratch (🐍/🔢) and/or a library (📦) |
+| **Evaluated** | appropriate metrics, a comparison with a baseline or library, and at least one failure case |
+| **Practised** | exercises with worked solutions |
+| **Maintained** | executed by the test suite (`pytest -m slow` runs every notebook and script), primary references named, last reviewed date |
+
+✅ = meets the bar · ◐ = partial (e.g. explained but only sketched, or implemented without a failure case) · — = not covered.
+**Depth:** **I** = introduced (know what it is), **D** = developed (can implement and evaluate it), **A** = advanced (can debug it and reason about its limits).
+
+Where to find each topic: **NB** = notebook number in `notebooks/`; **Notes** = interview-track file and part/section; **Code** = companion `*_from_scratch.py`.
+
+Last reviewed: **2026-11-20**, against the tested environment in `requirements-lock.txt` (Python 3.13).
+
+---
+
+## Foundations
+
+| Topic | NB | Notes | Code | Expl. | Deriv. | Impl. | Eval. | Pract. | Maint. | Depth |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Python / NumPy / pandas primer | 00 | — | — | ✅ | — | ✅ | ◐ | ✅ | ✅ | I |
+| Probability, distributions, LLN/CLT (with conditions) | 13 | Probability_Statistics Parts 1–2 | stats | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Estimation, MLE/MAP, confidence intervals, bootstrap | 13 | Probability_Statistics Parts 3–4 | stats | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Hypothesis tests, power, multiple testing, A/B tests | 13, 22 | Probability_Statistics Parts 5–6 | stats, mlsys | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Linear algebra (SVD, eigen, conditioning) | 14 | Linear_Algebra | linear_algebra | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Calculus, gradients, Hessians, optimisation | 14 | Calculus | calculus | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Information theory (entropy, KL) | 13, 02 | ML §1.5 | ml | ✅ | ✅ | ◐ | ◐ | ◐ | ✅ | D |
+
+## Pattern recognition and probabilistic inference
+
+| Topic | NB | Notes | Code | Expl. | Deriv. | Impl. | Eval. | Pract. | Maint. | Depth |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Bayes classifier, Bayes error, minimum-risk decisions | 23 | AI_Foundations Part 1 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Reject option, error–reject curves | 23 | AI_Foundations §1.4 | — | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ | D |
+| LDA / QDA / Gaussian NB, generative vs discriminative | 04, 23 | AI_Foundations §1.5–1.6, ML §3.9 | ml | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Prior shift correction (EM) | 23 | AI_Foundations §1.7 | — | ✅ | ✅ | ✅ | ✅ | — | ✅ | D |
+| Bayesian networks, d-separation | 24 | AI_Foundations Part 2 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Exact inference: enumeration, variable elimination | 24 | AI_Foundations §2.3 | — | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ | D |
+| Sampling: rejection, likelihood weighting, Gibbs | 24 | AI_Foundations §2.4 | — | ✅ | ◐ | ✅ | ✅ | — | ✅ | D |
+| MRFs (Ising denoising), CRFs | 24 | AI_Foundations §2.5 | — | ✅ | ◐ | ✅ (MRF) | ✅ | — | ✅ | D (CRF: I) |
+| HMMs: forward–backward, Viterbi, Baum–Welch | 24 | AI_Foundations §2.6 | ml_part2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Variational inference, ELBO | 21 | ML §6.5, DL §8.2 | dl | ✅ | ✅ | ✅ (VAE) | ◐ | ◐ | ✅ | D |
+| Causal inference: do-operator, confounding, Simpson | 24, 36, 37 | ML §6.6, Probability_Statistics Part 10 | stats | ✅ | ◐ | ✅ | ✅ | ✅ | ✅ | D |
+
+## Statistical learning theory
+
+| Topic | NB | Notes | Code | Expl. | Deriv. | Impl. | Eval. | Pract. | Maint. | Depth |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Bias–variance decomposition | 03, 25 | ML §2.1 | ml | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Hoeffding, union bound, PAC sample complexity | 25 | AI_Foundations §3.2–3.3 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| VC dimension, shattering, Sauer's lemma | 25 | AI_Foundations §3.4 | — | ✅ | ◐ (proof sketches) | ✅ | ✅ | ✅ | ✅ | D |
+| Rademacher complexity | 25 | AI_Foundations §3.5 | — | ✅ | ◐ | ✅ | ◐ | — | ✅ | I |
+| Double descent, memorisation, implicit regularisation | 25 | AI_Foundations §3.6 | — | ✅ | ◐ | ✅ | ✅ | ✅ | ✅ | D |
+| No free lunch | 25 | AI_Foundations §3.7 | — | ✅ | ◐ | ✅ | ✅ | — | ✅ | I |
+
+## Classical machine learning
+
+| Topic | NB | Notes | Code | Expl. | Deriv. | Impl. | Eval. | Pract. | Maint. | Depth |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Linear regression, GD variants, regularisation | 01 | ML §3.1–3.2 | ml | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Logistic regression, softmax | 02 | ML §3.3 | ml | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Evaluation, CV, leakage, metrics | 03, 36 | ML §2.3–2.5 | ml | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| k-NN, Naive Bayes, SVM (kernels) | 04 | ML §3.4–3.6 | ml | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Trees, random forests, boosting (XGBoost maths) | 05, 11 | ML §3.7–3.8 | ml, ml_part2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Clustering, GMM/EM, PCA, t-SNE, anomaly detection | 06 | ML Part 4 | ml, ml_part2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Data preparation, EDA, pipelines | 08 | ML §2.6 | — | ✅ | — | ✅ | ✅ | ✅ | ✅ | A |
+| End-to-end project, calibration, cost-based thresholds | 09 | ML §2.4 | — | ✅ | ◐ | ✅ | ✅ | ✅ | ✅ | A |
+| Interpretability (PDP, SHAP, LIME, counterfactuals) | 10 | ML §2.8 | — | ✅ | ✅ (Shapley) | ✅ | ✅ | ✅ | ✅ | A |
+| Time series forecasting | 12 | ML §6.1 | ml_part2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Active learning | 26 | AI_Foundations §4.1 | — | ✅ | ◐ | ✅ | ✅ | ✅ | ✅ | D |
+| Semi-supervised learning | 26 | AI_Foundations §4.2 | — | ✅ | ◐ | ✅ | ✅ | ✅ | ✅ | D |
+| Distribution shift, importance weighting, domain adaptation | 22, 26 | AI_Foundations §4.3 | mlsys | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ | D |
+| Uncertainty: ensembles, MC dropout, conformal, OOD | 26 | AI_Foundations §4.4–4.6 | — | ✅ | ✅ (conformal) | ✅ | ✅ | ✅ | ✅ | D |
+| Real-data capstone (GLMs, grouped CV, causal estimate) | 37 | — | — | ✅ | ◐ | ✅ | ✅ | ✅ (open extensions) | ✅ | A |
+| Diagnosis and debugging exercises | 36 | ML Parts 2–3 | — | ✅ | — | ✅ | ✅ | ✅ | ✅ | A |
+
+## Classical AI
+
+| Topic | NB | Notes | Code | Expl. | Deriv. | Impl. | Eval. | Pract. | Maint. | Depth |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Uninformed search (BFS, DFS, IDS, UCS) | 27 | AI_Foundations §5.2 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| A\*, heuristics, admissibility, consistency | 27 | AI_Foundations §5.3 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Local search, simulated annealing | 27 | AI_Foundations §5.4 | — | ✅ | ◐ | ✅ | ✅ | — | ✅ | D |
+| Minimax, alpha–beta | 27 | AI_Foundations §5.5 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Monte Carlo tree search | 27 | AI_Foundations §5.6 | — | ✅ | ◐ | ✅ | ✅ | — | ✅ | D |
+| CSPs: backtracking, MRV/LCV, forward checking, AC-3 | 28 | AI_Foundations §6.1 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Propositional logic, resolution, DPLL/SAT | 28 | AI_Foundations §6.2–6.3 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Horn clauses, forward/backward chaining | 28 | AI_Foundations §6.4 | — | ✅ | ✅ | ✅ | ◐ | — | ✅ | D |
+| First-order logic, unification, Prolog | 28 | AI_Foundations §6.5 | — | ✅ | ◐ | ✅ | ◐ | ✅ | ✅ | I |
+| STRIPS planning and heuristics | 28 | AI_Foundations §6.6 | — | ✅ | ◐ | ✅ | ✅ | — | ✅ | D |
+| Knowledge representation (ontologies, description logics) | — | AI_Foundations §6.5 | — | ◐ | — | — | — | — | — | I |
+
+## Deep learning
+
+| Topic | NB | Notes | Code | Expl. | Deriv. | Impl. | Eval. | Pract. | Maint. | Depth |
+|---|---|---|---|---|---|---|---|---|---|---|
+| MLPs, backprop, autograd, gradient checking | 07 | DL Part 1 | dl | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Initialisation, normalisation, optimisers | 07 | DL Parts 2–3 | dl | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| CNNs, ResNets, augmentation | 15 | DL Part 5 | dl | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| RNNs, LSTM/GRU, BPTT | 16 | DL Part 6 | dl | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Attention, transformers | 16 | DL Part 7 | dl, nlp | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Self-supervised learning (contrastive, MAE, collapse) | 34 | GenAI Part 5, DL §9.2 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Graph neural networks | 20 | — (notebook only) | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Computer vision beyond classification (detection, segmentation) | — | DL §5.6 | — | ◐ | ◐ | — | — | — | — | I |
+| Distributed training, mixed precision, ZeRO/FSDP | 35 | GenAI Part 6 | — | ✅ | ✅ | ✅ (real DDP on CPU) | ✅ | ✅ | ✅ | D |
+
+## Generative AI
+
+| Topic | NB | Notes | Code | Expl. | Deriv. | Impl. | Eval. | Pract. | Maint. | Depth |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Autoencoders, VAEs, GANs, DDPM | 21 | DL Part 8 | dl | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Normalizing flows (RealNVP) | 29 | GenAI §1.1 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Flow matching, rectified flow, reflow | 29 | GenAI §1.2 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Conditioning, classifier-free guidance | 30 | GenAI §1.3 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Latent diffusion, diffusion transformers (DiT) | 30 | GenAI §1.4 | — | ✅ | ◐ | ✅ | ✅ | ✅ | ✅ | D |
+| Editing (SDEdit, inpainting) | 30 | GenAI §1.5 | — | ✅ | ◐ | ✅ | ◐ | — | ✅ | I |
+| Generative evaluation (FD, precision/recall, memorisation) | 30 | GenAI §1.6 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Audio and video generation | — | GenAI §1.6, §5.7 | — | ◐ | — | — | — | — | — | I |
+
+## NLP and LLMs
+
+| Topic | NB | Notes | Code | Expl. | Deriv. | Impl. | Eval. | Pract. | Maint. | Depth |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Tokenisation (BPE), retrieval (TF-IDF, BM25), embeddings | 17 | NLP Parts 1–2, 5 | nlp | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Language models, perplexity, tiny GPT, decoding | 17 | NLP Parts 3–4 | nlp | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| LoRA, quantisation, KV cache | 17, 33 | NLP Part 8 | nlp | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| RAG and its evaluation | 17 | NLP Part 9 | nlp | ✅ | ◐ | ✅ | ✅ | ✅ | ✅ | D |
+| SFT, data curation | 31 | GenAI §2.2 | — | ✅ | ◐ | ✅ | ✅ | ◐ | ✅ | D |
+| Reward models, reward hacking | 31 | GenAI §2.3–2.4 | — | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ | D |
+| DPO | 31 | GenAI §2.5 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| GRPO / RL with verifiable rewards | 31 | GenAI §2.6, RL §7.4 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Test-time compute, pass@k, distillation | 31 | GenAI §2.7–2.8 | — | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ | D |
+| Chain-of-thought / reasoning training | 31 | GenAI §2.6 | — | ✅ | — | ◐ (format only) | — | ◐ | ✅ | I |
+| LLM evaluation and contamination | 17, 31 | NLP Part 10, GenAI §2.9 | nlp | ✅ | ◐ | ✅ | ✅ | ◐ | ✅ | D |
+
+## Agents and applied GenAI
+
+| Topic | NB | Notes | Code | Expl. | Deriv. | Impl. | Eval. | Pract. | Maint. | Depth |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Agent loop, tools, schemas, MCP | 32 | GenAI §3.1–3.2 | — | ✅ | — | ✅ (simulated model) | ✅ | ✅ | ✅ | D |
+| Safety: permission gates, prompt injection, idempotency | 32 | GenAI §3.3 | — | ✅ | — | ✅ | ✅ | ✅ | ✅ | D |
+| Context management and memory | 32 | GenAI §3.4 | — | ✅ | ◐ (cost model) | ✅ | ✅ | ✅ | ✅ | D |
+| Agent evaluation: state checks, pass^k, cost | 32 | GenAI §3.5 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Agents with a real LLM | — | GenAI §3 | — | ◐ | — | ◐ (adapter sketch, not run) | — | — | — | I |
+
+## Production and systems
+
+| Topic | NB | Notes | Code | Expl. | Deriv. | Impl. | Eval. | Pract. | Maint. | Depth |
+|---|---|---|---|---|---|---|---|---|---|---|
+| ML system design: features, skew, registry, rollouts, drift | 22 | ML_System_Design | mlsys | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| LLM serving: TTFT/TPOT, batching, paging, speculative decoding | 33 | GenAI Part 4 | — | ✅ | ✅ | ✅ | ✅ (CPU-scale) | ✅ | ✅ | D |
+| Recommender systems | 19 | ML §6.2 | ml_part2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Reinforcement learning (bandits → PPO, RLHF) | 18 | RL | rl | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Multimodal: CLIP, VLMs, hallucination | 34 | GenAI §5.5–5.6 | — | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ | D |
+
+---
+
+## Known gaps (planned or out of scope)
+
+- **Real-LLM experiments.** Everything runs offline on CPUs; agents use a simulated model and post-training uses a tiny GPT. Adapter code for real APIs is shown but not executed.
+- **Computer vision beyond classification** (detection, segmentation, tracking) and **audio/video generation** are introduced in the notes only.
+- **Graph neural networks** have a notebook but no interview-track notes yet.
+- **Knowledge representation** (ontologies, description logics) and **CRFs** are introduced, not implemented.
+- **Reasoning with chain-of-thought training** is described and set up as an exercise, not trained end to end.
+- Exercise solutions are in the notebooks themselves; there are no separate graded assessments.
+
+Changes are recorded in [`CHANGELOG.md`](CHANGELOG.md).

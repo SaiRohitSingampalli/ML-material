@@ -29,8 +29,13 @@ def build(src, out, execute):
         nb.cells.append(new_markdown_cell(body) if kind == "md" else new_code_cell(body))
     if execute:
         from nbclient import NotebookClient
-        NotebookClient(nb, timeout=900, kernel_name="python3",
-                       resources={"metadata": {"path": str(out.parent)}}).execute()
+        from nbclient.exceptions import CellExecutionError
+        try:
+            NotebookClient(nb, timeout=900, kernel_name="python3",
+                           resources={"metadata": {"path": str(out.parent)}}).execute()
+        except CellExecutionError:
+            nbformat.write(nb, out)          # keep the partial outputs for debugging
+            raise
     nbformat.write(nb, out)
     print("built", out.name, len(nb.cells), "cells")
 

@@ -1,0 +1,418 @@
+%%md
+# 25 · Statistical Learning Theory — Why Does Learning Work at All?
+
+Every notebook so far trusted one idea: a model that does well on the training set (and on validation data) will do well on new data. Learning theory asks **when that is guaranteed, and how much data it takes**. Its answers explain cross-validation, regularisation and the bias–variance trade-off. Its failures, on deep networks, are among the most interesting open questions in ML.
+
+**What you'll learn**
+1. The **generalisation gap**, and why the best training score is optimistic
+2. **Hoeffding's inequality**: how far an average can stray from its expectation
+3. **Finite hypothesis classes**, the union bound, and **PAC learning**, with sample-complexity formulas
+4. **Shattering** and the **VC dimension**, computed by brute force — 🐍 → 🔢 → 📦
+5. The **VC generalisation bound**, and how loose it is in practice
+6. **Rademacher complexity**: measuring capacity on *your* data
+7. Where classical theory breaks: networks that **memorise random labels**, and **double descent**
+8. **No free lunch**: why there is no universally best algorithm
+
+Prerequisites: notebooks 03 (evaluation, bias–variance) and 13 (probability, CLT).
+
+%%code
+import itertools, math, random
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.optimize import linprog
+plt.rcParams["figure.figsize"] = (5.5, 3.6)
+plt.rcParams["axes.grid"] = True; plt.rcParams["grid.alpha"] = 0.3
+rng = np.random.default_rng(0); random.seed(0)
+
+%%md
+## 1. The setting and the generalisation gap
+
+- Data points $(x, y)$ come **i.i.d.** from an unknown distribution $\mathcal D$.
+- A **hypothesis class** $\mathcal H$ is the set of models we're allowed to pick from (all lines, all depth-3 trees, all networks of a given shape…).
+- The **true risk** of $h$ is $R(h) = P_{\mathcal D}(h(x) \neq y)$. The **empirical risk** on $m$ training points is $\hat R(h) = \frac1m\sum_i \mathbb 1[h(x_i)\neq y_i]$.
+- **Empirical risk minimisation** (ERM) picks $\hat h = \arg\min_{h\in\mathcal H} \hat R(h)$.
+
+For a single *fixed* $h$, $\hat R(h)$ is an unbiased estimate of $R(h)$. But $\hat h$ was *chosen* because its $\hat R$ is small, so $\hat R(\hat h)$ is biased downwards. The more hypotheses we choose from, the bigger that bias. Here it is with pure noise: 1,000 random classifiers, 50 points, labels independent of everything.
+
+%%code
+m, n_hyp = 50, 1000
+y_noise = rng.integers(0, 2, m)
+preds = rng.integers(0, 2, (n_hyp, m))                  # 1,000 classifiers that guess at random
+train_err = (preds != y_noise).mean(1)
+best = train_err.argmin()
+print(f"best of {n_hyp} random classifiers: training error {train_err[best]:.2f}   (true error of every one: 0.50)")
+plt.hist(train_err, bins=30); plt.axvline(train_err[best], c="r", ls="--", label="the one ERM picks")
+plt.xlabel("training error"); plt.title("Choosing the best is choosing the luckiest"); plt.legend(); plt.show()
+
+%%md
+A training error of about 0.3 for a model that is pure coin flipping. This is the same effect as multiple testing in notebook 13, and the same reason a validation score used for tuning is optimistic (notebook 03). Learning theory puts a number on it.
+
+## 2. Hoeffding's inequality
+
+For $m$ independent variables in $[0,1]$ with mean $\mu$, the sample average $\bar X$ satisfies
+$$ P\big(|\bar X - \mu| > \epsilon\big) \le 2e^{-2m\epsilon^2}. $$
+Unlike the CLT, this holds for every $m$, not just asymptotically, and needs only boundedness. Applied to one fixed classifier's 0/1 losses: with probability at least $1-\delta$,
+$$ R(h) \le \hat R(h) + \sqrt{\frac{\ln(2/\delta)}{2m}}. $$
+
+%%code
+# 🐍 check the bound by simulation: fraction of samples whose mean strays by more than ε
+def stray_fraction(m, eps, p=0.3, trials=20_000):
+    bad = 0
+    for _ in range(trials):
+        mean = sum(random.random() < p for _ in range(m)) / m
+        bad += abs(mean - p) > eps
+    return bad / trials
+
+# 🔢 the same with NumPy (binomial draws)
+def stray_fraction_np(m, eps, p=0.3, trials=200_000):
+    return np.mean(np.abs(rng.binomial(m, p, trials) / m - p) > eps)
+
+print(f"{'m':>5} | {'ε':>4} | {'🐍 actual':>9} | {'🔢 actual':>9} | {'Hoeffding bound':>15}")
+for m_, eps in [(20, 0.2), (100, 0.1), (500, 0.05), (2000, 0.03)]:
+    print(f"{m_:>5} | {eps:>4} | {stray_fraction(m_, eps, trials=5000):>9.4f} | {stray_fraction_np(m_, eps):>9.4f} | {2 * math.exp(-2 * m_ * eps ** 2):>15.4f}")
+
+%%md
+The bound always holds, and it's loose by roughly a factor of 10–16 here, because it covers the worst case over every distribution on [0, 1].
+
+## 3. Finite hypothesis classes and PAC learning
+
+Hoeffding covers *one* hypothesis. ERM picks from many. The **union bound** ($P(A\cup B) \le P(A)+P(B)$) says that the chance that *any* of $|\mathcal H|$ hypotheses strays is at most $|\mathcal H|$ times the chance for one. So, with probability $\ge 1-\delta$, **simultaneously for every** $h \in \mathcal H$:
+$$ R(h) \le \hat R(h) + \sqrt{\frac{\ln|\mathcal H| + \ln(2/\delta)}{2m}}. $$
+The price of choosing among $|\mathcal H|$ models is only **logarithmic** in $|\mathcal H|$. Doubling the number of models costs a constant amount of extra data.
+
+**PAC learning** (Probably Approximately Correct, Valiant 1984): a class is PAC-learnable if, for any $\epsilon, \delta$, some number of samples $m(\epsilon, \delta)$ guarantees $R(\hat h) \le \epsilon$ with probability $\ge 1-\delta$. Two classic sample complexities for finite classes:
+- **Realizable** case (some $h \in \mathcal H$ is perfect): $m \ge \frac{1}{\epsilon}\left(\ln|\mathcal H| + \ln\frac1\delta\right)$
+- **Agnostic** case (no perfect $h$; compete with the best in $\mathcal H$): $m \ge \frac{2}{\epsilon^2}\left(\ln|\mathcal H| + \ln\frac2\delta\right)$
+
+Note $1/\epsilon$ versus $1/\epsilon^2$: when a perfect hypothesis exists, learning is much faster.
+
+%%code
+def m_realizable(H, eps, delta): return math.ceil((math.log(H) + math.log(1 / delta)) / eps)
+def m_agnostic(H, eps, delta): return math.ceil(2 * (math.log(H) + math.log(2 / delta)) / eps ** 2)
+print(f"{'|H|':>12} | {'ε':>5} | realizable m | agnostic m   (δ = 0.05)")
+for H in [10, 1_000, 10 ** 6, 2 ** 64]:
+    for eps in [0.1, 0.01]:
+        print(f"{H:>12.3g} | {eps:>5} | {m_realizable(H, eps, 0.05):>12,} | {m_agnostic(H, eps, 0.05):>10,}")
+
+%%md
+**Checking it.** Take the class of threshold classifiers $h_t(x) = \mathbb 1[x \ge t]$ on a grid of 1,001 thresholds in [0, 1]. The true threshold is 0.37, so we're in the realizable case. How often does ERM with the PAC sample size have error above $\epsilon$?
+
+%%code
+thresholds = np.linspace(0, 1, 1001); TRUE_T = 0.37
+eps, delta = 0.05, 0.05
+m_pac = m_realizable(len(thresholds), eps, delta)
+fails = 0; trials = 2000; errs = []
+for _ in range(trials):
+    x = rng.random(m_pac); y = x >= TRUE_T
+    consistent = [t for t in thresholds[::1] if np.all((x >= t) == y)]      # every hypothesis with zero training error
+    t_hat = consistent[0]                                                    # ERM: pick any consistent one
+    err = abs(t_hat - TRUE_T)                                                 # for uniform x, true error = distance between thresholds
+    errs.append(err); fails += err > eps
+print(f"PAC sample size for ε = δ = 0.05 and |H| = 1001: m = {m_pac}")
+print(f"fraction of runs with true error > ε: {fails / trials:.4f}  (guarantee: ≤ {delta})")
+print(f"average true error: {np.mean(errs):.4f}   (bound allowed {eps})")
+
+%%md
+The guarantee holds with a huge margin: the bound is a worst case. In practice the gap between bounds and reality is often one or two orders of magnitude, which is why practitioners trust held-out data more than bounds. The *shape* of the bounds — logarithmic in the number of models, $1/\epsilon$ vs $1/\epsilon^2$ — is the useful part.
+
+## 4. Infinite classes: shattering and the VC dimension
+
+All lines in the plane form an *infinite* class, so $\ln|\mathcal H| = \infty$ and the bound above is useless. But on any finite set of points, infinitely many lines produce only finitely many different labellings. What matters is how many **distinct behaviours** the class has.
+
+- $\mathcal H$ **shatters** a set of $m$ points if it can produce all $2^m$ labellings of them.
+- The **VC dimension** $d_{VC}(\mathcal H)$ is the size of the largest set it can shatter.
+
+| Class | VC dimension |
+|---|---|
+| thresholds on a line $\mathbb 1[x\ge t]$ | 1 |
+| intervals $\mathbb 1[a \le x \le b]$ | 2 |
+| linear classifiers (with bias) in $\mathbb R^d$ | $d + 1$ |
+| axis-aligned rectangles in $\mathbb R^2$ | 4 |
+| $\sin(\omega x)$ thresholds | $\infty$ (one parameter!) |
+
+The last row matters: VC dimension measures *expressiveness*, not the number of parameters.
+
+Let's compute shattering by brute force. For linear classifiers, "can a line produce this labelling?" is a linear-programming feasibility question: find $w, b$ with $y_i(w\cdot x_i + b) \ge 1$ for all $i$.
+
+%%code
+# 🐍 thresholds and intervals: try every candidate boundary between/around the sorted points
+def shatters_thresholds(points):
+    xs = sorted(points); cands = [xs[0] - 1] + [(a + b) / 2 for a, b in zip(xs, xs[1:])] + [xs[-1] + 1]
+    achievable = {tuple(x >= t for x in points) for t in cands}
+    return len(achievable) == 2 ** len(points)
+
+def shatters_intervals(points):
+    xs = sorted(points); cands = [xs[0] - 1] + [(a + b) / 2 for a, b in zip(xs, xs[1:])] + [xs[-1] + 1]
+    achievable = {tuple(a <= x <= b for x in points) for a in cands for b in cands}
+    return len(achievable) == 2 ** len(points)
+
+# 🔢 linear classifiers: LP feasibility for every labelling
+def linearly_separable(X, labels):
+    y = np.where(labels, 1.0, -1.0); n, d = X.shape
+    # variables (w, b); constraints  -y_i (w·x_i + b) <= -1
+    A = -y[:, None] * np.c_[X, np.ones(n)]
+    res = linprog(np.zeros(d + 1), A_ub=A, b_ub=-np.ones(n), bounds=[(None, None)] * (d + 1), method="highs")
+    return res.status == 0
+
+def shatters_linear(X):
+    return all(linearly_separable(X, labels) for labels in itertools.product([False, True], repeat=len(X)))
+
+print("thresholds shatter 1 point:", shatters_thresholds([0.3]), "| 2 points:", shatters_thresholds([0.3, 0.6]))
+print("intervals  shatter 2 points:", shatters_intervals([0.3, 0.6]), "| 3 points:", shatters_intervals([0.2, 0.5, 0.8]))
+tri = np.array([[0, 0], [1, 0], [0, 1]]); square = np.array([[0, 0], [1, 0], [0, 1], [1, 1]]); collinear = np.array([[0, 0], [1, 1], [2, 2]])
+print("lines in 2-D shatter a triangle:", shatters_linear(tri), "| 3 collinear points:", shatters_linear(collinear),
+      "| a square:", shatters_linear(square))
+
+# 📦 the same LP question answered by an SVM with a huge C (hard margin): perfect fit ⇔ separable
+from sklearn.svm import SVC
+def separable_svm(X, labels):
+    if len(set(labels)) < 2: return True
+    return SVC(kernel="linear", C=1e8).fit(X, labels).score(X, labels) == 1.0
+print("SVM agrees on all 16 square labellings:",
+      all(separable_svm(square, list(l)) == linearly_separable(square, np.array(l)) for l in itertools.product([False, True], repeat=4)))
+
+# 4 random points in general position are never shattered by lines (VC dim = 3)
+print("random 4-point sets shattered by lines:", sum(shatters_linear(rng.random((4, 2))) for _ in range(50)), "of 50")
+
+%%md
+The definition says "**some** set of size $d$ can be shattered" (three collinear points can't, but a triangle can) and "**no** set of size $d+1$ can" (the square fails on the XOR labelling, and every 4-point set fails on some labelling). Showing the second part is the hard half of every VC-dimension proof.
+
+### The growth function and Sauer's lemma
+The **growth function** $\Pi_{\mathcal H}(m)$ is the maximum number of distinct labellings $\mathcal H$ can produce on $m$ points. If $\mathcal H$ shatters everything, it's $2^m$. **Sauer's lemma**: if $d_{VC} = d$, then
+$$ \Pi_{\mathcal H}(m) \le \sum_{i=0}^{d}\binom{m}{i} \le \left(\frac{em}{d}\right)^d, $$
+a **polynomial** in $m$ instead of an exponential. That's the bridge from infinite classes back to a union bound.
+
+%%code
+def count_labellings_linear(X):
+    return sum(linearly_separable(X, np.array(l)) for l in itertools.product([False, True], repeat=len(X)))
+print(f"{'m':>3} | lines achieve | Sauer bound (d=3) | 2^m")
+for m_ in range(1, 8):
+    X = rng.random((m_, 2))
+    print(f"{m_:>3} | {count_labellings_linear(X):>13} | {sum(math.comb(m_, i) for i in range(4)):>17} | {2 ** m_}")
+
+%%md
+For points in general position, lines achieve exactly the Sauer count up to $m = 3$ and then fall behind the bound ($2\binom{m-1}{0} + 2\binom{m-1}{1} + 2\binom{m-1}{2}$ is the exact count, Cover 1965). Either way, the growth is polynomial, not $2^m$.
+
+## 5. The VC bound, and how loose it is
+
+Replacing $|\mathcal H|$ with the growth function gives the **VC generalisation bound** (one common form): with probability $\ge 1-\delta$, for all $h \in \mathcal H$,
+$$ R(h) \le \hat R(h) + \sqrt{\frac{8}{m}\left(d_{VC}\ln\frac{2em}{d_{VC}} + \ln\frac4\delta\right)}. $$
+Two consequences:
+1. **Every class with finite VC dimension is PAC-learnable**, and (the converse) a class with infinite VC dimension is not. This is the "fundamental theorem of statistical learning".
+2. A rule of thumb: you need on the order of **10 × $d_{VC}$** examples for decent generalisation.
+
+How useful is the number itself?
+
+%%code
+def vc_gap(d, m, delta=0.05):
+    if m <= d: return float("inf")                 # fewer examples than the VC dimension: no guarantee at all
+    return math.sqrt(8 / m * (d * math.log(2 * math.e * m / d) + math.log(4 / delta)))
+print(f"{'model':>30} | {'d_VC ≈':>10} | {'m':>9} | VC gap bound")
+for name, d, m_ in [("linear, 10 features", 11, 1_000), ("linear, 10 features", 11, 100_000),
+                    ("linear, 1,000 features", 1001, 100_000), ("small CNN (~1M params)", 10 ** 6, 60_000)]:
+    g = vc_gap(d, m_)
+    print(f"{name:>30} | {d:>10,} | {m_:>9,} | {g:.3f}" + ("   ← vacuous (> 1)" if g > 1 else ""))
+
+%%md
+For small linear models with lots of data, the bound is meaningful. For a neural network whose VC dimension is on the order of its parameter count, the bound exceeds 1 — or, with fewer examples than $d_{VC}$, doesn't apply at all: it says the error is at most 100%, which we already knew. Yet that network might have 1% test error. The next sections show why classical capacity measures can't explain this.
+
+### Experiment: the VC bound versus reality
+Polynomial classifiers of increasing degree on a 2-D problem. The VC dimension of degree-$k$ polynomial boundaries in 2-D is the number of monomials, $\binom{k+2}{2}$.
+
+%%code
+from sklearn.preprocessing import PolynomialFeatures, StandardScaler
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import make_pipeline
+from sklearn.datasets import make_moons
+X_tr, y_tr = make_moons(80, noise=0.35, random_state=0); X_te, y_te = make_moons(20_000, noise=0.35, random_state=1)
+rows = []
+for k in [1, 2, 3, 5, 8, 12, 16]:
+    model = make_pipeline(PolynomialFeatures(k), StandardScaler(), LogisticRegression(C=1e4, max_iter=20_000)).fit(X_tr, y_tr)
+    d = math.comb(k + 2, 2); tr = 1 - model.score(X_tr, y_tr); te = 1 - model.score(X_te, y_te)
+    rows.append((k, d, tr, te, tr + vc_gap(d, len(X_tr))))
+    print(f"degree {k:>2}: d_VC = {d:>3} | train error {tr:.3f} | test error {te:.3f} | VC upper bound {rows[-1][-1]:.2f}")
+r = np.array(rows)
+plt.plot(r[:, 0], r[:, 2], "o-", label="training error"); plt.plot(r[:, 0], r[:, 3], "o-", label="test error")
+plt.plot(r[:, 0], np.minimum(r[:, 4], 1.5), "o--", label="VC bound (clipped)")
+plt.xlabel("polynomial degree"); plt.legend(fontsize=8); plt.title("Bound vs reality"); plt.show()
+
+%%md
+Training error falls with degree; test error has the familiar (here shallow) U shape, bottoming out around degree 3–5. The VC bound is vacuous everywhere at $m = 80$, but its *shape* points the same way: the extra capacity must be paid for with data. **Structural risk minimisation** chooses the model minimising "training error + capacity penalty"; in practice we use validation data or regularisation for the same purpose.
+
+## 6. Rademacher complexity: capacity measured on your data
+
+VC dimension is a worst case over all possible datasets. **Rademacher complexity** asks a data-dependent question: *how well can the class fit random ±1 noise on these particular inputs?*
+$$ \hat{\mathfrak R}_S(\mathcal H) = \mathbb E_\sigma\left[\sup_{h\in\mathcal H} \frac1m\sum_{i=1}^m \sigma_i h(x_i)\right], \quad \sigma_i \in\{-1,+1\} \text{ uniformly at random}. $$
+If the class can correlate with any noise pattern, it can memorise, and its fit on real labels means little. The resulting bound has gap $\approx 2\hat{\mathfrak R}_S + O(\sqrt{\ln(1/\delta)/m})$.
+
+For thresholds on a line we can compute the supremum exactly (try every split). For linear functions with $\|w\|_2 \le B$ the supremum has a closed form: $\sup_w \frac1m \sum \sigma_i w\cdot x_i = \frac Bm\|\sum_i\sigma_ix_i\|$.
+
+%%code
+def rademacher_thresholds(x, n_draws=300):
+    xs = np.sort(x); m_ = len(x); vals = []
+    for _ in range(n_draws):
+        s = rng.choice([-1, 1], m_)[np.argsort(x)]
+        # h(x) = +1 for x >= t, -1 otherwise; also allow the flipped version. Try all split positions.
+        cums = np.concatenate([[0], np.cumsum(s)]); total = s.sum()
+        corr = (total - 2 * cums) / m_                  # split at k: points < k get -1, ≥ k get +1
+        vals.append(np.abs(corr).max())
+    return np.mean(vals)
+
+def rademacher_linear(X, B, n_draws=300):
+    return np.mean([B / len(X) * np.linalg.norm(rng.choice([-1, 1], len(X)) @ X) for _ in range(n_draws)])
+
+print(f"{'m':>6} | thresholds | linear ‖w‖≤1, 10-D | linear ‖w‖≤10, 10-D")
+for m_ in [20, 100, 1_000, 10_000]:
+    x1 = rng.random(m_); X10 = rng.normal(size=(m_, 10)) / np.sqrt(10)
+    print(f"{m_:>6} | {rademacher_thresholds(x1):>10.3f} | {rademacher_linear(X10, 1):>18.3f} | {rademacher_linear(X10, 10):>19.3f}")
+
+%%md
+Complexity falls like $1/\sqrt m$, and it scales with the weight-norm bound $B$, not with the number of parameters. That is the theoretical reason **weight decay** (an L2 penalty, notebook 01) controls overfitting: it caps $B$. Norm-based and margin-based bounds of this kind are the main tools used to study modern networks.
+
+## 7. Where classical theory breaks
+
+### Networks memorise random labels
+Zhang et al. (2017) trained standard image classifiers on CIFAR-10 with **completely random labels**. They reached ~100% training accuracy. So the class has enough capacity to fit any labelling of the training set: its Rademacher complexity on that data is essentially maximal. Yet the *same* architecture, trained on the *true* labels, generalises well. Capacity alone can't be the explanation; how the training algorithm (SGD) and the data interact must matter. Let's reproduce it in miniature.
+
+%%code
+import torch
+from torch import nn
+from sklearn.datasets import load_digits
+torch.manual_seed(0)
+dig = load_digits(); X_all = torch.tensor(dig.data / 16.0, dtype=torch.float32); y_all = torch.tensor(dig.target)
+perm = torch.randperm(len(X_all)); tr_idx, te_idx = perm[:1000], perm[1000:]
+
+def train_mlp(y_train, epochs=800):
+    torch.manual_seed(0)
+    net = nn.Sequential(nn.Linear(64, 512), nn.ReLU(), nn.Linear(512, 512), nn.ReLU(), nn.Linear(512, 10))
+    opt = torch.optim.Adam(net.parameters(), 1e-3); hist = []
+    for ep in range(epochs):
+        opt.zero_grad(); loss = nn.functional.cross_entropy(net(X_all[tr_idx]), y_train); loss.backward(); opt.step()
+        if ep % 20 == 0 or ep == epochs - 1:
+            with torch.no_grad():
+                hist.append((ep, (net(X_all[tr_idx]).argmax(1) == y_train).float().mean().item(),
+                             (net(X_all[te_idx]).argmax(1) == y_all[te_idx]).float().mean().item()))
+    return np.array(hist)
+
+h_true = train_mlp(y_all[tr_idx])
+y_random = y_all[tr_idx][torch.randperm(1000)]              # shuffled labels: no relation to the images
+h_rand = train_mlp(y_random)
+print(f"true labels:   train acc {h_true[-1, 1]:.3f}, test acc {h_true[-1, 2]:.3f}")
+print(f"random labels: train acc {h_rand[-1, 1]:.3f}, test acc {h_rand[-1, 2]:.3f}  (chance = 0.10)")
+first_fit = lambda h: int(h[np.argmax(h[:, 1] >= 0.99), 0])
+print(f"steps to reach 99% training accuracy: true labels ≈ {first_fit(h_true)}, random labels ≈ {first_fit(h_rand)}")
+fig, ax = plt.subplots(figsize=(6, 3.6))
+ax.plot(h_true[:, 0], h_true[:, 1], label="true labels: train"); ax.plot(h_true[:, 0], h_true[:, 2], label="true labels: test")
+ax.plot(h_rand[:, 0], h_rand[:, 1], label="random labels: train"); ax.plot(h_rand[:, 0], h_rand[:, 2], label="random labels: test")
+ax.set_xlabel("full-batch step"); ax.set_ylabel("accuracy"); ax.legend(fontsize=8); ax.set_title("Same network, same capacity"); plt.show()
+
+%%md
+Notice also that random labels take **much longer** to fit: real structure is learned first, noise later. That ordering is one reason early stopping works.
+
+### Double descent
+Classical theory predicts a U-shaped test error as capacity grows. With **minimum-norm** least squares on random features, test error instead rises to a peak exactly where the model can just barely interpolate the training data (number of features $p$ ≈ number of examples $n$), then **falls again** as $p$ grows further. Past the peak, among the many models that fit the data perfectly, least squares picks the smallest-norm one, and that implicit regularisation gets *stronger* as $p$ grows.
+
+%%code
+n_dd, d_in = 100, 10
+w_true = rng.normal(size=d_in)
+def make_reg(n): X = rng.normal(size=(n, d_in)); return X, X @ w_true + 0.5 * rng.normal(size=n)
+Xtr_dd, ytr_dd = make_reg(n_dd); Xte_dd, yte_dd = make_reg(5000)
+W_feat = rng.normal(size=(d_in, 2000)) / np.sqrt(d_in)
+feat = lambda X, p: np.maximum(X @ W_feat[:, :p], 0)               # random ReLU features
+
+ps = [5, 10, 20, 40, 60, 80, 90, 95, 100, 105, 110, 120, 150, 200, 400, 800, 2000]
+test_mse = []
+for p in ps:
+    errs = []
+    for rep in range(5):
+        idx = rng.permutation(2000)[:p]; W_save = W_feat[:, idx]
+        F_tr = np.maximum(Xtr_dd @ W_save, 0); F_te = np.maximum(Xte_dd @ W_save, 0)
+        w = np.linalg.pinv(F_tr) @ ytr_dd                                 # minimum-norm least squares
+        errs.append(np.mean((F_te @ w - yte_dd) ** 2))
+    test_mse.append(np.median(errs))
+plt.plot(ps, test_mse, "o-"); plt.axvline(n_dd, ls="--", c="r", label=f"p = n = {n_dd} (interpolation threshold)")
+plt.xscale("log"); plt.yscale("log"); plt.xlabel("number of random features p"); plt.ylabel("test MSE"); plt.legend(fontsize=8)
+plt.title("Double descent"); plt.show()
+for p, e in zip(ps, test_mse):
+    if p in (10, 60, 100, 200, 2000): print(f"p = {p:>5}: test MSE {e:,.2f}")
+
+%%md
+The error explodes at $p = n$, where the system has exactly one solution and it is forced to fit the noise with huge weights. Far past the threshold, the over-parameterised model is better than any model at the classical "sweet spot". Large neural networks live on that right-hand side, which is part of why making them bigger often helps. (Adding explicit ridge regularisation removes the peak; try it in exercise 3.)
+
+The modern view: generalisation depends on the **data**, the **algorithm** (SGD's implicit bias towards simple, small-norm, flat solutions), and **norm/margin-based** capacity — not just on the size of $\mathcal H$. Approaches that give non-vacuous bounds for real networks include PAC-Bayes and compression bounds.
+
+## 8. No free lunch
+
+Wolpert's **no-free-lunch theorem**: averaged over *all possible* target functions, every learning algorithm has the same expected error on unseen points. A learner that does well on some problems must do badly on others. The practical meaning: **every successful algorithm encodes assumptions** (smoothness, linearity, locality, sparsity, translation invariance…), and it works exactly when those assumptions match the world.
+
+%%code
+# All 2^8 boolean functions of 3 bits. Train on 5 inputs, test on the 3 unseen ones.
+inputs = list(itertools.product([0, 1], repeat=3)); train_in, test_in = inputs[:5], inputs[5:]
+def learner_majority(train):             # predicts the most common training label
+    ones = sum(y for _, y in train); return lambda x: int(ones * 2 >= len(train))
+def learner_nearest(train):              # 1-NN in Hamming distance
+    return lambda x: min(train, key=lambda t: sum(a != b for a, b in zip(t[0], x)))[1]
+def learner_constant_zero(train): return lambda x: 0
+for name, L in [("majority", learner_majority), ("1-NN", learner_nearest), ("always 0", learner_constant_zero)]:
+    acc = []
+    for f in itertools.product([0, 1], repeat=8):
+        target = dict(zip(inputs, f)); h = L([(x, target[x]) for x in train_in])
+        acc.append(np.mean([h(x) == target[x] for x in test_in]))
+    print(f"{name:>9}: average accuracy on unseen inputs over all 256 targets = {np.mean(acc):.3f}")
+
+%%md
+Exactly 0.5 for every learner. Learning is only possible because real-world targets are not uniformly random functions.
+
+## Pitfalls
+- **Reading a bound as an estimate.** Bounds are worst-case guarantees, often loose by orders of magnitude. For an actual estimate, use a held-out test set (whose Hoeffding interval *is* tight, because it involves just one hypothesis).
+- **Equating capacity with parameter count.** One parameter can have infinite VC dimension; a million parameters with small norm can generalise.
+- **Forgetting the i.i.d. assumption.** Every result here assumes train and test come from the same distribution. Under shift (notebook 26) the guarantees are void.
+- **Ignoring selection.** Reporting the best of many configurations on the same data has the optimism of section 1. The union bound says how much.
+
+## Exercises
+
+**1.** A held-out test set of 2,000 examples gives 8% error. Use Hoeffding to give a 95% upper confidence bound on the true error. How many examples would halve the margin?
+
+**2.** Show by brute force that axis-aligned rectangles in 2-D shatter some 4-point set (try a diamond) but not the 5-point set formed by a diamond plus its centre.
+
+**3.** Add a ridge penalty (λ = 1) to the double-descent experiment (solve $(F^\top F + \lambda I)w = F^\top y$) and check that the peak disappears.
+
+%%code
+# Exercise 1
+m_t, err_t = 2000, 0.08
+margin = math.sqrt(math.log(1 / 0.05) / (2 * m_t))                     # one-sided Hoeffding
+print(f"Ex 1: true error ≤ {err_t + margin:.4f} with 95% confidence (margin {margin:.4f}); halving it needs 4× the data: {4 * m_t:,} examples")
+
+# Exercise 2
+def rect_labellings(P):
+    xs = sorted(set(P[:, 0])); ys = sorted(set(P[:, 1]))
+    xc = [xs[0] - 1] + xs + [xs[-1] + 1]; yc = [ys[0] - 1] + ys + [ys[-1] + 1]
+    labs = set()
+    for x0, x1 in itertools.combinations_with_replacement(xc, 2):
+        for y0, y1 in itertools.combinations_with_replacement(yc, 2):
+            labs.add(tuple((x0 <= p[0] <= x1) and (y0 <= p[1] <= y1) for p in P))
+    return len(labs)
+diamond = np.array([[0, 1], [1, 0], [0, -1], [-1, 0]]); diamond5 = np.vstack([diamond, [[0, 0]]])
+print(f"Ex 2: diamond → {rect_labellings(diamond)}/16 labellings; diamond + centre → {rect_labellings(diamond5)}/32")
+
+# Exercise 3
+ridge_mse = []
+for p in ps:
+    errs = []
+    for rep in range(5):
+        idx = rng.permutation(2000)[:p]; F_tr = np.maximum(Xtr_dd @ W_feat[:, idx], 0); F_te = np.maximum(Xte_dd @ W_feat[:, idx], 0)
+        w = np.linalg.solve(F_tr.T @ F_tr + 1.0 * np.eye(p), F_tr.T @ ytr_dd); errs.append(np.mean((F_te @ w - yte_dd) ** 2))
+    ridge_mse.append(np.median(errs))
+print(f"Ex 3: test MSE at p = n = 100: without ridge {test_mse[ps.index(100)]:,.2f}, with ridge {ridge_mse[ps.index(100)]:.2f}; "
+      f"worst over all p: {max(test_mse):,.1f} vs {max(ridge_mse):.2f}")
+
+%%md
+## Key takeaways
+- Choosing the best of many models makes its training score optimistic; the **union bound** says the cost grows only with $\ln|\mathcal H|$.
+- **Hoeffding** gives finite-sample guarantees for one fixed hypothesis — that's why a single untouched test set is trustworthy.
+- **PAC learning**: realizable needs $O(1/\epsilon)$ samples, agnostic $O(1/\epsilon^2)$.
+- **VC dimension** measures expressiveness (shattering), not parameter count; finite VC ⇔ learnable.
+- Classical bounds are vacuous for deep networks; **norms, margins, implicit regularisation and data** matter (random-label memorisation, double descent).
+- **No free lunch**: every learner wins only by its assumptions.
+
+**Interview track:** `AI_Foundations_Notes.md` Part 3 · `ML_Interview_Notes.md` §2.1 (bias–variance) · next: notebook 26 (learning beyond the i.i.d. labelled setting).

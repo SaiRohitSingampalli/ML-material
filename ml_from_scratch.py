@@ -336,7 +336,9 @@ def r2_score(y, p):
     m = sum(y) / len(y)
     ss_res = sum((a - b) ** 2 for a, b in zip(y, p))
     ss_tot = sum((a - m) ** 2 for a in y)
-    return 1 - ss_res / max(ss_tot, EPS)
+    if ss_tot < EPS:                   # constant target: R^2 is undefined.
+        return 1.0 if ss_res < EPS else 0.0   # scikit-learn's convention
+    return 1 - ss_res / ss_tot
 
 
 def accuracy(y, p):
@@ -414,6 +416,9 @@ def silhouette_score(X, labels):
     s(i) = (b - a) / max(a, b)
       a = mean distance to own cluster, b = mean distance to nearest other cluster.
     Ranges [-1, 1]; higher means tighter, better-separated clusters.
+    Convention (same as scikit-learn): a point alone in its cluster gets
+    s(i) = 0, because "a" (distance to its own cluster) is undefined. Treating
+    a = 0 instead would give s(i) = 1 and reward splitting off singletons.
     """
     clusters = {}
     for i, l in enumerate(labels):
@@ -423,7 +428,9 @@ def silhouette_score(X, labels):
     total = 0.0
     for i, li in enumerate(labels):
         own = [j for j in clusters[li] if j != i]
-        a = sum(euclidean(X[i], X[j]) for j in own) / len(own) if own else 0.0
+        if not own:                    # singleton cluster -> s(i) = 0
+            continue
+        a = sum(euclidean(X[i], X[j]) for j in own) / len(own)
         b = min(sum(euclidean(X[i], X[j]) for j in ids) / len(ids)
                 for l, ids in clusters.items() if l != li)
         total += (b - a) / max(a, b, EPS)

@@ -14,6 +14,96 @@
 5. What **fails** — and what is the specific symptom you'd see in the loss curve?
 6. What is the **modern alternative**, and why did it win?
 
+## Key equations (rendered)
+
+| Topic | Equation | Where |
+|---|---|---|
+| Backprop through a layer $z=Wx+b,\ a=\phi(z)$ | $\delta=\frac{\partial\mathcal L}{\partial z}=\frac{\partial\mathcal L}{\partial a}\odot\phi'(z),\quad\frac{\partial\mathcal L}{\partial W}=\delta x^\top,\quad\frac{\partial\mathcal L}{\partial x}=W^\top\delta$ | §1.1 |
+| Softmax + cross-entropy | $\frac{\partial\mathcal L}{\partial z}=p-y$ | §1.2 |
+| He / Xavier initialisation | $\mathrm{Var}(W)=\frac{2}{n_{in}}$ (ReLU), $\ \frac{2}{n_{in}+n_{out}}$ (tanh) | §2.3 |
+| BatchNorm | $\hat x=\frac{x-\mu_B}{\sqrt{\sigma_B^2+\epsilon}},\ y=\gamma\hat x+\beta$ | §2.4 |
+| LayerNorm / RMSNorm | normalise over features: $\frac{x-\mu}{\sigma}$; RMSNorm: $\frac{x}{\sqrt{\mathrm{mean}(x^2)+\epsilon}}$ | §2.5 |
+| SGD with momentum | $v\leftarrow\mu v-\eta g,\ w\leftarrow w+v$ | §3.1 |
+| Adam | bias-corrected moments; full form in `ML_Interview_Notes.md` §1.2 | — |
+| Gradient clipping | $g\leftarrow g\cdot\min\!\big(1,\frac{c}{\lVert g\rVert}\big)$ | §3.3 |
+| Inverted dropout | $\tilde a=\frac{m\odot a}{1-p},\ m_i\sim\mathrm{Bernoulli}(1-p)$ | §4.2 |
+| Conv output size | $\left\lfloor\frac{n+2p-k}{s}\right\rfloor+1$ | §5.1 |
+| LSTM | $c_t=f_t\odot c_{t-1}+i_t\odot\tilde c_t,\quad h_t=o_t\odot\tanh(c_t)$ | §6.2 |
+| Attention | $\mathrm{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}}+M\right)V$ ($M$: causal mask) | §7.1 |
+| Sinusoidal positions | $PE_{(p,2i)}=\sin(p/10000^{2i/d}),\ PE_{(p,2i+1)}=\cos(p/10000^{2i/d})$ | §7.3 |
+| VAE ELBO | $\mathbb E_{q(z\mid x)}[\log p(x\mid z)]-\mathrm{KL}(q(z\mid x)\,\Vert\,p(z))$; reparameterise $z=\mu+\sigma\odot\epsilon$ | §8.2 |
+| GAN minimax | $\min_G\max_D\ \mathbb E[\log D(x)]+\mathbb E[\log(1-D(G(z)))]$ | §8.3 |
+| DDPM | $x_t=\sqrt{\bar\alpha_t}x_0+\sqrt{1-\bar\alpha_t}\,\epsilon$, loss $\lVert\epsilon-\epsilon_\theta(x_t,t)\rVert^2$ | §8.4 |
+| InfoNCE | $-\log\frac{\exp(s(z_i,z_j)/\tau)}{\sum_{k\ne i}\exp(s(z_i,z_k)/\tau)}$ | §9.2 |
+
+
+<!-- toc -->
+**Contents**
+
+- [PART 0 — CHEAT SHEET](#part-0--cheat-sheet)
+- [PART 1 — BACKPROPAGATION](#part-1--backpropagation)
+  - [1.1 The forward and backward pass](#11-the-forward-and-backward-pass)
+  - [1.2 The cancellation you must be able to derive](#12-the-cancellation-you-must-be-able-to-derive)
+  - [1.3 Why autodiff, not finite differences](#13-why-autodiff-not-finite-differences)
+  - [1.4 Gradient accumulation](#14-gradient-accumulation)
+  - [1.5 Computational graph memory](#15-computational-graph-memory)
+- [PART 2 — ACTIVATIONS, INITIALIZATION, NORMALIZATION](#part-2--activations-initialization-normalization)
+  - [2.1 Why non-linearity](#21-why-non-linearity)
+  - [2.2 Choosing an activation](#22-choosing-an-activation)
+  - [2.3 Initialization — the variance argument](#23-initialization--the-variance-argument)
+  - [2.4 BatchNorm](#24-batchnorm)
+  - [2.5 LayerNorm and friends](#25-layernorm-and-friends)
+- [PART 3 — OPTIMIZATION](#part-3--optimization)
+  - [3.1 The optimizer family](#31-the-optimizer-family)
+  - [3.2 Learning rate — the single most important hyperparameter](#32-learning-rate--the-single-most-important-hyperparameter)
+  - [3.3 Exploding gradients and clipping](#33-exploding-gradients-and-clipping)
+  - [3.4 The loss landscape](#34-the-loss-landscape)
+- [PART 4 — REGULARIZATION AND GENERALIZATION](#part-4--regularization-and-generalization)
+  - [4.1 The toolbox](#41-the-toolbox)
+  - [4.2 Dropout in depth](#42-dropout-in-depth)
+  - [4.3 Data augmentation](#43-data-augmentation)
+  - [4.4 Diagnosing with curves](#44-diagnosing-with-curves)
+- [PART 5 — CONVOLUTIONAL NETWORKS](#part-5--convolutional-networks)
+  - [5.1 The convolution](#51-the-convolution)
+  - [5.2 The three inductive biases](#52-the-three-inductive-biases)
+  - [5.3 Backward passes](#53-backward-passes)
+  - [5.4 Design patterns](#54-design-patterns)
+  - [5.5 Architecture lineage — know the ONE idea each contributed](#55-architecture-lineage--know-the-one-idea-each-contributed)
+  - [5.6 Vision tasks beyond classification](#56-vision-tasks-beyond-classification)
+- [PART 6 — SEQUENCE MODELS](#part-6--sequence-models)
+  - [6.1 Vanilla RNN and BPTT](#61-vanilla-rnn-and-bptt)
+  - [6.2 LSTM](#62-lstm)
+  - [6.3 GRU](#63-gru)
+  - [6.4 Sequence architectures](#64-sequence-architectures)
+- [PART 7 — ATTENTION AND TRANSFORMERS](#part-7--attention-and-transformers)
+  - [7.1 Scaled dot-product attention](#71-scaled-dot-product-attention)
+  - [7.2 Multi-head attention](#72-multi-head-attention)
+  - [7.3 Positional encoding](#73-positional-encoding)
+  - [7.4 The transformer block](#74-the-transformer-block)
+  - [7.5 Complexity and the efficiency zoo](#75-complexity-and-the-efficiency-zoo)
+  - [7.6 Why transformers beat RNNs](#76-why-transformers-beat-rnns)
+  - [7.7 Large language models — the practical layer](#77-large-language-models--the-practical-layer)
+- [PART 8 — GENERATIVE MODELS](#part-8--generative-models)
+  - [8.1 Autoencoders](#81-autoencoders)
+  - [8.2 VAE](#82-vae)
+  - [8.3 GANs](#83-gans)
+  - [8.4 Diffusion models](#84-diffusion-models)
+  - [8.5 The generative landscape compared](#85-the-generative-landscape-compared)
+- [PART 9 — REPRESENTATION LEARNING & MULTIMODAL](#part-9--representation-learning--multimodal)
+  - [9.1 Transfer learning](#91-transfer-learning)
+  - [9.2 Self-supervised learning](#92-self-supervised-learning)
+  - [9.3 Embeddings and retrieval](#93-embeddings-and-retrieval)
+  - [9.4 Multimodal](#94-multimodal)
+- [PART 10 — EFFICIENCY AND PRODUCTION](#part-10--efficiency-and-production)
+  - [10.1 Making models smaller and faster](#101-making-models-smaller-and-faster)
+  - [10.2 Training at scale](#102-training-at-scale)
+  - [10.3 Deployment and monitoring](#103-deployment-and-monitoring)
+  - [10.4 The debugging checklist (interviewers love this)](#104-the-debugging-checklist-interviewers-love-this)
+- [PART 11 — RAPID-FIRE Q&A](#part-11--rapid-fire-qa)
+- [PART 12 — COVERAGE INDEX](#part-12--coverage-index)
+- [PART 13 — 2-WEEK PLAN](#part-13--2-week-plan)
+<!-- /toc -->
+
 ---
 
 # PART 0 — CHEAT SHEET
@@ -216,7 +306,7 @@ AdamW       decouple weight decay: w -= lr*wd*w, applied OUTSIDE the adaptive
 Lion, Shampoo, Sophia, Muon — newer, second-order-ish or sign-based
 ```
 
-**Why bias correction:** `m` and `v` start at 0, so early estimates are biased toward zero. Dividing by `(1−β^t)` makes them unbiased; without it the first ~1/(1−β) steps are far too small.
+**Why bias correction:** `m` and `v` start at 0, so early estimates are biased toward zero. Dividing by `(1−βᵗ)` removes this **initialization bias**, making each moment estimate correct in expectation. Without it the early steps are too **large**, not too small: `v`'s bias (β₂ = 0.999) is far stronger than `m`'s (β₁ = 0.9), and the uncorrected ratio `m/√v` is inflated by `(1−β₁ᵗ)/√(1−β₂ᵗ)` — 3.2× at step 1, ~6.5× near step 10, ~1.3× at step 1,000. (Same explanation as `ML_Interview_Notes.md` §1.2, which is the authoritative version.)
 
 **Why AdamW ≠ Adam+L2:** folding `wd·w` into `g` means the adaptive denominator `sqrt(vhat)` rescales the decay differently for every parameter — parameters with large gradients get almost no decay. Decoupling restores uniform shrinkage.
 
@@ -473,7 +563,7 @@ MQA / GQA        share K,V across heads -> much smaller KV cache at inference
 ```
 
 ## 7.3 Positional encoding
-Attention is **permutation-invariant**: shuffle the tokens and the output shuffles identically. Without position information, "dog bites man" = "man bites dog".
+Unmasked self-attention is **permutation-equivariant**: shuffle the tokens and the outputs are shuffled in exactly the same way, with identical values. (*Invariant* would mean the output doesn't change at all — true only after an order-independent pooling such as a mean over tokens.) Either way, without position information "dog bites man" and "man bites dog" produce the same set of token representations. (A *causal* mask breaks the symmetry partially, which is why decoder-only models can infer some position information even without explicit encodings.)
 ```
 sinusoidal  PE(pos,2i) = sin(pos/10000^(2i/d)), PE(pos,2i+1) = cos(...)
             extrapolates to unseen lengths; PE(pos+k) is a LINEAR function of
@@ -739,7 +829,7 @@ reproducibility  seed everything, pin versions, version data AND model, log conf
 
 **Q: What is teacher forcing and what's wrong with it?** Feeding the true previous token during training. Fast and stable, but creates exposure bias: at inference the model conditions on its own (possibly wrong) outputs, a distribution it never saw.
 
-**Q: Why do transformers need positional encoding?** Attention is permutation-invariant; without positions, word order carries no information.
+**Q: Why do transformers need positional encoding?** Self-attention is permutation-*equivariant* (shuffling inputs just shuffles outputs), so without positions word order carries no information.
 
 **Q: Your loss is NaN at step 300. Debug it.** Check for LR too high and exploding gradients (print the global grad norm), `log(0)` or division by zero in a custom loss, FP16 overflow (use loss scaling or BF16), bad data (inf/NaN inputs), and an unstable softmax/normalization without epsilon.
 

@@ -1,0 +1,478 @@
+%%md
+# 26 · Learning with Few Labels, Shifted Data and Honest Uncertainty
+
+The textbook setting — plenty of labelled examples, test data from the same distribution, and a model that only needs to be accurate — is rare in practice. This notebook covers what to do when each assumption fails:
+
+| Problem | Technique |
+|---|---|
+| Labels are expensive | **Active learning**: choose which examples to label |
+| Lots of unlabelled data | **Semi-supervised learning**: self-training, label propagation |
+| Deployment data looks different | **Domain adaptation**: importance weighting, feature alignment |
+| Decisions need to know how sure the model is | **Uncertainty estimation**: ensembles, MC dropout, **conformal prediction** |
+| Inputs unlike anything seen in training | **Out-of-distribution detection** |
+
+Each technique is built from scratch, checked against a library where one exists, and shown failing when its assumptions don't hold.
+
+Prerequisites: notebooks 03 (evaluation), 09 (calibration), 23 (decision theory, prior shift) and 25 (why i.i.d. matters).
+
+%%code
+import math, random, warnings
+import numpy as np
+import matplotlib.pyplot as plt
+from sklearn.datasets import load_digits, make_moons
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import train_test_split
+warnings.filterwarnings("ignore", category=UserWarning)
+warnings.filterwarnings("ignore", message="invalid value encountered in divide")   # LabelSpreading: points the graph never reaches
+plt.rcParams["figure.figsize"] = (5.5, 3.6)
+plt.rcParams["axes.grid"] = True; plt.rcParams["grid.alpha"] = 0.3
+rng = np.random.default_rng(0); random.seed(0)
+
+digits = load_digits()
+X_all = digits.data / 16.0; y_all = digits.target
+X_pool, X_test, y_pool, y_test = train_test_split(X_all, y_all, test_size=0.4, random_state=0, stratify=y_all)
+print(f"pool of {len(X_pool)} unlabelled images (we pretend), {len(X_test)} test images")
+
+%%md
+## 1. Active learning: label the examples that teach the most
+
+You have a pool of unlabelled data and a budget to label a few hundred. **Random sampling** spends labels on easy, redundant examples. **Active learning** loops:
+1. train on the labelled set,
+2. score every unlabelled example by how useful its label would be,
+3. ask a human to label the top few, and repeat.
+
+The simplest scores are all forms of **uncertainty sampling**:
+- **least confidence**: $1 - \max_k p_k$
+- **margin**: $p_{(1)} - p_{(2)}$, the gap between the top two classes (small = uncertain)
+- **entropy**: $-\sum_k p_k\log p_k$
+
+**Query by committee** trains several models and labels where they *disagree*. Disagreement measures the model's own ignorance (epistemic uncertainty, section 5) rather than inherent noise.
+
+%%code
+# 🐍 the three uncertainty scores for one probability vector
+def least_confidence(p): return 1 - max(p)
+def margin(p): s = sorted(p, reverse=True); return -(s[0] - s[1])           # higher = more uncertain
+def entropy(p): return -sum(q * math.log(q) for q in p if q > 0)
+print("confident [0.9, 0.05, 0.05]:", [round(f([0.9, 0.05, 0.05]), 3) for f in (least_confidence, margin, entropy)])
+print("torn      [0.45, 0.45, 0.1]:", [round(f([0.45, 0.45, 0.1]), 3) for f in (least_confidence, margin, entropy)])
+
+# 🔢 vectorised versions + the active-learning loop
+SCORES = {
+    "least confidence": lambda P: 1 - P.max(1),
+    "margin": lambda P: -np.diff(np.sort(P, 1)[:, -2:], axis=1).ravel(),
+    "entropy": lambda P: -(P * np.log(P + 1e-12)).sum(1),
+}
+
+def fit(X, y): return LogisticRegression(C=10, max_iter=3000).fit(X, y)
+
+def active_learning(strategy, n_start=20, batch=10, rounds=20, seed=0):
+    r = np.random.default_rng(seed)
+    labelled = list(r.choice(len(X_pool), n_start, replace=False)); curve = []
+    for _ in range(rounds + 1):
+        model = fit(X_pool[labelled], y_pool[labelled]); curve.append((len(labelled), model.score(X_test, y_test)))
+        unl = np.setdiff1d(np.arange(len(X_pool)), labelled)
+        if strategy == "random":
+            pick = r.choice(unl, batch, replace=False)
+        elif strategy == "committee":                                         # 5 models on bootstrap resamples
+            votes = []
+            for b in range(5):
+                idx = r.choice(labelled, len(labelled)); idx = idx if len(set(y_pool[idx])) > 1 else labelled
+                votes.append(fit(X_pool[idx], y_pool[idx]).predict(X_pool[unl]))
+            votes = np.array(votes); disagreement = np.array([len(set(votes[:, j])) for j in range(len(unl))])
+            pick = unl[np.argsort(-disagreement + 1e-3 * r.random(len(unl)))[:batch]]
+        else:
+            P = model.predict_proba(X_pool[unl]); pick = unl[np.argsort(-SCORES[strategy](P))[:batch]]
+        labelled += list(pick)
+    return np.array(curve)
+
+results = {}
+for strat in ["random", "least confidence", "margin", "entropy", "committee"]:
+    results[strat] = np.mean([active_learning(strat, seed=s) for s in range(3)], axis=0)
+for strat, c in results.items():
+    plt.plot(c[:, 0], c[:, 1], "o-" if strat == "random" else "-", ms=3, label=strat)
+plt.xlabel("labels used"); plt.ylabel("test accuracy"); plt.legend(fontsize=8); plt.title("Active learning on digits"); plt.show()
+target = results["random"][-1, 1]
+for strat, c in results.items():
+    reach = c[np.argmax(c[:, 1] >= target), 0] if (c[:, 1] >= target).any() else None
+    print(f"{strat:>17}: accuracy at {int(c[-1, 0])} labels = {c[-1, 1]:.3f}; reaches random's final accuracy with {reach} labels")
+
+%%md
+Uncertainty-based strategies reach random sampling's final accuracy with noticeably fewer labels. Gains of this size (here 30–55% fewer labels) are typical on clean data.
+
+**When active learning disappoints:**
+- **Sampling bias.** The labelled set is no longer a random sample, so its accuracy can't be used as an evaluation. Keep a separate *randomly drawn* test set.
+- **Cold start.** With very few labels the model's uncertainty is meaningless; start with a random or diverse (clustered) batch.
+- **Outliers and noise.** Uncertainty sampling loves examples that are uncertain because they are garbage or truly ambiguous. Combining uncertainty with **diversity** or **density** (pick uncertain examples from dense regions) helps.
+- **Model dependence.** Examples chosen for one model may be poor for another you train later.
+
+## 2. Semi-supervised learning: using the unlabelled data itself
+
+Semi-supervised methods need an assumption linking unlabelled data to labels. The common ones:
+- **cluster assumption**: points in the same cluster tend to share a label, so boundaries should pass through low-density regions;
+- **manifold assumption**: data lies on a low-dimensional surface, and labels vary smoothly along it.
+
+### Self-training (pseudo-labelling)
+Train on the labelled set, predict the unlabelled set, add the **confident** predictions as if they were labels, retrain, repeat. Modern versions (FixMatch, Noisy Student) add data augmentation and consistency between augmented views, and power many state-of-the-art vision and speech systems.
+
+### Label propagation
+Build a similarity graph over all points, labelled and unlabelled, and let labels flow along edges until they settle — the same idea as notebook 20's label propagation. On data shaped like two moons, the labels follow the moons.
+
+%%code
+# 🔢 self-training from scratch
+def self_train(X_l, y_l, X_u, threshold=0.95, max_rounds=10):
+    X_l, y_l, X_u = X_l.copy(), y_l.copy(), X_u.copy(); history = []
+    for r in range(max_rounds):
+        model = fit(X_l, y_l); history.append(model.score(X_test, y_test))
+        if len(X_u) == 0: break
+        P = model.predict_proba(X_u); conf = P.max(1); take = conf >= threshold
+        if not take.any(): break
+        X_l = np.vstack([X_l, X_u[take]]); y_l = np.r_[y_l, model.classes_[P[take].argmax(1)]]; X_u = X_u[~take]
+    return model, history
+
+idx_l = rng.choice(len(X_pool), 40, replace=False)          # only 40 labelled digits (4 per class on average)
+mask_u = np.ones(len(X_pool), bool); mask_u[idx_l] = False
+base = fit(X_pool[idx_l], y_pool[idx_l]).score(X_test, y_test)
+_, hist_st = self_train(X_pool[idx_l], y_pool[idx_l], X_pool[mask_u])
+
+# 📦 the scikit-learn versions: SelfTrainingClassifier and LabelSpreading (unlabelled points are marked −1)
+from sklearn.semi_supervised import SelfTrainingClassifier, LabelSpreading
+y_semi = np.full(len(X_pool), -1); y_semi[idx_l] = y_pool[idx_l]
+st_sk = SelfTrainingClassifier(LogisticRegression(C=10, max_iter=3000), threshold=0.95).fit(X_pool, y_semi)
+ls_sk = LabelSpreading(kernel="knn", n_neighbors=7, alpha=0.2).fit(X_pool, y_semi)
+print(f"supervised only, 40 labels:     {base:.3f}")
+print(f"self-training (ours):           {hist_st[-1]:.3f}   (accuracy per round: {np.round(hist_st, 3).tolist()})")
+print(f"SelfTrainingClassifier (sklearn): {st_sk.score(X_test, y_test):.3f}")
+print(f"LabelSpreading on a k-NN graph:   {ls_sk.score(X_test, y_test):.3f}")
+print(f"fully supervised, all {len(X_pool)} labels: {fit(X_pool, y_pool).score(X_test, y_test):.3f}")
+
+%%md
+Plain self-training didn't help here: with 4 labels per class the first model is only 75% accurate, its confident mistakes are added as labels, and accuracy drifts *down* each round (confirmation bias, below). Label spreading does much better because digits really do form tight clusters in pixel space: the cluster assumption holds, and the graph uses it directly. Self-training shines when the initial model is already decent and when combined with augmentation and consistency training, as in FixMatch.
+
+### When semi-supervised learning hurts
+Self-training reinforces its own mistakes (**confirmation bias**): a wrong confident pseudo-label is trained on and becomes more confident. And if the classes *overlap* (no low-density gap between them), there's nothing for the unlabelled data to reveal.
+
+%%code
+from sklearn.svm import SVC
+for noise, desc in [(0.08, "clean moons (clear low-density gap)"), (0.5, "noisy moons (classes overlap)")]:
+    gains = []
+    for seed in range(20):
+        r = np.random.default_rng(seed)
+        Xb, yb = make_moons(2000, noise=noise, random_state=seed); Xt, yt = make_moons(5000, noise=noise, random_state=100 + seed)
+        lab = np.r_[r.choice(np.where(yb == 0)[0], 3), r.choice(np.where(yb == 1)[0], 3)]       # 3 labels per class
+        ys = np.full(len(Xb), -1); ys[lab] = yb[lab]
+        sup = SVC(gamma=1.0).fit(Xb[lab], yb[lab]).score(Xt, yt)                              # best we can do with 6 labels alone
+        semi = LabelSpreading(kernel="rbf", gamma=20, max_iter=500).fit(Xb, ys).score(Xt, yt)
+        gains.append(semi - sup)
+    print(f"{desc:>36}: mean gain from 1,994 unlabelled points = {np.mean(gains):+.3f}  (worst run {min(gains):+.3f})")
+
+%%md
+With clean moons, six labels plus the unlabelled data give an almost perfect classifier. With overlapping classes, the unlabelled points carry no information about where the boundary goes: the average gain vanishes and some runs get worse. Semi-supervised learning is a bet on an assumption; check it with a small labelled validation set before trusting it.
+
+## 3. Distribution shift and domain adaptation
+
+The data you deploy on (**target**) often differs from the data you trained on (**source**). Three kinds of shift, in the language of notebook 23:
+
+| Shift | What changes | What stays | Fix |
+|---|---|---|---|
+| **Covariate shift** | $p(x)$ | $p(y\mid x)$ | importance weighting, feature alignment |
+| **Label (prior) shift** | $p(y)$ | $p(x\mid y)$ | re-weight posteriors (notebook 23, section 7) |
+| **Concept shift** | $p(y\mid x)$ | — | new labels; retrain (notebook 22) |
+
+### Covariate shift and importance weighting
+If only $p(x)$ changed, the training loss can be re-weighted so it estimates the *target* loss:
+$$ \mathbb E_{\text{target}}[\ell] = \mathbb E_{\text{source}}\left[\frac{p_T(x)}{p_S(x)}\,\ell\right]. $$
+The density ratio $w(x) = p_T(x)/p_S(x)$ is hard to estimate directly, but a neat trick gives it: train a **domain classifier** to tell source from target. If $c(x) = P(\text{target}\mid x)$, then $w(x) = \frac{c(x)}{1-c(x)}\cdot\frac{n_S}{n_T}$.
+
+Importance weighting only matters when the model is **misspecified**. A model that could fit $p(y\mid x)$ everywhere doesn't care where the training points are. Here a straight line is fitted to a curved function: where the line is tuned depends on where the training data sits.
+
+%%code
+f_true = lambda x: np.sin(x) + 0.3 * x
+x_src = rng.normal(0.5, 1.0, 400); y_src = f_true(x_src) + 0.2 * rng.normal(size=400)
+x_tgt = rng.normal(2.5, 0.6, 400); y_tgt = f_true(x_tgt) + 0.2 * rng.normal(size=400)   # target labels: only for evaluation
+
+# 🔢 domain classifier → density ratio
+Xd = np.r_[x_src, x_tgt].reshape(-1, 1); yd = np.r_[np.zeros(400), np.ones(400)]
+from sklearn.preprocessing import PolynomialFeatures
+dom = LogisticRegression(C=10).fit(PolynomialFeatures(2).fit_transform(Xd), yd)
+c = dom.predict_proba(PolynomialFeatures(2).fit_transform(x_src.reshape(-1, 1)))[:, 1]
+w = c / (1 - c); w /= w.mean()
+true_w = np.exp(-0.5 * ((x_src - 2.5) / 0.6) ** 2) / 0.6 / np.exp(-0.5 * (x_src - 0.5) ** 2); true_w /= true_w.mean()
+print(f"correlation of estimated with true density ratio: {np.corrcoef(w, true_w)[0, 1]:.3f}")
+ess = w.sum() ** 2 / (w ** 2).sum()
+print(f"effective sample size after weighting: {ess:.0f} of 400")
+
+from sklearn.linear_model import LinearRegression
+plain = LinearRegression().fit(x_src.reshape(-1, 1), y_src)
+weighted = LinearRegression().fit(x_src.reshape(-1, 1), y_src, sample_weight=w)
+mse = lambda m: np.mean((m.predict(x_tgt.reshape(-1, 1)) - y_tgt) ** 2)
+print(f"target MSE: unweighted {mse(plain):.3f}   importance-weighted {mse(weighted):.3f}")
+grid = np.linspace(-2.5, 4.5, 200)
+plt.scatter(x_src, y_src, s=4, alpha=0.4, label="source (labelled)"); plt.scatter(x_tgt, y_tgt, s=4, alpha=0.4, label="target (labels unseen)")
+plt.plot(grid, f_true(grid), "k", lw=1, label="true function")
+plt.plot(grid, plain.predict(grid.reshape(-1, 1)), "--", label="unweighted fit"); plt.plot(grid, weighted.predict(grid.reshape(-1, 1)), "--", label="weighted fit")
+plt.legend(fontsize=7); plt.title("Covariate shift + misspecified model"); plt.show()
+
+%%md
+The weighted line is tuned for the region where the target data lives. The cost is shown by the **effective sample size**: a few source points near the target carry most of the weight, so the estimate is noisier. If the target lies where there is *no* source data, no weighting can help (the weights blow up): you need target labels.
+
+### Feature alignment (CORAL)
+Another family of methods transforms features so that source and target look alike, then trains on transformed source data. **CORAL** (correlation alignment) is the simplest: whiten the source features with the source covariance, then re-colour them with the target covariance. Deep versions align learned features with adversarial domain classifiers (DANN) or other distribution distances.
+
+Test: digits trained on clean images, deployed on images from a "new scanner" that changes contrast and mixes neighbouring pixels.
+
+%%code
+def new_scanner(X, r):
+    imgs = X.reshape(-1, 8, 8)
+    blurred = 0.5 * imgs + 0.125 * (np.roll(imgs, 1, 1) + np.roll(imgs, -1, 1) + np.roll(imgs, 1, 2) + np.roll(imgs, -1, 2))
+    return (0.3 + 0.5 * blurred + 0.05 * r.normal(size=imgs.shape)).reshape(len(X), 64)
+
+def coral(Xs, Xt, eps=1.0):
+    Cs = np.cov(Xs, rowvar=False) + eps * np.eye(Xs.shape[1]); Ct = np.cov(Xt, rowvar=False) + eps * np.eye(Xs.shape[1])
+    def msqrt(C, inv=False):
+        vals, vecs = np.linalg.eigh(C); vals = vals ** (-0.5 if inv else 0.5); return vecs @ np.diag(vals) @ vecs.T
+    return (Xs - Xs.mean(0)) @ msqrt(Cs, inv=True) @ msqrt(Ct) + Xt.mean(0)
+
+X_tgt_digits = new_scanner(X_test, rng)                       # unlabelled target images (labels kept for evaluation)
+src_model = fit(X_pool, y_pool)
+print(f"source model on clean test images:   {src_model.score(X_test, y_test):.3f}")
+print(f"source model on new-scanner images:  {src_model.score(X_tgt_digits, y_test):.3f}")
+coral_model = fit(coral(X_pool, X_tgt_digits), y_pool)
+print(f"CORAL-aligned model on new scanner:  {coral_model.score(X_tgt_digits, y_test):.3f}")
+standardise = lambda X: (X - X.mean(0)) / (X.std(0) + 1e-6)
+print(f"(simpler baseline: standardise each domain separately → {fit(standardise(X_pool), y_pool).score(standardise(X_tgt_digits), y_test):.3f})")
+
+%%md
+Aligning second-order statistics recovers much of the lost accuracy without a single target label. Per-domain standardisation (aligning only means and variances) is a strong and simple baseline worth trying first.
+
+## 4. Uncertainty: aleatoric vs epistemic
+
+There are two different reasons a prediction can be uncertain:
+- **Aleatoric** uncertainty is noise in the world: the same $x$ really can give different $y$. More data doesn't remove it. A model can learn it, e.g. by predicting a variance as well as a mean.
+- **Epistemic** uncertainty is the model's ignorance: little or no training data near $x$. More data removes it.
+
+A single network trained with MSE captures neither. Two cheap ways to get epistemic uncertainty from deep models:
+- **Deep ensembles**: train $M$ networks from different random initialisations; their disagreement measures epistemic uncertainty. Simple, and usually the strongest practical baseline.
+- **MC dropout**: keep dropout *on* at prediction time and average many stochastic forward passes; it approximates a Bayesian posterior over weights.
+
+%%code
+import torch
+from torch import nn
+torch.manual_seed(0)
+x_reg = np.r_[rng.uniform(-4, -1, 120), rng.uniform(1.5, 4, 120)]                       # a gap between −1 and 1.5
+noise_sd = 0.1 + 0.15 * np.abs(x_reg)                                                     # noise grows with |x| (aleatoric)
+y_reg = np.sin(x_reg) + noise_sd * rng.normal(size=len(x_reg))
+Xt_reg = torch.tensor(x_reg, dtype=torch.float32)[:, None]; yt_reg = torch.tensor(y_reg, dtype=torch.float32)[:, None]
+grid_t = torch.linspace(-6, 6, 300)[:, None]
+
+class MeanVarNet(nn.Module):
+    """Predicts a mean and a log-variance; trained with the Gaussian negative log-likelihood (aleatoric)."""
+    def __init__(self, p_drop=0.0):
+        super().__init__()
+        self.body = nn.Sequential(nn.Linear(1, 64), nn.ReLU(), nn.Dropout(p_drop), nn.Linear(64, 64), nn.ReLU(), nn.Dropout(p_drop))
+        self.mu = nn.Linear(64, 1); self.logvar = nn.Linear(64, 1)
+    def forward(self, x): h = self.body(x); return self.mu(h), self.logvar(h)
+
+def train_net(seed, p_drop=0.0, epochs=1500):
+    torch.manual_seed(seed); net = MeanVarNet(p_drop); opt = torch.optim.Adam(net.parameters(), 5e-3)
+    for _ in range(epochs):
+        mu, lv = net(Xt_reg); loss = (0.5 * (lv + (yt_reg - mu) ** 2 / lv.exp())).mean()
+        opt.zero_grad(); loss.backward(); opt.step()
+    return net
+
+ensemble = [train_net(s) for s in range(5)]
+with torch.no_grad():
+    outs = [net(grid_t) for net in ensemble]
+    mus = torch.stack([o[0] for o in outs]).squeeze(-1).numpy(); vars_ = torch.stack([o[1].exp() for o in outs]).squeeze(-1).numpy()
+aleatoric = vars_.mean(0); epistemic = mus.var(0); mean_pred = mus.mean(0)
+
+mc_net = train_net(0, p_drop=0.1); mc_net.train()                                         # dropout ON at test time
+with torch.no_grad(): mc = torch.stack([mc_net(grid_t)[0] for _ in range(200)]).squeeze(-1).numpy()
+
+g = grid_t.numpy().ravel()
+fig, axes = plt.subplots(1, 2, figsize=(12, 3.8))
+ax = axes[0]; ax.scatter(x_reg, y_reg, s=5, c="k", alpha=0.5)
+ax.fill_between(g, mean_pred - 2 * np.sqrt(aleatoric + epistemic), mean_pred + 2 * np.sqrt(aleatoric + epistemic), alpha=0.25, label="±2 sd total")
+ax.fill_between(g, mean_pred - 2 * np.sqrt(epistemic), mean_pred + 2 * np.sqrt(epistemic), alpha=0.5, label="±2 sd epistemic")
+for m_ in mus: ax.plot(g, m_, lw=0.7)
+ax.set_ylim(-4, 4); ax.set_title("Deep ensemble (5 nets)"); ax.legend(fontsize=8)
+ax = axes[1]; ax.scatter(x_reg, y_reg, s=5, c="k", alpha=0.5)
+ax.fill_between(g, mc.mean(0) - 2 * mc.std(0), mc.mean(0) + 2 * mc.std(0), alpha=0.4, label="±2 sd (MC dropout)")
+ax.plot(g, mc.mean(0)); ax.set_ylim(-4, 4); ax.set_title("MC dropout (200 passes)"); ax.legend(fontsize=8)
+plt.tight_layout(); plt.show()
+for name, lo, hi in [("inside the data (x≈−3)", -3.2, -2.8), ("in the gap (x≈0.2)", 0.0, 0.4), ("far outside (x≈5.5)", 5.3, 5.7)]:
+    sel = (g > lo) & (g < hi)
+    print(f"{name:>25}: aleatoric sd {np.sqrt(aleatoric[sel]).mean():.2f} | ensemble epistemic sd {np.sqrt(epistemic[sel]).mean():.2f}"
+          f" | MC-dropout sd {mc.std(0)[sel].mean():.2f}")
+
+%%md
+Inside the data, the ensemble members agree (low epistemic uncertainty) and the predicted noise level (aleatoric) follows the real noise. In the gap and beyond the data, the members disagree: the model knows it doesn't know. Note that the *aleatoric* head also extrapolates arbitrarily out there, which is why the two must be separated.
+
+MC dropout's spread is a poor guide to epistemic uncertainty with this little dropout and this architecture — it's sensitive to the dropout rate and tends to underestimate uncertainty away from the data. That is a common finding; ensembles are the safer default.
+
+## 5. Conformal prediction: guaranteed coverage with any model
+
+Ensembles give *plausible* uncertainty but no guarantee. **Conformal prediction** gives a guarantee with almost no assumptions: for any model, any distribution, and a chosen error rate $\alpha$, it produces prediction **intervals** (regression) or **sets** (classification) that contain the true answer with probability at least $1-\alpha$.
+
+**Split conformal regression:**
+1. Train the model on one part of the data.
+2. On a separate **calibration** set of $n$ points, compute the scores $s_i = |y_i - \hat f(x_i)|$.
+3. Let $\hat q$ be the $\lceil (n+1)(1-\alpha) \rceil$-th smallest score.
+4. For a new $x$, predict $[\hat f(x) - \hat q,\ \hat f(x) + \hat q]$.
+
+The only assumption is **exchangeability** (calibration and test points are interchangeable, e.g. i.i.d.). The guarantee is *marginal*: averaged over test points, not for each individual $x$.
+
+For classification, use the score $s_i = 1 - \hat p_{y_i}(x_i)$ and include in the set every class with $1 - \hat p_k(x) \le \hat q$. Confident inputs get one-label sets; ambiguous inputs get bigger sets.
+
+%%code
+# 🐍 split conformal quantile in pure Python
+def conformal_quantile(scores, alpha):
+    s = sorted(scores); n = len(s); k = math.ceil((n + 1) * (1 - alpha))
+    return s[min(k, n) - 1]
+
+# 🔢 regression with a gradient-boosting model, then coverage on fresh data
+from sklearn.ensemble import GradientBoostingRegressor
+def make_reg_data(n, r):
+    x = r.uniform(-3, 3, n); return x.reshape(-1, 1), np.sin(2 * x) + (0.1 + 0.3 * (x > 0)) * r.normal(size=n)
+Xa, ya = make_reg_data(1000, rng); Xc, yc = make_reg_data(500, rng)
+gbr = GradientBoostingRegressor(random_state=0).fit(Xa, ya)
+alpha = 0.1
+q = conformal_quantile(np.abs(yc - gbr.predict(Xc)).tolist(), alpha)
+print(f"conformal half-width q̂ = {q:.3f}")
+covers = []
+for rep in range(200):                                      # the guarantee is over BOTH the calibration and the test draw
+    r = np.random.default_rng(100 + rep)
+    Xc_r, yc_r = make_reg_data(500, r); Xn, yn = make_reg_data(500, r)
+    q_r = conformal_quantile(np.abs(yc_r - gbr.predict(Xc_r)).tolist(), alpha)
+    covers.append(np.mean(np.abs(yn - gbr.predict(Xn)) <= q_r))
+print(f"coverage over 200 (calibration set, test set) draws: mean {np.mean(covers):.3f} (target ≥ {1 - alpha}), "
+      f"5th–95th percentile {np.percentile(covers, 5):.3f}–{np.percentile(covers, 95):.3f}")
+Xn, yn = make_reg_data(4000, np.random.default_rng(7)); inside = np.abs(yn - gbr.predict(Xn)) <= q
+print(f"conditional coverage: x < 0 (low noise) {inside[Xn[:, 0] < 0].mean():.3f}   x > 0 (high noise) {inside[Xn[:, 0] > 0].mean():.3f}")
+
+%%md
+Averaged over calibration draws, coverage is right on target (any single calibration set can land a little above or below). But the fixed-width interval **over-covers** where the noise is low and **under-covers** where it is high: the guarantee is only on average. **Conformalised quantile regression** (CQR) fixes this by conformalising a model that predicts its own interval width — let's build it.
+
+%%code
+# CQR: fit lower and upper quantile models, then conformalise their violations
+lo = GradientBoostingRegressor(loss="quantile", alpha=alpha / 2, random_state=0).fit(Xa, ya)
+hi = GradientBoostingRegressor(loss="quantile", alpha=1 - alpha / 2, random_state=0).fit(Xa, ya)
+scores_cqr = np.maximum(lo.predict(Xc) - yc, yc - hi.predict(Xc))
+q_cqr = conformal_quantile(scores_cqr.tolist(), alpha)
+L_, U_ = lo.predict(Xn) - q_cqr, hi.predict(Xn) + q_cqr; inside_cqr = (yn >= L_) & (yn <= U_)
+print(f"CQR coverage: overall {inside_cqr.mean():.3f} | x < 0: {inside_cqr[Xn[:, 0] < 0].mean():.3f} | x > 0: {inside_cqr[Xn[:, 0] > 0].mean():.3f}")
+print(f"average width: fixed {2 * q:.2f}  vs  CQR {np.mean(U_ - L_):.2f}")
+order = np.argsort(Xn[:, 0])
+plt.scatter(Xn[:600, 0], yn[:600], s=3, c="k", alpha=0.4)
+plt.fill_between(Xn[order, 0], gbr.predict(Xn[order]) - q, gbr.predict(Xn[order]) + q, alpha=0.25, label="split conformal (fixed width)")
+plt.fill_between(Xn[order, 0], L_[order], U_[order], alpha=0.35, label="CQR (adaptive width)")
+plt.legend(fontsize=8); plt.title("90% conformal prediction intervals"); plt.show()
+
+%%md
+### Conformal prediction sets for classification
+
+%%code
+X_tr2, X_cal, y_tr2, y_cal = train_test_split(X_pool, y_pool, test_size=0.4, random_state=1)
+clf = LogisticRegression(C=0.05, max_iter=3000).fit(X_tr2, y_tr2)          # deliberately weak, so sets are interesting
+P_cal = clf.predict_proba(X_cal)
+q_cls = conformal_quantile((1 - P_cal[np.arange(len(y_cal)), y_cal]).tolist(), alpha=0.05)
+P_te = clf.predict_proba(X_test); sets = (1 - P_te) <= q_cls
+sizes = sets.sum(1)
+print(f"model accuracy {clf.score(X_test, y_test):.3f}; 95% conformal sets cover the truth {sets[np.arange(len(y_test)), y_test].mean():.3f} of the time")
+print("set-size distribution:", {int(k): int(v) for k, v in zip(*np.unique(sizes, return_counts=True))})
+amb = np.argmax(sizes >= 3)
+print(f"example of an ambiguous image (true label {y_test[amb]}): prediction set = {np.where(sets[amb])[0].tolist()}")
+
+%%md
+A set of size 1 is a confident answer; a bigger set says "it's one of these". The set size is a usable signal for abstention (notebook 23's reject option) with a coverage guarantee attached.
+
+**Conformal fails under shift.** Exchangeability is the whole guarantee. Calibrate on clean digits and test on the "new scanner" images:
+
+%%code
+P_shift = clf.predict_proba(X_tgt_digits); sets_shift = (1 - P_shift) <= q_cls
+print(f"coverage on shifted images: {sets_shift[np.arange(len(y_test)), y_test].mean():.3f}  (promised 0.95)")
+
+%%md
+Weighted conformal prediction can restore coverage under covariate shift using the density ratios from section 3, but only if you can estimate them.
+
+## 6. Out-of-distribution detection
+
+A classifier always outputs some class, even for an input from a category it has never seen. **OOD detection** flags such inputs. A simple test: train on digits 0–4 only, then show it 5–9. Good OOD scores give a high AUROC for separating "seen" from "unseen" classes.
+- **max softmax probability** (MSP): low confidence ⇒ OOD. A strong baseline, but networks can be confidently wrong.
+- **ensemble disagreement** or entropy of the averaged prediction.
+- **feature-space distance**: Mahalanobis distance to the nearest class mean in feature space. Often the best of the simple scores.
+
+%%code
+from sklearn.metrics import roc_auc_score
+from sklearn.neural_network import MLPClassifier
+seen = y_pool < 5
+X_in_tr, y_in_tr = X_pool[seen], y_pool[seen]
+is_ood = (y_test >= 5).astype(int)
+mlps = [MLPClassifier((128,), max_iter=500, random_state=s).fit(X_in_tr, y_in_tr) for s in range(5)]
+P_ens = np.stack([m.predict_proba(X_test) for m in mlps])
+msp = P_ens[0].max(1)
+ent = -(P_ens.mean(0) * np.log(P_ens.mean(0) + 1e-12)).sum(1)
+mi = ent - (-(P_ens * np.log(P_ens + 1e-12)).sum(2)).mean(0)              # mutual information = disagreement between members
+means = np.array([X_in_tr[y_in_tr == k].mean(0) for k in range(5)])
+cov = np.cov((X_in_tr - means[y_in_tr]).T) + 0.01 * np.eye(64); icov = np.linalg.inv(cov)
+maha = np.min([np.einsum("ij,jk,ik->i", X_test - mu, icov, X_test - mu) for mu in means], axis=0)
+print(f"accuracy on seen classes: {np.mean(mlps[0].predict(X_test[is_ood == 0]) == y_test[is_ood == 0]):.3f}")
+print(f"single model says ≥ 90% confident on {np.mean(msp[is_ood == 1] > 0.9):.0%} of digits it has NEVER seen")
+for name, score in [("1 − max softmax (single model)", 1 - msp), ("ensemble predictive entropy", ent),
+                    ("ensemble disagreement (MI)", mi), ("Mahalanobis distance (pixels)", maha)]:
+    print(f"{name:>32}: OOD AUROC {roc_auc_score(is_ood, score):.3f}")
+
+%%md
+A single model is highly confident on many digits it has never seen. Ensembles and distance-based scores separate the unseen classes better, but none is perfect: an unseen "8" can look a lot like a seen "3". OOD detection reduces risk; it doesn't remove it.
+
+## Pitfalls
+- **Evaluating an actively-learned model on its own labelled set.** It is a biased sample. Keep a random test set.
+- **Self-training with a low confidence threshold** amplifies early mistakes.
+- **Importance weights with no overlap.** If the target has regions the source never covered, weights explode and the effective sample size collapses. Monitor it.
+- **Treating softmax probabilities as uncertainty.** They measure neither epistemic uncertainty nor OOD-ness reliably.
+- **Reading conformal coverage as per-example.** It's marginal. And it assumes exchangeability: under shift it breaks.
+
+## Exercises
+
+**1.** Run active learning with a "diversity" strategy: cluster the unlabelled pool into 10 groups with k-means and pick the most uncertain example from each cluster. Compare to plain margin sampling.
+
+**2.** Self-training with `threshold=0.6` instead of 0.95: does it help or hurt with 40 labels?
+
+**3.** Change α to 0.2 and 0.01 in split conformal regression. How does the interval width change? Why does α = 0.001 with 500 calibration points give an infinite (or maximal) interval?
+
+%%code
+# Exercise 1
+from sklearn.cluster import KMeans
+def al_diverse(rounds=20, batch=10, seed=0):
+    r = np.random.default_rng(seed); labelled = list(r.choice(len(X_pool), 20, replace=False)); curve = []
+    for _ in range(rounds + 1):
+        model = fit(X_pool[labelled], y_pool[labelled]); curve.append(model.score(X_test, y_test))
+        unl = np.setdiff1d(np.arange(len(X_pool)), labelled)
+        unc = SCORES["margin"](model.predict_proba(X_pool[unl]))
+        groups = KMeans(batch, n_init=3, random_state=seed).fit_predict(X_pool[unl])
+        labelled += [unl[groups == g][np.argmax(unc[groups == g])] for g in range(batch)]
+    return np.array(curve)
+div = np.mean([al_diverse(seed=s) for s in range(3)], 0)
+print(f"Ex 1: final accuracy margin {results['margin'][-1, 1]:.3f} vs margin+diversity {div[-1]:.3f}; "
+      f"mean over the whole curve {results['margin'][:, 1].mean():.3f} vs {div.mean():.3f}")
+
+# Exercise 2
+_, h_low = self_train(X_pool[idx_l], y_pool[idx_l], X_pool[mask_u], threshold=0.6)
+print(f"Ex 2: threshold 0.95 → {hist_st[-1]:.3f}; threshold 0.6 → {h_low[-1]:.3f}")
+
+# Exercise 3
+res_c = np.abs(yc - gbr.predict(Xc))
+for a in [0.2, 0.1, 0.01, 0.001]:
+    k = math.ceil((len(res_c) + 1) * (1 - a))
+    print(f"Ex 3: α = {a}: needs the {k}-th smallest of {len(res_c)} scores → "
+          + (f"half-width {conformal_quantile(res_c.tolist(), a):.3f}" if k <= len(res_c) else "more than we have: the interval must be infinite"))
+
+%%md
+## Key takeaways
+- **Active learning** spends labels on informative examples; it saves labels but biases the labelled set.
+- **Semi-supervised learning** works when unlabelled data reveals structure (clusters, manifolds) — and can hurt when it doesn't.
+- Know which **shift** you face: covariate (re-weight or align features), label (re-weight posteriors), concept (new labels).
+- Separate **aleatoric** from **epistemic** uncertainty; **deep ensembles** are the strong default for the latter.
+- **Conformal prediction** wraps any model with guaranteed marginal coverage, assuming exchangeability.
+- **OOD detection** is necessary because models are confidently wrong on inputs unlike their training data.
+
+**Interview track:** `AI_Foundations_Notes.md` Part 4 · `ML_System_Design_Notes.md` (drift, monitoring) · next: notebook 27 (search and games).

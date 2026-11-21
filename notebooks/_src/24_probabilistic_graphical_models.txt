@@ -1,0 +1,495 @@
+%%md
+# 24 · Probabilistic Graphical Models — Reasoning with Uncertainty
+
+Notebook 23 reasoned about one unknown at a time. Real problems have many interacting unknowns: diseases and symptoms, words and their hidden part-of-speech tags, pixels in a noisy image. A full joint table over $n$ binary variables has $2^n$ entries — a million for just 20 variables. **Graphical models** make this tractable by writing the joint distribution as a product of small local pieces, and drawing which variables directly influence which.
+
+**What you'll learn**
+1. **Bayesian networks**: a directed graph + one small table per variable
+2. Exact inference **by enumeration** — 🐍 → 🔢
+3. **Conditional independence**: chains, forks, colliders, **explaining away**, and **d-separation** (checked against `networkx`)
+4. **Variable elimination** and why the elimination order matters
+5. **Approximate inference**: rejection sampling, likelihood weighting, **Gibbs sampling**
+6. **Markov random fields**: denoising an image with an Ising model
+7. **Message passing** on chains: the HMM **forward–backward** and **Viterbi** algorithms as sum-product and max-product
+8. **Learning** the tables from data, and the difference between **observing** and **intervening**
+
+Prerequisites: notebooks 13 (probability) and 23 (decision theory).
+
+%%code
+import itertools, math, random, time
+from collections import defaultdict
+import numpy as np
+import matplotlib.pyplot as plt
+import networkx as nx
+plt.rcParams["figure.figsize"] = (5.5, 3.6)
+plt.rcParams["axes.grid"] = True; plt.rcParams["grid.alpha"] = 0.3
+rng = np.random.default_rng(0); random.seed(0)
+
+%%md
+## 1. Bayesian networks
+
+A **Bayesian network** is a directed acyclic graph (DAG) where each node is a random variable and each node stores $P(\text{node} \mid \text{parents})$, its **conditional probability table** (CPT). The joint distribution is the product:
+$$ P(x_1,\dots,x_n) = \prod_i P(x_i \mid \text{parents}(x_i)). $$
+
+The classic example (Pearl's): your house alarm can be set off by a **Burglary** or an **Earthquake**. When it rings, your neighbours **John** and **Mary** may call you.
+
+```
+Burglary   Earthquake
+      \      /
+       Alarm
+      /     \
+ JohnCalls  MaryCalls
+```
+A full joint table needs $2^5 - 1 = 31$ numbers. The network needs $1 + 1 + 4 + 2 + 2 = 10$. With 100 variables and at most 3 parents each, it needs at most 800 numbers instead of $10^{30}$.
+
+%%code
+# 🐍 A Bayesian network as plain dictionaries. Every variable is True/False.
+# CPT[var] maps a tuple of parent values -> P(var = True | parents)
+PARENTS = {"B": (), "E": (), "A": ("B", "E"), "J": ("A",), "M": ("A",)}
+CPT = {
+    "B": {(): 0.001},
+    "E": {(): 0.002},
+    "A": {(True, True): 0.95, (True, False): 0.94, (False, True): 0.29, (False, False): 0.001},
+    "J": {(True,): 0.90, (False,): 0.05},
+    "M": {(True,): 0.70, (False,): 0.01},
+}
+ORDER = ["B", "E", "A", "J", "M"]          # a topological order: parents before children
+
+def prob(var, value, assignment):
+    p_true = CPT[var][tuple(assignment[p] for p in PARENTS[var])]
+    return p_true if value else 1 - p_true
+
+def joint(assignment):
+    """P(full assignment) = product of the local CPT entries."""
+    out = 1.0
+    for v in ORDER:
+        out *= prob(v, assignment[v], assignment)
+    return out
+
+print("P(no burglary, no quake, alarm, John and Mary call) =",
+      f"{joint({'B': False, 'E': False, 'A': True, 'J': True, 'M': True}):.6f}")
+total = sum(joint(dict(zip(ORDER, vals))) for vals in itertools.product([True, False], repeat=5))
+print("sum over all 32 assignments =", round(total, 12))
+
+%%md
+## 2. Inference by enumeration
+
+**Inference** means computing a posterior such as $P(B \mid J{=}T, M{=}T)$: given that both neighbours called, how likely is a burglary? The definition is direct: sum the joint over every assignment of the **hidden** variables, for each value of the **query**, then normalise.
+$$ P(B \mid j, m) = \frac{\sum_{e,a} P(B, e, a, j, m)}{\sum_{b,e,a} P(b, e, a, j, m)} $$
+
+%%code
+# 🐍 enumeration: loop over every assignment of the hidden variables
+def enumerate_query(query, evidence):
+    hidden = [v for v in ORDER if v != query and v not in evidence]
+    scores = {}
+    for qv in (True, False):
+        s = 0.0
+        for vals in itertools.product([True, False], repeat=len(hidden)):
+            a = {**evidence, query: qv, **dict(zip(hidden, vals))}
+            s += joint(a)
+        scores[qv] = s
+    z = scores[True] + scores[False]
+    return scores[True] / z
+
+# 🔢 NumPy: build each CPT as an array indexed [parent..., child] (index 0 = True, 1 = False), multiply with einsum
+def cpt_array(var):
+    k = len(PARENTS[var]); arr = np.zeros((2,) * (k + 1))
+    for idx in itertools.product([0, 1], repeat=k):
+        p = CPT[var][tuple(i == 0 for i in idx)]
+        arr[idx + (0,)] = p; arr[idx + (1,)] = 1 - p
+    return arr
+T = {v: cpt_array(v) for v in ORDER}
+# full joint over (b, e, a, j, m) in one line
+J_full = np.einsum("b,e,bea,aj,am->beajm", T["B"], T["E"], T["A"], T["J"], T["M"])
+post_np = J_full[:, :, :, 0, 0].sum((1, 2)); post_np /= post_np.sum()
+
+print(f"P(burglary | John and Mary call)  🐍 {enumerate_query('B', {'J': True, 'M': True}):.4f}   🔢 {post_np[0]:.4f}")
+print(f"P(burglary | John calls only)     🐍 {enumerate_query('B', {'J': True}):.4f}")
+print(f"P(earthquake | John and Mary call)   {enumerate_query('E', {'J': True, 'M': True}):.4f}")
+print(f"P(alarm | burglary)                  {enumerate_query('A', {'B': True}):.4f}")
+
+%%md
+Two calls raise the burglary probability from 0.001 to 0.28, a 280-fold increase, but it is still more likely to be a false alarm. Inference runs in **both directions**: from causes to effects ("predictive", $P(A\mid B)$) and from effects back to causes ("diagnostic", $P(B \mid J, M)$).
+
+Enumeration costs $O(2^n)$: it touches every row of the full joint. Section 4 removes that.
+
+## 3. Conditional independence and d-separation
+
+The graph's real value is what it says about **independence**. Every pattern of three variables is one of three types:
+
+| Pattern | Picture | Without evidence on the middle | Observing the middle |
+|---|---|---|---|
+| **Chain** | X → Z → Y | dependent | **blocks** (independent) |
+| **Fork** (common cause) | X ← Z → Y | dependent | **blocks** |
+| **Collider** (common effect) | X → Z ← Y | **independent** | **opens** (dependent!) |
+
+The collider is the surprising one, and it has a name: **explaining away**. Burglary and earthquake are independent. But once you know the alarm rang, learning there was an earthquake makes a burglary *less* likely: the earthquake already explains the alarm.
+
+%%code
+print(f"P(B)                     = {enumerate_query('B', {}):.4f}")
+print(f"P(B | E)                 = {enumerate_query('B', {'E': True}):.4f}     ← independent: unchanged")
+print(f"P(B | alarm)             = {enumerate_query('B', {'A': True}):.4f}")
+print(f"P(B | alarm, earthquake) = {enumerate_query('B', {'A': True, 'E': True}):.4f}     ← explained away")
+print()
+print(f"P(M | J)                 = {enumerate_query('M', {'J': True}):.4f}  vs  P(M) = {enumerate_query('M', {}):.4f}   ← fork: dependent")
+print(f"P(M | J, A)              = {enumerate_query('M', {'J': True, 'A': True}):.4f}  vs  P(M | A) = {enumerate_query('M', {'A': True}):.4f}   ← blocked by A")
+
+%%md
+Explaining away is also behind a famous statistical trap, **selection bias** (Berkson's paradox): if a hospital only admits people who have disease X *or* disease Y, the two diseases look negatively correlated among patients, even if they are independent in the population. Conditioning on admission is conditioning on a collider.
+
+### d-separation
+For bigger graphs, **d-separation** reads every independence off the graph: X and Y are independent given a set Z if every path between them is **blocked**. A path is blocked if it contains a chain or fork whose middle is in Z, or a collider whose middle (and all its descendants) is *not* in Z.
+
+A simple correct algorithm: (1) keep only X, Y, Z and their ancestors; (2) **moralise**: connect ("marry") every pair of parents that share a child, then drop the arrow directions; (3) delete Z. X and Y are d-separated iff they are now disconnected.
+
+%%code
+# 🐍 d-separation via the ancestral moral graph
+def d_separated(parents, X, Y, Z):
+    relevant, stack = set(), list({X, Y} | set(Z))
+    while stack:                                                     # 1. ancestors
+        v = stack.pop()
+        if v not in relevant:
+            relevant.add(v); stack.extend(parents[v])
+    adj = defaultdict(set)
+    for v in relevant:                                               # 2. moralise
+        ps = list(parents[v])
+        for p in ps: adj[v].add(p); adj[p].add(v)
+        for p, q in itertools.combinations(ps, 2): adj[p].add(q); adj[q].add(p)
+    seen, stack = set(Z), [X]                                        # 3. remove Z, search from X
+    while stack:
+        v = stack.pop()
+        if v == Y: return False
+        if v in seen: continue
+        seen.add(v); stack.extend(adj[v] - seen)
+    return True
+
+G = nx.DiGraph([(p, c) for c, ps in PARENTS.items() for p in ps])                  # 📦 networkx
+queries = [("B", "E", []), ("B", "E", ["A"]), ("B", "E", ["J"]), ("J", "M", []), ("J", "M", ["A"]), ("B", "M", ["A"])]
+for X, Y, Z in queries:
+    ours, lib = d_separated(PARENTS, X, Y, Z), nx.is_d_separator(G, {X}, {Y}, set(Z))
+    print(f"{X} ⟂ {Y} | {Z or '∅'}: ours {ours!s:5}  networkx {lib!s:5}")
+
+# and compare against the numbers: independence holds iff P(X | Y, Z) == P(X | Z) for every value
+def numerically_independent(X, Y, Z):
+    for zvals in itertools.product([True, False], repeat=len(Z)):
+        ev = dict(zip(Z, zvals))
+        if abs(enumerate_query(X, {**ev, Y: True}) - enumerate_query(X, {**ev, Y: False})) > 1e-9: return False
+    return True
+print("all agree with the numbers:", all(d_separated(PARENTS, X, Y, Z) == numerically_independent(X, Y, Z) for X, Y, Z in queries))
+
+%%md
+(One subtlety: d-separation guarantees independence, but a d-connected pair can still be independent by numerical coincidence of the CPTs. That doesn't happen here.)
+
+## 4. Variable elimination
+
+Enumeration recomputes the same sub-sums over and over. **Variable elimination** pushes sums inside the product as far as they go:
+$$ P(B, j, m) = P(B)\sum_e P(e) \sum_a P(a\mid B,e)\,P(j\mid a)\,P(m\mid a). $$
+Each inner sum produces a small intermediate table (a **factor**). Summing out one variable at a time, the cost is exponential only in the size of the largest factor created, not in the total number of variables.
+
+The **order** matters. On a chain $X_1 \to X_2 \to \dots \to X_n$, eliminating from one end keeps every factor tiny ($O(n)$ total). On a "star" graph, eliminating the hub first creates a factor over all its neighbours at once. Finding the best order is NP-hard in general, but greedy heuristics ("eliminate the variable that creates the smallest factor") work well. The size of the largest factor under the best order is set by the graph's **treewidth**.
+
+%%code
+# 🔢 einsum performs variable elimination for us: it chooses an elimination order ('optimize=True')
+import numpy as np
+def chain_cpts(n, rng):
+    first = np.array([0.5, 0.5])
+    trans = [rng.dirichlet([1, 1], size=2) for _ in range(n - 1)]       # P(x_{i+1} | x_i), shape (2, 2)
+    return first, trans
+
+n_chain = 22
+first, trans = chain_cpts(n_chain, rng)
+letters = "abcdefghijklmnopqrstuvwxyz"
+spec = ",".join([letters[0]] + [letters[i] + letters[i + 1] for i in range(n_chain - 1)]) + "->" + letters[n_chain - 1]
+
+t0 = time.perf_counter(); p_last_ve = np.einsum(spec, first, *trans, optimize=True); t_ve = time.perf_counter() - t0
+t0 = time.perf_counter()
+full = np.einsum(spec.replace("->" + letters[n_chain - 1], "->" + letters[:n_chain]), first, *trans, optimize=False)
+p_last_enum = full.reshape(-1, 2).sum(0); t_enum = time.perf_counter() - t0
+print(f"chain of {n_chain} binary variables: full joint has {2 ** n_chain:,} entries")
+print(f"P(last = 0): elimination {p_last_ve[0]:.6f} in {t_ve * 1e3:.2f} ms | full joint {p_last_enum[0]:.6f} in {t_enum * 1e3:.0f} ms")
+
+%%md
+Same answer, thousands of times faster, and the gap grows exponentially. Exact inference is still NP-hard in general (for graphs with large treewidth, such as grids), which is why the next sections approximate.
+
+## 5. Approximate inference by sampling
+
+**Rejection sampling:** generate samples from the network top-down (each variable from its CPT given its parents), throw away those that disagree with the evidence, and count. Simple, but if the evidence is rare almost everything is thrown away: $P(J, M) \approx 0.002$, so 998 of every 1,000 samples are wasted.
+
+**Likelihood weighting:** fix the evidence variables instead of sampling them, and weight each sample by how likely the evidence was. Nothing is wasted, but weights can be very uneven.
+
+**Gibbs sampling** (a Markov chain Monte Carlo method): start from any assignment consistent with the evidence, then repeatedly resample one hidden variable from its distribution given *all the others*. That conditional only involves the variable's **Markov blanket** (parents, children, and children's other parents), so each step is cheap. After a "burn-in", the samples come from the posterior.
+
+%%code
+def sample_var(var, a):
+    return random.random() < CPT[var][tuple(a[p] for p in PARENTS[var])]
+
+def rejection_sampling(query, evidence, n):
+    kept = hits = 0
+    for _ in range(n):
+        a = {}
+        for v in ORDER: a[v] = sample_var(v, a)
+        if all(a[k] == val for k, val in evidence.items()):
+            kept += 1; hits += a[query]
+    return hits / kept if kept else float("nan"), kept
+
+def likelihood_weighting(query, evidence, n):
+    num = den = 0.0
+    for _ in range(n):
+        a, w = {}, 1.0
+        for v in ORDER:
+            if v in evidence:
+                a[v] = evidence[v]; w *= prob(v, a[v], a)
+            else:
+                a[v] = sample_var(v, a)
+        den += w; num += w * a[query]
+    return num / den
+
+CHILDREN = {v: [c for c in ORDER if v in PARENTS[c]] for v in ORDER}
+def gibbs(query, evidence, n, burn_in=1000):
+    hidden = [v for v in ORDER if v not in evidence]
+    a = {**evidence, **{v: random.random() < 0.5 for v in hidden}}
+    hits = 0
+    for t in range(n + burn_in):
+        v = random.choice(hidden)
+        scores = []
+        for val in (True, False):                         # P(v | Markov blanket) ∝ P(v | parents) Π P(child | its parents)
+            a[v] = val; s = prob(v, val, a)
+            for c in CHILDREN[v]: s *= prob(c, a[c], a)
+            scores.append(s)
+        a[v] = random.random() < scores[0] / (scores[0] + scores[1])
+        if t >= burn_in: hits += a[query]
+    return hits / n
+
+exact = enumerate_query("B", {"J": True, "M": True})
+print(f"exact P(B | j, m) = {exact:.4f}")
+for n in [10_000, 100_000, 1_000_000]:
+    rs, kept = rejection_sampling("B", {"J": True, "M": True}, n)
+    print(f"n = {n:>9,}: rejection {rs:.4f} (kept {kept:,})   likelihood weighting {likelihood_weighting('B', {'J': True, 'M': True}, n):.4f}"
+          f"   Gibbs {gibbs('B', {'J': True, 'M': True}, n):.4f}")
+
+%%md
+All three converge to the exact answer, but at very different speeds. Rejection sampling keeps only ~0.2% of its samples. Gibbs sampling is the most widely used of the three in practice (for example in topic models), and it works well here. Its weakness is near-deterministic tables: if a variable is almost completely fixed by its neighbours, single-variable updates rarely change it, the chain gets stuck in one configuration for long stretches, and its samples become strongly correlated. Always check mixing (several chains, different starts). Notebook 13's Monte Carlo ideas and VI in notebook 21 (the ELBO) are the other main approximate-inference families.
+
+## 6. Markov random fields: undirected models
+
+Some dependencies have no natural direction: neighbouring pixels in an image, or atoms in a lattice. A **Markov random field** (MRF) defines the joint with **potentials** on the edges of an undirected graph:
+$$ P(x) = \frac{1}{Z}\prod_{\text{cliques } c} \psi_c(x_c), \qquad Z = \sum_x \prod_c \psi_c(x_c). $$
+The potentials are not probabilities; $Z$ (the **partition function**) normalises them, and computing it is usually intractable.
+
+**Image denoising with an Ising model.** Each true pixel $x_i \in \{-1, +1\}$ is hidden; we see a noisy version $y_i$. The energy
+$$ E(x) = -\beta \sum_{i \sim j} x_i x_j - \eta \sum_i x_i y_i $$
+rewards neighbouring pixels that agree (smoothness prior) and pixels that agree with the observation (likelihood). $P(x\mid y) \propto e^{-E(x)}$. We find a good $x$ two ways:
+- **ICM** (iterated conditional modes): set each pixel to whichever value lowers the energy, sweep until nothing changes. Fast, greedy, finds a local optimum.
+- **Gibbs sampling**: resample each pixel from $P(x_i \mid \text{neighbours}, y_i)$ and average the samples: this estimates each pixel's posterior marginal.
+
+%%code
+# a simple binary image: a ring and a bar
+H = W = 64
+yy, xx = np.mgrid[:H, :W]
+clean = np.where(((yy - 32) ** 2 + (xx - 32) ** 2 < 22 ** 2) & ((yy - 32) ** 2 + (xx - 32) ** 2 > 12 ** 2), 1, -1)
+clean[28:36, 4:60] = 1
+noisy = np.where(rng.random((H, W)) < 0.15, -clean, clean)           # flip 15% of pixels
+
+def neighbour_sum(x):
+    s = np.zeros_like(x, dtype=float)
+    s[1:] += x[:-1]; s[:-1] += x[1:]; s[:, 1:] += x[:, :-1]; s[:, :-1] += x[:, 1:]
+    return s
+
+def icm(y, beta=1.0, eta=1.5, sweeps=10):
+    x = y.copy()
+    for _ in range(sweeps):
+        for parity in (0, 1):                                         # checkerboard update: neighbours never update together
+            mask = (yy + xx) % 2 == parity
+            x = np.where(mask, np.where(beta * neighbour_sum(x) + eta * y >= 0, 1, -1), x)
+    return x
+
+def gibbs_denoise(y, beta=1.0, eta=1.5, sweeps=60, burn=15):
+    x = y.copy(); avg = np.zeros_like(y, dtype=float)
+    for t in range(sweeps):
+        for parity in (0, 1):
+            mask = (yy + xx) % 2 == parity
+            field = beta * neighbour_sum(x) + eta * y
+            p_plus = 1 / (1 + np.exp(-2 * field))                       # P(x_i = +1 | neighbours, y_i)
+            x = np.where(mask, np.where(rng.random(y.shape) < p_plus, 1, -1), x)
+        if t >= burn: avg += x
+    return avg / (sweeps - burn)                                       # posterior mean in [-1, 1]
+
+x_icm = icm(noisy); mean_gibbs = gibbs_denoise(noisy); x_gibbs = np.where(mean_gibbs >= 0, 1, -1)
+err = lambda x: np.mean(x != clean)
+print(f"pixel error: noisy {err(noisy):.3%}  →  ICM {err(x_icm):.3%}   Gibbs (posterior marginal) {err(x_gibbs):.3%}")
+fig, axes = plt.subplots(1, 5, figsize=(15, 3.2))
+for ax, im, t in zip(axes, [clean, noisy, x_icm, x_gibbs, mean_gibbs],
+                     ["clean", "noisy (15% flipped)", "ICM", "Gibbs (thresholded)", "Gibbs posterior mean\n(grey = uncertain)"]):
+    ax.imshow(im, cmap="gray", vmin=-1, vmax=1); ax.set_title(t, fontsize=9); ax.axis("off")
+plt.tight_layout(); plt.show()
+
+%%md
+The smoothness prior removes almost all the noise. The posterior-mean image also shows *where* the model is unsure: along edges. The same idea, with learned potentials, underlies **conditional random fields** (CRFs) for sequence labelling and the segmentation post-processing used in early deep vision systems.
+
+## 7. Message passing: the HMM as a chain-structured graphical model
+
+A **hidden Markov model** is a Bayesian network shaped like a chain: hidden states $z_1 \to z_2 \to \dots$, each emitting an observation $x_t$. Examples: part-of-speech tags emitting words, a machine's hidden health emitting sensor readings.
+
+On a chain (or any tree), variable elimination becomes **message passing**: each node sends its neighbour a small vector summarising everything on its side.
+- **Forward–backward (sum-product):** $\alpha_t(z) = P(x_{1..t}, z_t{=}z)$ is the forward message, $\beta_t(z) = P(x_{t+1..T}\mid z_t{=}z)$ the backward one. Their product gives every **posterior marginal** $P(z_t \mid x_{1..T})$ in $O(TK^2)$ instead of $O(K^T)$.
+- **Viterbi (max-product):** replace every sum with a max to get the single **most likely sequence** of hidden states.
+
+The general version on arbitrary trees is **belief propagation**; run on graphs with loops ("loopy BP") it is an approximation that works surprisingly well, famously in error-correcting codes.
+
+The example: a casino sometimes switches from a **fair** die to a **loaded** one that rolls six half the time. We see only the rolls.
+
+%%code
+STATES = ["fair", "loaded"]
+PI = np.array([0.95, 0.05])
+A_T = np.array([[0.95, 0.05],                          # fair → fair / loaded
+                [0.10, 0.90]])                         # loaded → fair / loaded
+EMIT = np.array([[1 / 6] * 6,
+                 [0.1, 0.1, 0.1, 0.1, 0.1, 0.5]])      # P(roll | state); rolls are 0..5 for faces 1..6
+
+def sample_hmm(T, rng):
+    z = [rng.choice(2, p=PI)]
+    for _ in range(T - 1): z.append(rng.choice(2, p=A_T[z[-1]]))
+    x = [rng.choice(6, p=EMIT[s]) for s in z]
+    return np.array(z), np.array(x)
+z_true, rolls = sample_hmm(300, rng)
+
+# 🐍 forward algorithm in pure Python (scaled to avoid underflow)
+def forward_python(x):
+    K = 2; alpha = [PI[k] * EMIT[k][x[0]] for k in range(K)]
+    c = sum(alpha); alpha = [a / c for a in alpha]; log_lik = math.log(c)
+    for t in range(1, len(x)):
+        alpha = [sum(alpha[j] * A_T[j][k] for j in range(K)) * EMIT[k][x[t]] for k in range(K)]
+        c = sum(alpha); alpha = [a / c for a in alpha]; log_lik += math.log(c)
+    return log_lik
+
+# 🔢 forward–backward and Viterbi in NumPy
+def forward_backward(x):
+    T, K = len(x), 2; alpha = np.zeros((T, K)); beta = np.ones((T, K)); c = np.zeros(T)
+    alpha[0] = PI * EMIT[:, x[0]]; c[0] = alpha[0].sum(); alpha[0] /= c[0]
+    for t in range(1, T):
+        alpha[t] = (alpha[t - 1] @ A_T) * EMIT[:, x[t]]; c[t] = alpha[t].sum(); alpha[t] /= c[t]
+    for t in range(T - 2, -1, -1):
+        beta[t] = A_T @ (EMIT[:, x[t + 1]] * beta[t + 1]) / c[t + 1]
+    post = alpha * beta
+    return post / post.sum(1, keepdims=True), np.log(c).sum()
+
+def viterbi(x):
+    T = len(x); logA, logE = np.log(A_T), np.log(EMIT)
+    delta = np.log(PI) + logE[:, x[0]]; back = np.zeros((T, 2), int)
+    for t in range(1, T):
+        scores = delta[:, None] + logA                     # scores[j, k] = best path ending in j, then j → k
+        back[t] = scores.argmax(0); delta = scores.max(0) + logE[:, x[t]]
+    path = [int(delta.argmax())]
+    for t in range(T - 1, 0, -1): path.append(int(back[t, path[-1]]))
+    return np.array(path[::-1])
+
+# brute force on a short prefix to prove the algorithms are exact
+short = rolls[:10]
+brute = {}
+for zs in itertools.product([0, 1], repeat=len(short)):
+    p = PI[zs[0]] * EMIT[zs[0], short[0]]
+    for t in range(1, len(short)): p *= A_T[zs[t - 1], zs[t]] * EMIT[zs[t], short[t]]
+    brute[zs] = p
+print(f"log P(x_1..10): brute force {math.log(sum(brute.values())):.6f} | 🐍 forward {forward_python(short.tolist()):.6f} "
+      f"| 🔢 forward–backward {forward_backward(short)[1]:.6f}")
+print("Viterbi path equals brute-force argmax:", tuple(viterbi(short)) == max(brute, key=brute.get))
+post, _ = forward_backward(rolls)
+
+vit = viterbi(rolls)
+print(f"\non 300 rolls: Viterbi labels {np.mean(vit == z_true):.1%} of states correctly; "
+      f"marginal argmax {np.mean(post.argmax(1) == z_true):.1%}")
+fig, ax = plt.subplots(figsize=(12, 3))
+ax.fill_between(range(len(rolls)), z_true, step="mid", alpha=0.3, label="truly loaded")
+ax.plot(post[:, 1], label="P(loaded | all rolls)"); ax.plot(vit, "k--", lw=1, label="Viterbi path")
+ax.set_xlabel("roll"); ax.legend(fontsize=8, loc="upper right"); ax.set_title("Decoding a casino's hidden die"); plt.show()
+
+%%md
+Forward–backward gives a calibrated *probability* at every step, so it is the right tool for "how sure are we that roll 140 was loaded?". Viterbi gives one consistent explanation of the whole sequence. Its states can disagree with the per-step argmax, because the most likely *sequence* is not the sequence of most likely *states*. Learning A and EMIT from rolls alone uses EM (the **Baum–Welch** algorithm, see notebook 06's EM): the forward–backward posteriors play the role of the E-step.
+
+## 8. Learning the tables, and observing vs intervening
+
+### Parameter learning
+With fully observed data, maximum likelihood is just **counting**: $\hat P(A{=}T \mid B, E) = \frac{\#(A{=}T, B, E)}{\#(B, E)}$. Rare parent combinations have few counts, so add-one (Laplace) smoothing, or a Beta/Dirichlet prior, is essential. Burglary *and* earthquake together has probability 0.000002: in 200,000 samples it never occurs, so its maximum-likelihood estimate is undefined. Smoothing falls back to 0.5 — wrong, but at least usable, and a prior from domain knowledge would do better.
+
+%%code
+def forward_sample(n):
+    out = []
+    for _ in range(n):
+        a = {}
+        for v in ORDER: a[v] = sample_var(v, a)
+        out.append(a)
+    return out
+
+data = forward_sample(200_000)
+counts = defaultdict(lambda: [0, 0])
+for r in data: counts[(r["B"], r["E"])][0] += r["A"]; counts[(r["B"], r["E"])][1] += 1
+print(f"{'B, E':>14} | {'true':>6} | {'MLE':>6} | {'Laplace':>7} | count")
+for key in [(True, True), (True, False), (False, True), (False, False)]:
+    k, n_ = counts[key]
+    mle = k / n_ if n_ else float("nan")
+    print(f"{str(key):>14} | {CPT['A'][key]:>6.3f} | {mle:>6.3f} | {(k + 1) / (n_ + 2):>7.3f} | {n_:,}")
+
+%%md
+Learning the **structure** (which arrows exist) is much harder: score-based search over DAGs (e.g. BIC score with hill climbing) or constraint-based tests of conditional independence (the PC algorithm). Data alone can only identify a graph up to its *equivalence class*: X → Y and Y → X imply the same independences.
+
+### Observing is not intervening
+Graphical models make a distinction that ordinary statistics blurs. **Observing** that the alarm rang changes our belief about burglary (diagnostic reasoning). **Making** the alarm ring — pressing its test button — tells us nothing about burglary. Pearl's **do-operator** formalises this: $P(B \mid do(A{=}T))$ is computed by cutting the arrows *into* A, then reasoning as usual.
+
+%%code
+def with_intervention(var, value):
+    saved_parents, saved_cpt = PARENTS[var], CPT[var]
+    PARENTS[var] = (); CPT[var] = {(): 1.0 if value else 0.0}
+    return saved_parents, saved_cpt
+
+print(f"P(B | A = T)      = {enumerate_query('B', {'A': True}):.4f}   (seeing the alarm ring)")
+saved = with_intervention("A", True)
+print(f"P(B | do(A = T))  = {enumerate_query('B', {}):.4f}   (ringing it yourself = the prior)")
+print(f"P(J | do(A = T))  = {enumerate_query('J', {}):.4f}   (effects downstream still change)")
+PARENTS["A"], CPT["A"] = saved
+
+%%md
+This only works when the arrows are genuinely **causal**, which data alone can't establish. That is the subject of causal inference, which builds on everything in this notebook.
+
+## Pitfalls
+- **Reading arrows as causation.** A Bayesian network fitted to data encodes independences; its arrows only mean "cause" if you put them there with outside knowledge.
+- **Conditioning on a collider** (selection bias). Filtering a dataset on an outcome of two variables creates a spurious dependence between them.
+- **Zero counts.** One unseen parent combination gives probability 0 and makes evidence "impossible". Always smooth.
+- **Trusting a Gibbs chain without checking mixing.** Run several chains from different starting points and compare.
+- **Assuming exact inference scales.** It's exponential in treewidth: fine for chains and trees, hopeless for large grids.
+
+## Exercises
+
+**1.** Is $J \perp E \mid A$? Is $J \perp E$? Check with `d_separated` and with the numbers.
+
+**2.** Show Berkson's paradox: generate two independent fair coins X and Y, keep only rows where X or Y is heads, and compute the correlation among the kept rows.
+
+**3.** Change the HMM so the loaded die is only slightly loaded (six with probability 0.25). How much does Viterbi's accuracy drop on 300 rolls?
+
+%%code
+# Exercise 1
+for Z in (["A"], []):
+    print(f"Ex 1: J ⟂ E | {Z or '∅'}: graph says {d_separated(PARENTS, 'J', 'E', Z)}, numbers say {numerically_independent('J', 'E', Z)}")
+
+# Exercise 2
+Xc = rng.integers(0, 2, 100_000); Yc = rng.integers(0, 2, 100_000); keep = (Xc + Yc) > 0
+print(f"Ex 2: correlation overall {np.corrcoef(Xc, Yc)[0, 1]:+.3f}, among selected rows {np.corrcoef(Xc[keep], Yc[keep])[0, 1]:+.3f}")
+
+# Exercise 3
+EMIT_saved = EMIT.copy()
+EMIT = np.array([[1 / 6] * 6, [0.15, 0.15, 0.15, 0.15, 0.15, 0.25]])
+z3, r3 = sample_hmm(300, np.random.default_rng(1))
+v3 = viterbi(r3)
+print(f"Ex 3: slightly loaded die → Viterbi accuracy {np.mean(v3 == z3):.1%}, the 'always fair' baseline gets {np.mean(z3 == 0):.1%}; "
+      f"Viterbi labels {np.mean(v3 == 1):.0%} of rolls loaded — the evidence per roll is too weak to ever justify a switch")
+EMIT = EMIT_saved
+
+%%md
+## Key takeaways
+- A **Bayesian network** factorises a joint distribution into local tables; the graph encodes conditional independences that **d-separation** reads off.
+- Chains and forks are blocked by observing the middle; **colliders** are opened by it (explaining away, selection bias).
+- Exact inference: **enumeration** is exponential; **variable elimination** is exponential only in treewidth; on chains and trees it becomes **message passing** (forward–backward, Viterbi, belief propagation).
+- Approximate inference: **sampling** (rejection, likelihood weighting, Gibbs) or variational methods.
+- **MRFs** use undirected potentials; the Ising model denoises images.
+- **Observing ≠ intervening**: $P(B\mid A) \ne P(B \mid do(A))$.
+
+**Interview track:** `AI_Foundations_Notes.md` Part 2 · `ML_Interview_Notes.md` §6 (EM, HMMs, VI) · next: notebook 25 (learning theory).

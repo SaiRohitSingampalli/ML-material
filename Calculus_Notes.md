@@ -54,6 +54,42 @@
 4. **Constraints become multipliers.** Lagrange multipliers and KKT conditions turn constrained problems into unconstrained ones — and the multipliers have meaning (prices, support vectors).
 5. **Floating point is not real arithmetic.** Correct formulas can give wrong answers; finite differences, variances, and softmax all need care.
 
+<!-- toc -->
+**Contents**
+
+- [PART 0 — CHEAT SHEET](#part-0--cheat-sheet)
+- [PART 1 — DERIVATIVES AND LINEAR APPROXIMATION](#part-1--derivatives-and-linear-approximation)
+- [PART 2 — GRADIENTS, JACOBIANS, HESSIANS](#part-2--gradients-jacobians-hessians)
+- [PART 3 — THE CHAIN RULE AND AUTOMATIC DIFFERENTIATION](#part-3--the-chain-rule-and-automatic-differentiation)
+  - [3.1 The multivariate chain rule](#31-the-multivariate-chain-rule)
+  - [3.2 Forward vs reverse mode](#32-forward-vs-reverse-mode)
+- [PART 4 — MATRIX CALCULUS](#part-4--matrix-calculus)
+  - [4.1 Conventions and technique](#41-conventions-and-technique)
+  - [4.2 Identities — checked](#42-identities--checked)
+- [PART 5 — NUMERICAL DIFFERENTIATION AND GRADIENT CHECKING](#part-5--numerical-differentiation-and-gradient-checking)
+- [PART 6 — TAYLOR EXPANSION](#part-6--taylor-expansion)
+- [PART 7 — CONVEXITY](#part-7--convexity)
+- [PART 8 — UNCONSTRAINED OPTIMIZATION](#part-8--unconstrained-optimization)
+  - [8.1 Optimality conditions](#81-optimality-conditions)
+  - [8.2 Gradient descent and the condition number](#82-gradient-descent-and-the-condition-number)
+  - [8.3 Step size](#83-step-size)
+  - [8.4 Newton's method](#84-newtons-method)
+  - [8.5 Saddle points](#85-saddle-points)
+- [PART 9 — CONSTRAINED OPTIMIZATION](#part-9--constrained-optimization)
+  - [9.1 Lagrange multipliers](#91-lagrange-multipliers)
+  - [9.2 KKT conditions (inequality constraints)](#92-kkt-conditions-inequality-constraints)
+  - [9.3 Duality and practical methods](#93-duality-and-practical-methods)
+- [PART 10 — INTEGRATION](#part-10--integration)
+  - [10.1 Quadrature vs Monte Carlo](#101-quadrature-vs-monte-carlo)
+  - [10.2 The curse of dimensionality, measured](#102-the-curse-of-dimensionality-measured)
+  - [10.3 Change of variables](#103-change-of-variables)
+  - [10.4 Differentiating an expectation](#104-differentiating-an-expectation)
+- [PART 11 — NUMERICAL PITFALLS](#part-11--numerical-pitfalls)
+- [PART 12 — RAPID-FIRE Q&A](#part-12--rapid-fire-qa)
+- [PART 13 — COVERAGE INDEX](#part-13--coverage-index)
+- [PART 14 — 7-DAY PLAN](#part-14--7-day-plan)
+<!-- /toc -->
+
 ---
 
 # PART 0 — CHEAT SHEET

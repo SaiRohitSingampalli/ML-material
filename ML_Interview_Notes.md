@@ -10,9 +10,9 @@
 
 | If you have... | Read |
 |---|---|
-| 1 week | Part 0 cheat sheet, Part 2 (bias-variance, regularization, metrics), Part 3 core 8 algorithms, Part 9 rapid-fire |
-| 1 month | Everything except Parts 7–8 |
-| Doing research/DL roles | Add Parts 6–7 heavily |
+| 1 week | Part 0 cheat sheet, Part 2 (bias-variance, regularization, metrics), Part 3 core 8 algorithms, Part 7 rapid-fire |
+| 1 month | Parts 0–7 in order, following the Part 8 study plan |
+| Doing research/DL roles | Add Part 5 (deep learning) and Part 6 (specialized domains) heavily, plus `DL_Interview_Notes.md` |
 
 **The 5 questions behind almost every ML interview question:**
 1. What is the model (functional form)?
@@ -20,6 +20,89 @@
 3. How is it optimized (closed form / gradient / greedy / EM)?
 4. What assumptions does it make, and what breaks it?
 5. What's the bias-variance / complexity trade-off?
+
+## Key equations (rendered)
+
+The cheat sheets below stay in plain text so they can be scanned in a terminal; these are the formulas most worth knowing exactly, rendered. Section references point to the full treatment.
+
+| Topic | Equation | Where |
+|---|---|---|
+| Bias–variance (squared loss) | $\mathbb E[(y-\hat f(x))^2]=\sigma^2+\big(f(x)-\mathbb E\hat f(x)\big)^2+\mathrm{Var}\,\hat f(x)$ | §2.1 |
+| Ridge / normal equations | $\hat w=(X^\top X+\lambda I)^{-1}X^\top y$ (OLS: $\lambda=0$) | §3.1, §3.2 |
+| Lasso | $\min_w \tfrac1{2n}\lVert y-Xw\rVert^2+\lambda\lVert w\rVert_1$ (no closed form; soft-thresholding) | §3.2 |
+| Logistic regression | $p=\sigma(w^\top x)$, $\ \mathcal L=-\sum_i[y_i\log p_i+(1-y_i)\log(1-p_i)]$, $\ \nabla_w\mathcal L=X^\top(p-y)$ | §3.3 |
+| Softmax cross-entropy gradient | $\frac{\partial}{\partial z}\big[-\log\mathrm{softmax}(z)_y\big]=p-e_y$ | §3.3 |
+| Gradient descent / Newton | $w\leftarrow w-\eta\nabla f$; $\ w\leftarrow w-H^{-1}\nabla f$ | §1.2 |
+| Adam (bias-corrected) | $m_t=\beta_1m_{t-1}+(1-\beta_1)g_t,\ v_t=\beta_2v_{t-1}+(1-\beta_2)g_t^2,\ \hat m_t=\frac{m_t}{1-\beta_1^t},\ \hat v_t=\frac{v_t}{1-\beta_2^t},\ w\leftarrow w-\eta\frac{\hat m_t}{\sqrt{\hat v_t}+\epsilon}$ | §1.2 |
+| SVM (soft margin) | $\min_{w,b}\tfrac12\lVert w\rVert^2+C\sum_i\max(0,1-y_i(w^\top x_i+b))$ | §3.6 |
+| Gini / entropy | $G=1-\sum_kp_k^2,\quad H=-\sum_kp_k\log p_k$ | §3.7 |
+| Gradient boosting step | $F_m(x)=F_{m-1}(x)+\nu\,h_m(x)$, $h_m$ fit to $-\partial\ell/\partial F_{m-1}$ | §3.8 |
+| PCA | maximise $u^\top\Sigma u$ s.t. $\lVert u\rVert=1$ ⇒ $\Sigma u=\lambda u$; $X_c=U S V^\top$, components $=V$ | §4.2 |
+| K-means objective | $\min\sum_i\lVert x_i-\mu_{c(i)}\rVert^2$ | §4.1 |
+| EM / ELBO | $\log p(x)\ge\mathbb E_q[\log p(x,z)]-\mathbb E_q[\log q(z)]=\mathbb E_q[\log p(x\mid z)]-\mathrm{KL}(q(z)\,\Vert\,p(z))$ | §6.5 |
+| Bayes' rule | $P(\theta\mid D)=\frac{P(D\mid\theta)P(\theta)}{P(D)}$ | §1.3, §6.5 |
+| Entropy, cross-entropy, KL | $H(p)=-\sum p\log p,\ H(p,q)=-\sum p\log q,\ \mathrm{KL}(p\Vert q)=H(p,q)-H(p)\ge0$ | §1.5 |
+| Precision, recall, F1 | $P=\frac{TP}{TP+FP},\ R=\frac{TP}{TP+FN},\ F_1=\frac{2PR}{P+R}$ | §2.4 |
+| Scaled dot-product attention | $\mathrm{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}}\right)V$ | §5.8 |
+
+
+<!-- toc -->
+**Contents**
+
+- [PART 0 — THE ONE-PAGE CHEAT SHEET](#part-0--the-one-page-cheat-sheet)
+- [PART 1 — MATHEMATICAL FOUNDATIONS](#part-1--mathematical-foundations)
+  - [1.1 Linear Algebra](#11-linear-algebra)
+  - [1.2 Calculus & Optimization Theory](#12-calculus--optimization-theory)
+  - [1.3 Probability](#13-probability)
+  - [1.4 Statistics](#14-statistics)
+  - [1.5 Information Theory](#15-information-theory)
+- [PART 2 — CORE ML THEORY](#part-2--core-ml-theory)
+  - [2.1 The Bias-Variance Decomposition (derive it, don't just quote it)](#21-the-bias-variance-decomposition-derive-it-dont-just-quote-it)
+  - [2.2 Regularization](#22-regularization)
+  - [2.3 Validation, Leakage, and Model Selection](#23-validation-leakage-and-model-selection)
+  - [2.4 Evaluation Metrics](#24-evaluation-metrics)
+  - [2.5 Imbalanced Data](#25-imbalanced-data)
+  - [2.6 Feature Engineering](#26-feature-engineering)
+  - [2.7 Generative vs Discriminative](#27-generative-vs-discriminative)
+  - [2.8 Interpretability](#28-interpretability)
+- [PART 3 — SUPERVISED ALGORITHMS](#part-3--supervised-algorithms)
+  - [3.1 Linear Regression](#31-linear-regression)
+  - [3.2 Ridge, Lasso, Elastic Net](#32-ridge-lasso-elastic-net)
+  - [3.3 Logistic Regression](#33-logistic-regression)
+  - [3.4 Naive Bayes](#34-naive-bayes)
+  - [3.5 K-Nearest Neighbours](#35-k-nearest-neighbours)
+  - [3.6 Support Vector Machines](#36-support-vector-machines)
+  - [3.7 Decision Trees (CART)](#37-decision-trees-cart)
+  - [3.8 Ensembles](#38-ensembles)
+  - [3.9 Discriminant Analysis](#39-discriminant-analysis)
+  - [3.10 Model Selection Cheat Table](#310-model-selection-cheat-table)
+- [PART 4 — UNSUPERVISED LEARNING](#part-4--unsupervised-learning)
+  - [4.1 Clustering](#41-clustering)
+  - [4.2 Dimensionality Reduction](#42-dimensionality-reduction)
+  - [4.3 Anomaly Detection](#43-anomaly-detection)
+  - [4.4 Association Rule Mining](#44-association-rule-mining)
+- [PART 5 — DEEP LEARNING](#part-5--deep-learning)
+  - [5.1 The Feedforward Network and Backpropagation](#51-the-feedforward-network-and-backpropagation)
+  - [5.2 Activations](#52-activations)
+  - [5.3 Vanishing / Exploding Gradients](#53-vanishing--exploding-gradients)
+  - [5.4 Normalization](#54-normalization)
+  - [5.5 Regularization in DL](#55-regularization-in-dl)
+  - [5.6 CNNs](#56-cnns)
+  - [5.7 RNNs, LSTM, GRU](#57-rnns-lstm-gru)
+  - [5.8 Attention and Transformers](#58-attention-and-transformers)
+  - [5.9 Generative Models](#59-generative-models)
+  - [5.10 Practical Training Checklist](#510-practical-training-checklist)
+- [PART 6 — SPECIALIZED DOMAINS](#part-6--specialized-domains)
+  - [6.1 Time Series](#61-time-series)
+  - [6.2 Recommender Systems](#62-recommender-systems)
+  - [6.3 NLP Fundamentals](#63-nlp-fundamentals)
+  - [6.4 Reinforcement Learning](#64-reinforcement-learning)
+  - [6.5 Bayesian Methods](#65-bayesian-methods)
+  - [6.6 Causal Inference (increasingly asked)](#66-causal-inference-increasingly-asked)
+  - [6.7 MLOps & System Design](#67-mlops--system-design)
+- [PART 7 — RAPID-FIRE Q&A](#part-7--rapid-fire-qa)
+- [PART 8 — 2-WEEK STUDY PLAN](#part-8--2-week-study-plan)
+<!-- /toc -->
 
 ---
 
@@ -201,7 +284,7 @@ Adam            m = b1 m + (1-b1) g          (1st moment, momentum)
                                                           m,v start at 0
                 w -= alpha * mhat / (sqrt(vhat) + eps)
 ```
-**Interview:** *Why bias correction in Adam?* `m` and `v` are initialized at zero, so early estimates are biased toward zero; dividing by `(1 - beta^t)` rescales them to be unbiased. Without it the first steps are far too small.
+**Interview:** *Why bias correction in Adam?* `m` and `v` are initialized at zero, so early on they are biased toward zero: `E[m_t] ≈ (1−β₁ᵗ)·E[g]` and `E[v_t] ≈ (1−β₂ᵗ)·E[g²]`. Dividing by `(1 − βᵗ)` removes this **initialization bias** so each moment estimate is correct in expectation from step 1. Note what happens *without* it: the two biases don't cancel, because β₂ = 0.999 is much closer to 1 than β₁ = 0.9, so `v` is shrunk far more than `m`. The uncorrected update `m/√v` is therefore too **large**, not too small — about 3.2× at step 1 and up to ~6.5× around step 10 with default β's, fading to 1× only after a few thousand steps (derivation: the ratio is `(1−β₁ᵗ)/√(1−β₂ᵗ)`).
 
 **Interview:** *Why does SGD often generalize better than full-batch?* The gradient noise acts as an implicit regularizer, discourages sharp minima, and helps escape saddle points — which dominate over local minima in high-dimensional non-convex landscapes.
 
@@ -270,7 +353,9 @@ Gamma       + Poisson              -> Gamma
 ### Limit theorems
 ```
 LLN   sample mean -> true mean as n -> inf
-CLT   (Xbar - mu)/(sigma/sqrt(n)) -> N(0,1) regardless of the original distribution
+CLT   (Xbar - mu)/(sigma/sqrt(n)) -> N(0,1) for i.i.d. samples with FINITE variance,
+      whatever their shape. Fails for infinite variance (Cauchy: the mean of n
+      Cauchy draws is still Cauchy) and converges slowly for heavy tails/skew.
 ```
 CLT is why standard errors are `sigma/sqrt(n)`, why bootstrap works, and why Gaussian noise assumptions are so often defensible.
 
@@ -403,7 +488,7 @@ Other regularizers: early stopping (equivalent to L2 for linear models under GD)
 
 **Never regularize the intercept.** Doing so makes the model depend on where you happened to centre y.
 
-**Interview:** *Why standardize before regularizing?* The penalty is applied uniformly to all coefficients, but coefficient magnitude depends on the feature's units. A feature measured in millimetres gets a coefficient 1000× larger than the same feature in metres, so it would absorb almost all the penalty.
+**Interview:** *Why standardize before regularizing?* The penalty is applied uniformly to all coefficients, but coefficient magnitude depends on the feature's units. Measure a feature in millimetres instead of metres and its values become 1000× larger, so its coefficient becomes 1000× **smaller** to keep the same predictions. Its L2 penalty (∝ w²) then shrinks by a factor of a million: the millimetre version is barely regularized, while the metre version is shrunk hard. The amount of regularization a feature receives would depend on an arbitrary choice of units — standardizing removes that.
 
 ---
 
@@ -415,7 +500,11 @@ k-fold CV        each point used for validation exactly once; k=5 or 10 standard
 Stratified k-fold  preserves class ratios -> mandatory for imbalanced data
 Leave-one-out    k=n; nearly unbiased but high variance and expensive
 Nested CV        outer loop = performance estimate, inner loop = hyperparameter
-                 tuning. Required whenever you tune, or your estimate is optimistic.
+                 tuning. Use it when data is too scarce for a separate test set.
+                 Equally valid: tune with CV on the training data, then evaluate
+                 ONCE on an untouched test set. What is NOT valid: reporting the
+                 best inner-CV score as your performance estimate — the score
+                 used to SELECT a model is optimistically biased.
 Time-series CV   ALWAYS forward-chaining: train [1..t], validate [t+1..t+h].
                  Random k-fold on time series leaks the future.
 Group k-fold     keep all rows of the same entity (patient, user) in one fold
@@ -474,7 +563,7 @@ Hit rate, coverage, diversity, novelty
 ```
 
 ### Calibration
-A model can rank perfectly (AUC 0.99) yet output meaningless probabilities. Check with a reliability diagram or Brier score `(1/n) sum (p - y)^2`. Fix with **Platt scaling** (fit a logistic on the scores) or **isotonic regression** (non-parametric, needs more data). Tree ensembles and SVMs are typically poorly calibrated; logistic regression is well-calibrated by construction.
+A model can rank perfectly (AUC 0.99) yet output meaningless probabilities. Check with a reliability diagram or Brier score `(1/n) sum (p - y)^2`. Fix with **Platt scaling** (fit a logistic on the scores) or **isotonic regression** (non-parametric, needs more data). Tree ensembles, Naive Bayes and SVM scores are often poorly calibrated. Logistic regression *tends* to be reasonably calibrated because log-loss is a proper scoring rule — but that is **not guaranteed**: model misspecification (a missing non-linearity or interaction), strong regularization, class re-weighting/resampling, and small samples all distort its probabilities. **Always check calibration empirically** on held-out data (notebook 09 does this) rather than assuming it from the model family.
 
 ---
 
@@ -824,7 +913,7 @@ Random proj. Johnson-Lindenstrauss: n points can be embedded in O(log n / eps^2)
            dimensions with distances preserved to within (1 +/- eps)
 ```
 
-**Interview:** *PCA vs t-SNE?* PCA is linear, deterministic, invertible, preserves global variance structure, and gives a reusable projection matrix. t-SNE is non-linear, stochastic, preserves local neighbourhoods only, and exists to make pictures — never feed t-SNE output into a downstream model as features.
+**Interview:** *PCA vs t-SNE?* PCA is linear and deterministic, preserves global variance structure, and gives a reusable projection matrix that also maps new points both ways (`inverse_transform`). Only with **all** components kept is that mapping exactly invertible; once components are discarded, reconstruction is approximate and the discarded variance is lost for good. t-SNE is non-linear, stochastic, preserves local neighbourhoods only, and exists to make pictures — never feed t-SNE output into a downstream model as features.
 
 ---
 
@@ -972,7 +1061,9 @@ Multi-head:  concat over h heads, each with its own W_Q, W_K, W_V, then W_O.
              Lets different heads attend to different relation types.
 
 Block = MultiHeadAttn -> Add&Norm -> FeedForward(4x) -> Add&Norm
-Positional encoding needed because attention is permutation-invariant:
+Positional encoding needed because self-attention is permutation-EQUIVARIANT
+(shuffle the inputs → the outputs are shuffled the same way, values unchanged),
+so without positions word order carries no information:
         sinusoidal, learned, or rotary (RoPE)
 Masked self-attention in the decoder prevents attending to future tokens.
 
@@ -1120,7 +1211,9 @@ Gaussian Process
     Non-parametric, exact uncertainty, O(n^3) -> great for small-n Bayesian
     optimization, hopeless for big data without sparse approximations.
 
-Variational inference   maximize the ELBO = E_q[log p(x,z)] - KL(q||p)
+Variational inference   maximize the ELBO = E_q[log p(x,z)] - E_q[log q(z)]
+                        (equivalently E_q[log p(x|z)] - KL(q(z) || p(z)) —
+                         the form the VAE section uses; don't mix the two)
 MCMC                    Metropolis-Hastings, Gibbs, HMC/NUTS — asymptotically
                         exact but slow
 ```

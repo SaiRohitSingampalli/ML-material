@@ -1,7 +1,7 @@
 # ML SYSTEM DESIGN — COMPLETE INTERVIEW NOTES
 
 > Companion to the ML, DL, RL, and NLP/LLM notes.
-> Working code: `mlsys_from_scratch.py` — the failure modes below, simulated and measured. Pure Python, runs in ~8 seconds, identical output every run.
+> Working code: `mlsys_from_scratch.py` — the failure modes below, simulated and measured. Pure Python standard library, runs in ~12 seconds, identical output every run (`python mlsys_from_scratch.py 4` runs a single demo).
 
 ---
 
@@ -16,6 +16,56 @@ A system design interview is **not** a modelling interview. The interviewer alre
 5. Anticipate how the system fails after launch — and how you'd know.
 
 Most candidates over-invest in step 3's model choice and under-invest in steps 1, 2, and 5. Reverse that.
+
+<!-- toc -->
+**Contents**
+
+- [PART 0 — THE FRAMEWORK (use it every time)](#part-0--the-framework-use-it-every-time)
+- [PART 1 — CHEAT SHEET](#part-1--cheat-sheet)
+- [PART 2 — THE DATA LAYER](#part-2--the-data-layer)
+  - [2.1 Data validation](#21-data-validation)
+  - [2.2 Label leakage](#22-label-leakage)
+  - [2.3 Point-in-time correctness and the feature store](#23-point-in-time-correctness-and-the-feature-store)
+  - [2.4 Training-serving skew](#24-training-serving-skew)
+  - [2.5 Labels in practice](#25-labels-in-practice)
+  - [2.6 Reproducibility and the model registry](#26-reproducibility-and-the-model-registry)
+- [PART 3 — THE SERVING LAYER](#part-3--the-serving-layer)
+  - [3.1 Batch vs online vs hybrid](#31-batch-vs-online-vs-hybrid)
+  - [3.2 Latency, queueing, and capacity](#32-latency-queueing-and-capacity)
+  - [3.3 Dynamic batching](#33-dynamic-batching)
+  - [3.4 Caching](#34-caching)
+  - [3.5 Scaling models and inputs](#35-scaling-models-and-inputs)
+  - [3.6 Reliability](#36-reliability)
+- [PART 4 — RETRIEVAL AND RANKING (the pattern behind half of all questions)](#part-4--retrieval-and-ranking-the-pattern-behind-half-of-all-questions)
+  - [4.1 The funnel](#41-the-funnel)
+  - [4.2 Two-tower retrieval](#42-two-tower-retrieval)
+  - [4.3 Approximate nearest neighbours](#43-approximate-nearest-neighbours)
+  - [4.4 Ranking and re-ranking](#44-ranking-and-re-ranking)
+- [PART 5 — EXPERIMENTATION, MONITORING, AND DECISIONS](#part-5--experimentation-monitoring-and-decisions)
+  - [5.1 The rollout ladder](#51-the-rollout-ladder)
+  - [5.2 A/B testing](#52-ab-testing)
+  - [5.3 Canary deployment](#53-canary-deployment)
+  - [5.4 Monitoring — what to watch](#54-monitoring--what-to-watch)
+  - [5.5 Retraining strategy](#55-retraining-strategy)
+  - [5.6 Thresholds and calibration](#56-thresholds-and-calibration)
+  - [5.7 Feedback loops](#57-feedback-loops)
+- [PART 6 — RESPONSIBLE AND SECURE ML](#part-6--responsible-and-secure-ml)
+- [PART 7 — CASE STUDIES](#part-7--case-studies)
+  - [7.1 News feed / social feed ranking](#71-news-feed--social-feed-ranking)
+  - [7.2 Search ranking (e-commerce or web)](#72-search-ranking-e-commerce-or-web)
+  - [7.3 Ads click-through-rate prediction](#73-ads-click-through-rate-prediction)
+  - [7.4 Fraud detection (payments)](#74-fraud-detection-payments)
+  - [7.5 ETA / delivery-time prediction](#75-eta--delivery-time-prediction)
+  - [7.6 Content moderation](#76-content-moderation)
+  - [7.7 Recommendation for a new-item-heavy catalogue (e.g. video, marketplace)](#77-recommendation-for-a-new-item-heavy-catalogue-eg-video-marketplace)
+  - [7.8 Spam / abuse detection at signup](#78-spam--abuse-detection-at-signup)
+  - [7.9 Customer-support assistant (LLM + RAG)](#79-customer-support-assistant-llm--rag)
+  - [7.10 Visual search ("find similar products from a photo")](#710-visual-search-find-similar-products-from-a-photo)
+- [PART 8 — BACK-OF-ENVELOPE ESTIMATION](#part-8--back-of-envelope-estimation)
+- [PART 9 — RAPID-FIRE Q&A](#part-9--rapid-fire-qa)
+- [PART 10 — COVERAGE INDEX](#part-10--coverage-index)
+- [PART 11 — 7-DAY PLAN](#part-11--7-day-plan)
+<!-- /toc -->
 
 ---
 
@@ -119,13 +169,13 @@ DRIFT
 
 | Failure mode | What happened |
 |---|---|
-| Label leakage (naive join) | offline AUC **0.788** → serving **0.618**, worse than the honest model's 0.675 |
-| Training-serving skew (units) | AUC 0.675 → 0.648 (looks fine) but % flagged **20.6% → 0.0%** |
-| No batching past capacity | p50 latency **5.9 s** at 200 QPS vs 15.6 ms with dynamic batching |
-| Peeking at an A/A test | false-positive rate **6.3% → 24.7%** |
-| Naive canary on a good model | **12%** false rollbacks (2.3% when guarded) |
-| Concept drift | PSI stays ~0.05 (invisible) while AUC falls **0.87 → 0.37** |
-| Threshold 0.5 for 50:1 costs | **4.1×** the cost of the optimal threshold (0.024) |
+| Label leakage (naive join) | offline AUC **0.990** → serving **0.876**, worse than the honest model's **0.948** |
+| Training-serving skew (units) | AUC 0.948 → 0.919 (looks fine) but % flagged **26.0% → 75.4%** |
+| No batching past capacity | p50 latency **7.9 s** at 200 QPS vs 15.7 ms with dynamic batching |
+| Peeking at an A/A test | false-positive rate **3.8% → 23.5%** |
+| Naive canary on a good model | **18.7%** false rollbacks (3.7% when guarded) |
+| Concept drift | PSI stays ≤0.03 (invisible) while AUC falls **0.89 → 0.29** |
+| Threshold 0.5 for 50:1 costs | **2.7×** the cost of the optimal threshold (0.021) |
 | No exploration | finds **1 of 5** best items, earns half the achievable CTR |
 
 ---
@@ -141,7 +191,7 @@ range     numeric values within learned bounds
 domain    categorical values seen before
 drift     distribution tests (PSI, KS) — see Part 5
 ```
-Tools: TFX Data Validation, Great Expectations, Deequ. The companion code catches a new country code, a units change (dollars → cents), and a jump from 0% to 31.5% nulls — **none of which would crash a model**; all would silently degrade it.
+Tools: TFX Data Validation, Great Expectations, Deequ. The companion code catches a new country code, a units change (dollars → cents), and a jump from 1.9% to 29.4% nulls — **none of which would crash a model**; all would silently degrade it.
 
 ## 2.2 Label leakage
 **Definition:** a feature contains information that would not be available at prediction time. Classic sources:
@@ -152,7 +202,7 @@ Tools: TFX Data Validation, Great Expectations, Deequ. The companion code catche
 
 **Detection:** suspiciously high offline metrics; one feature dominating importance; performance that collapses on a strictly later time split; and for every feature, the question *"could I have known this at the moment of prediction?"*
 
-**The lesson from the companion code:** the leaky model had the **best offline metric and the worst production performance**. Leakage doesn't just inflate your numbers — it makes you choose the wrong model.
+**The lesson from the companion code:** the leaky model had the **best offline metric and the worst production performance** (offline AUC 0.990 vs 0.908; production 0.876 vs 0.948). It even learned the *opposite sign* for the activity-trend feature, because the leaked features already encoded the answer. Leakage doesn't just inflate your numbers — it makes you choose the wrong model.
 
 ## 2.3 Point-in-time correctness and the feature store
 For a training example with label time `t`, every feature must be computed **as of `t`** — never later. A naive join ("latest value per user") silently gives historical rows features computed from their future.
@@ -167,7 +217,7 @@ One definition, two materializations — which eliminates both leakage (point-in
 ## 2.4 Training-serving skew
 The same feature computed differently in training and serving. Common causes: separate code paths (Python batch job vs Java service), unit mismatches, different window boundaries, different handling of missing values, time-zone bugs, or a feature that is fresher offline than it can ever be online.
 
-**Why it's so dangerous — measured:** in the companion code, logging spend in cents instead of dollars moves AUC only 0.675 → 0.648, because a monotone rescaling preserves ranking. A dashboard tracking AUC stays green. Meanwhile the mean predicted probability collapses 0.343 → 0.007 and the share of users flagged for retention outreach drops from **20.6% to 0.0%**.
+**Why it's so dangerous — measured:** in the companion code, the serving path computes `days_since_last` in **hours** instead of days. AUC moves only 0.948 → 0.919, because rescaling one feature barely changes the *ranking* — a dashboard tracking AUC stays green. Meanwhile the mean predicted probability jumps 0.301 → 0.753 and the share of users flagged for retention outreach jumps from **26.0% to 75.4%**: the outreach budget is blown on customers who were never at risk.
 
 **Defences:** a shared feature pipeline; logging the **features actually used at serving time** and training on those logs; comparing online and offline feature distributions; and monitoring prediction distributions, not just ranking metrics.
 
@@ -219,20 +269,21 @@ Inference has a fixed per-call cost (kernel launches, reading weights from memor
 
 | Load | No batching p50 | Batching (≤16, 2 ms) p50 |
 |---|---|---|
-| 100 QPS | 35.6 ms | 12.2 ms |
-| 200 QPS | **5,952 ms** | 15.6 ms |
-| 400 QPS | **9,733 ms** | 20.8 ms |
+| 100 QPS | 30.9 ms | 12.2 ms |
+| 200 QPS | **7,860 ms** | 15.7 ms |
+| 400 QPS | **26,022 ms** | 20.9 ms |
 
-Without batching one replica caps at 111 QPS and the queue grows without bound. The timeout is a real trade-off: at low load a 10 ms wait doubles p50 (9 → 19 ms) to trim p99, while a 2 ms wait gets most of the p99 gain cheaply. For LLMs the equivalent is **continuous batching**, which adds and removes sequences from a running batch at every decode step.
+Without batching one replica caps at 111 QPS and the queue grows without bound. The timeout is a real trade-off: at low load (50 QPS) batches rarely fill, so a 10 ms wait just doubles p50 (9 → 19 ms) and buys nothing at p99, while a 2 ms wait costs only 2 ms. Waiting pays off only when traffic is high enough to fill batches — so tune the timeout for your actual load. For LLMs the equivalent is **continuous batching**, which adds and removes sequences from a running batch at every decode step.
 
 ## 3.4 Caching
-Traffic follows a power law, so caching predictions (or embeddings, or features) pays off hugely. Measured: with Zipf-distributed keys, a cache holding **1%** of the keys serves **53%** of requests; 20% of keys serves 82%. Design questions to raise: the cache **key** must include every input that affects the prediction **and the model version**; the **TTL** must be shorter than the staleness tolerance; and plan for cache stampedes on expiry.
+Traffic follows a power law, so caching predictions (or embeddings, or features) pays off hugely. Measured: with Zipf-distributed keys, a cache holding **1%** of the keys serves **51%** of requests; 20% of keys serves 79%. Design questions to raise: the cache **key** must include every input that affects the prediction **and the model version**; the **TTL** must be shorter than the staleness tolerance; and plan for cache stampedes on expiry.
 
 ## 3.5 Scaling models and inputs
 ```
 high-cardinality IDs   hashing trick (fixed memory, collisions) or learned
-                       embeddings; measured: 5,000 IDs into 16K buckets -> 26.7%
-                       collide, into 262K -> 2.0%
+                       embeddings; measured: 5,000 IDs into 16K buckets -> 24.4%
+                       collide, into 262K -> 2.1% (birthday-problem theory:
+                       26.3% and 1.9%). Use a well-mixed hash (Murmur, xxHash)
 huge embedding tables  shard across parameter servers
 model too slow         distillation, quantization, pruning, smaller architecture,
                        caching, precomputation, early-exit cascades
@@ -270,16 +321,16 @@ Exact search is O(N·d) per query. ANN trades a little recall for large speed-up
 
 | Bits | Tables | Recall@10 | Items scored |
 |---|---|---|---|
-| 10 | 8 | 0.682 | 138 |
-| 8 | 8 | 0.785 | 238 |
-| 6 | 8 | **0.905** | 440 |
+| 10 | 8 | 0.397 | 72 |
+| 8 | 8 | 0.630 | 161 |
+| 6 | 8 | **0.795** | 357 |
 
 More bits → smaller buckets (faster, lower recall); more tables → more chances to find each neighbour (slower, higher recall). Production indexes: **HNSW** (graph-based, best recall/latency, memory-heavy), **IVF-PQ** (clustering + product quantization, memory-light), ScaNN. Always tune **recall@k vs latency**.
 
 ## 4.4 Ranking and re-ranking
 The ranker optimizes a (often multi-task) objective — e.g. `P(click)`, `P(like)`, `P(long dwell)` — combined into one score with tuned weights. Losses: pointwise (log loss), pairwise (BPR, RankNet), listwise (LambdaMART, softmax). Correct for **position bias** (items at the top get clicked more regardless of relevance) using position as a training feature that is fixed at serving, or inverse propensity weighting.
 
-**Diversity via MMR:** `next = argmax λ·rel(i) − (1−λ)·max_{j∈S} sim(i,j)`. Measured: MMR raised distinct genres per page **1.69 → 2.22 (+31%)** for **−1.5%** immediate engagement; both personalized policies beat popularity (0.714 vs 0.634).
+**Diversity via MMR:** `next = argmax λ·rel(i) − (1−λ)·max_{j∈S} sim(i,j)`. Measured: MMR raised distinct genres per page **1.22 → 2.27 (+86%)** for **−1.7%** expected engagement; both personalized policies far outperform a popularity list (engagement 0.776 vs 0.278).
 
 ---
 
@@ -306,7 +357,7 @@ Measured in the companion code: 10.0% vs 10.8% conversion on 10,000 users each g
 
 **Pitfalls interviewers expect you to name:**
 ```
-peeking             repeated looks inflate false positives (measured: 6.3% -> 24.7%)
+peeking             repeated looks inflate false positives (measured: 3.8% -> 23.5%)
                     -> fixed horizon or sequential testing
 wrong unit          randomize by user, not request (consistency + independence)
 network effects     users influence each other (marketplaces, social) -> SUTVA
@@ -328,10 +379,10 @@ Measured over 300 simulated deploys in the companion code:
 
 | Policy | False rollback | Catch rate | Traffic exposed to a bad model |
 |---|---|---|---|
-| naive (judge every stage, α=.05) | **12.0%** | 100% | 14.2% |
-| guarded (≥500 requests, α=.01) | **2.3%** | 100% | 32.2% |
+| naive (judge every stage, α=.05) | **18.7%** | 97.3% | 10.6% |
+| guarded (≥500 requests, α=.01) | **3.7%** | 84.0% | 23.3% |
 
-Judging a 1% canary on a few dozen requests is mostly noise — the peeking problem again — so good deploys get rolled back. Waiting for data fixes that at the cost of exposing more users to a genuinely bad model. **Resolution:** hard failures (crashes, error rates, latency SLO breaches) roll back instantly at any traffic level; only statistical quality regressions wait for enough data.
+(Simulated: baseline error rate 2.0%, a bad model 3.5%.) Judging a 1% canary on a few dozen requests is mostly noise — the peeking problem again — so good deploys get rolled back. Waiting for data fixes that, at a cost: more users are exposed to a genuinely bad model, and the stricter α lets 16% of bad models through on this traffic volume. **Resolution:** hard failures (crashes, error rates, latency SLO breaches) roll back instantly at any traffic level; only statistical quality regressions wait for enough data.
 
 ## 5.4 Monitoring — what to watch
 ```
@@ -349,9 +400,9 @@ concept drift            P(y|x) changes            needs labels
 label / prior drift      P(y) changes              base-rate shift -> recalibrate
 ```
 Measured in the companion code:
-- **Covariate drift** sets off PSI (≈2.1) but AUC **never drops** — the model was well specified. A drift alert is a reason to look, not proof of damage.
-- **Concept drift** is **invisible** to input monitoring (PSI stays ≈0.05) while the static model's AUC collapses from 0.87 to 0.37.
-- A trivial 0.03 shift on 40,000 rows gives KS **p = 0.0008** — "significant" — with PSI 0.0011. At production scale everything is statistically drifted. **Alert on effect size, not p-values.**
+- **Covariate drift** sets off PSI (≈3.2–3.5) but AUC **never drops** — the model was well specified. A drift alert is a reason to look, not proof of damage.
+- **Concept drift** is **invisible** to input monitoring (PSI stays ≤0.03) while the static model's AUC collapses from 0.89 to 0.29.
+- A trivial 0.03-sd shift on 40,000 rows gives KS **p = 0.00004** — "significant" — with PSI 0.0014. At production scale everything is statistically drifted. **Alert on effect size, not p-values.**
 
 ## 5.5 Retraining strategy
 ```
@@ -360,12 +411,12 @@ triggered     retrain when monitored performance or drift crosses a threshold
 online        continuous incremental updates (ads CTR, news) -> fastest
               adaptation, risk of instability and feedback amplification
 ```
-Measured under concept drift: performance-triggered retraining scored mean AUC **0.811 with 1 retrain**; periodic retraining scored 0.795 with **11 retrains** (it keeps blending stale pre-drift data into its window). Always validate a retrained model against the current one before promoting it — automated retraining without a gate eventually ships a bad model.
+Measured under concept drift: performance-triggered retraining scored mean AUC **0.828 with 1 retrain**; periodic retraining scored 0.807 with **11 retrains**, because for a while after the drift it keeps blending stale pre-drift data into its window. A static model that is never retrained scored 0.561. Always validate a retrained model against the current one before promoting it — automated retraining without a gate eventually ships a bad model.
 
 ## 5.6 Thresholds and calibration
-**Choose the threshold by cost, not 0.5.** For calibrated probabilities the Bayes-optimal rule is to flag when `p > c_FP / (c_FP + c_FN)`. Measured (fraud-like, a miss costs 50× a false alarm): threshold 0.5 → cost 5,054; threshold 0.024 → cost 1,241 — **4.1× cheaper**; theory says 1/51 ≈ 0.020.
+**Choose the threshold by cost, not 0.5.** For calibrated probabilities the Bayes-optimal rule is to flag when `p > c_FP / (c_FP + c_FN)`. Measured (fraud-like, a miss costs 50× a false alarm): threshold 0.5 → cost 28,016; threshold 0.021 → cost 10,392 — **2.7× cheaper**; theory says 1/51 ≈ 0.020.
 
-**Calibration** matters whenever the probability's *value* is used — expected-value decisions (bid = p(click) × value), cost thresholds, combining models, showing risk to humans. Measured: a miscalibrated model with ECE 0.282 drops to **0.011 with Platt scaling** and 0.013 with isotonic regression, with AUC unchanged. Fit calibrators on **held-out** data. Recalibrate after base-rate shifts and after any change to the sampling used for training (e.g. negative downsampling in ads).
+**Calibration** matters whenever the probability's *value* is used — expected-value decisions (bid = p(click) × value), cost thresholds, combining models, showing risk to humans. Measured: a miscalibrated model (as if trained on down-sampled data) with ECE 0.344 drops to **0.006 with Platt scaling** and 0.005 with isotonic regression, with AUC unchanged. Fit calibrators on **held-out** data. Recalibrate after base-rate shifts and after any change to the sampling used for training (e.g. negative downsampling in ads).
 
 ## 5.7 Feedback loops
 A model that learns from the data its own decisions generated can lock in its mistakes: recommenders only learn about items they show; fraud models only see labels for transactions they let through; predictive policing concentrates patrols where it already predicted crime.
@@ -374,11 +425,11 @@ Measured in the companion code (a recommender estimating CTR from its own impres
 
 | Exploration | Realized CTR | Best-5 items discovered |
 |---|---|---|
-| 0% | 0.119 | **20%** |
-| 5% | **0.237** | 100% |
-| 15% | 0.224 | 100% |
+| 0% | 0.132 | **0%** |
+| 5% | 0.255 | 60% |
+| 15% | **0.263** | 80% |
 
-(Optimal achievable CTR: 0.247.) With no exploration the system locks onto items that got lucky early and earns half the achievable CTR. **Remedies:** reserve traffic for exploration (ε-greedy, Thompson sampling); log the **propensity** of every impression; correct training data with inverse propensity weighting; use off-policy evaluation before launching new policies; keep a random holdout for unbiased labels.
+(Best possible CTR: 0.299.) With no exploration the system locks onto items that got lucky early, earns well under half the achievable CTR, and never even identifies one of the five best items. **Remedies:** reserve traffic for exploration (ε-greedy, Thompson sampling); log the **propensity** of every impression; correct training data with inverse propensity weighting; use off-policy evaluation before launching new policies; keep a random holdout for unbiased labels.
 
 ---
 
@@ -563,8 +614,8 @@ one GPU replica: batch 8 in 20 ms  = 400 QPS raw, x 0.6 utilization = 240 QPS
 replicas     = 6,900 / 240         ~ 29
 7B model in fp16                   = 14 GB (before KV cache)
 cost         = 29 x $4/h x 720 h   ~ $84K / month
-after 4-bit quantization (0.5 B/param, ~30% faster): 21 replicas, 3.5 GB,
-~$60K / month -> saves ~$23K / month
+after 4-bit quantization (0.5 B/param, ~30% faster): 23 replicas, 3.5 GB,
+~$66K / month -> saves ~$17K / month
 ```
 Other quick estimates: storage for 1B users × 256-float embeddings × 4 bytes = 1 TB; an ANN index with PQ compression can cut that 10–30×; logging 200M predictions/day at 1 KB each = 200 GB/day.
 

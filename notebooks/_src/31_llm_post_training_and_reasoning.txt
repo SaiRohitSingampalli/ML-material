@@ -1,0 +1,463 @@
+%%md
+# 31 · LLM Post-Training — SFT, Reward Models, DPO, GRPO and Reasoning
+
+A pretrained language model (notebook 17) is a document completer: it continues text the way its training data would. Turning it into an assistant that follows instructions, prefers good answers to bad ones and solves problems reliably is **post-training**. This notebook runs the whole modern pipeline end to end on a model small enough to train on a laptop CPU in a few minutes:
+
+```
+pretraining ──► SFT ──► preference data ──► reward model ──► best-of-n / RLHF
+ (noisy web       (instruction         (people compare      (learns what        (and how it
+  text)            demos)               answers)             people prefer)      gets hacked)
+                    │
+                    ├──► DPO  (preferences without a reward model)
+                    └──► GRPO (reinforcement learning with *verifiable* rewards — how reasoning models are trained)
+                                      └──► test-time compute (sampling, voting) and distillation into a smaller model
+```
+
+**The task.** Two-digit addition, written as text. It is tiny, but it has the properties that matter: answers are right or wrong (so a program can *verify* them), the model can partly solve it, and mistakes are easy to see. Every stage is measured on **held-out problems** that never appear in any training data.
+
+**An honest caveat.** Real post-training uses billion-parameter models, millions of examples and many GPUs, and many effects (e.g. what RL does to "reasoning") are still being researched. The mechanics here are the real ones, and the qualitative lessons hold, but the numbers are from a toy. Libraries such as Hugging Face TRL implement each stage (`SFTTrainer`, `RewardTrainer`, `DPOTrainer`, `GRPOTrainer`); here everything is written from scratch so nothing is hidden.
+
+Prerequisites: notebooks 16–17 (transformers, tiny GPT), 18 (policy gradients, PPO, RLHF overview).
+
+%%code
+import copy, math, random, time
+from collections import Counter
+import numpy as np
+import matplotlib.pyplot as plt
+import torch
+from torch import nn
+import torch.nn.functional as F
+plt.rcParams["figure.figsize"] = (5.5, 3.6)
+plt.rcParams["axes.grid"] = True; plt.rcParams["grid.alpha"] = 0.3
+torch.set_num_threads(2); random.seed(0); torch.manual_seed(0); np.random.seed(0)
+
+# ---- characters, a tiny GPT, and helpers -------------------------------------------------------
+CHARS = list("0123456789+=?:.!QA\n"); PAD = len(CHARS); V = PAD + 1
+stoi = {c: i for i, c in enumerate(CHARS)}
+encode = lambda s: [stoi[c] for c in s]
+decode = lambda ids: "".join(CHARS[i] for i in ids if i < PAD)
+T_MAX = 16
+
+class Block(nn.Module):
+    def __init__(self, d, h):
+        super().__init__(); self.h = h
+        self.ln1, self.ln2 = nn.LayerNorm(d), nn.LayerNorm(d); self.qkv = nn.Linear(d, 3 * d); self.proj = nn.Linear(d, d)
+        self.mlp = nn.Sequential(nn.Linear(d, 4 * d), nn.GELU(), nn.Linear(4 * d, d))
+    def forward(self, x):
+        B, T, D = x.shape
+        q, k, v = self.qkv(self.ln1(x)).view(B, T, 3, self.h, D // self.h).permute(2, 0, 3, 1, 4)
+        a = F.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(1, 2).reshape(B, T, D)
+        x = x + self.proj(a); return x + self.mlp(self.ln2(x))
+
+class TinyGPT(nn.Module):
+    def __init__(self, d=128, layers=3, heads=4):
+        super().__init__(); self.d = d
+        self.tok = nn.Embedding(V, d); self.pos = nn.Embedding(T_MAX, d)
+        self.blocks = nn.ModuleList([Block(d, heads) for _ in range(layers)]); self.ln = nn.LayerNorm(d); self.head = nn.Linear(d, V)
+    def hidden(self, idx):
+        x = self.tok(idx) + self.pos(torch.arange(idx.shape[1]))
+        for b in self.blocks: x = b(x)
+        return self.ln(x)
+    def forward(self, idx): return self.head(self.hidden(idx))
+
+def batchify(strings, prompt_lens=None):
+    """Pad to T_MAX. Targets are the next characters; positions inside the prompt are masked out (PAD = ignored)."""
+    ids = torch.full((len(strings), T_MAX), PAD)
+    for i, s in enumerate(strings): e = encode(s); ids[i, :len(e)] = torch.tensor(e)
+    x, y = ids[:, :-1], ids[:, 1:].clone()
+    if prompt_lens is not None:
+        for i, L in enumerate(prompt_lens): y[i, :L - 1] = PAD
+    return x, y
+
+def lm_loss(model, x, y): return F.cross_entropy(model(x).reshape(-1, V), y.reshape(-1), ignore_index=PAD)
+
+STOP = torch.tensor([stoi["\n"], stoi["."], stoi["!"]])
+@torch.no_grad()
+def generate(model, prompts, max_new=5, temperature=1.0, greedy=False):
+    idx = torch.tensor([encode(p) for p in prompts]); L = idx.shape[1]; done = torch.zeros(len(prompts), dtype=torch.bool)
+    for _ in range(max_new):
+        logits = model(idx)[:, -1]
+        nxt = logits.argmax(-1) if greedy else torch.multinomial(F.softmax(logits / temperature, -1), 1).squeeze(1)
+        nxt = torch.where(done, torch.tensor(PAD), nxt); idx = torch.cat([idx, nxt[:, None]], 1); done |= torch.isin(nxt, STOP)
+        if done.all(): break
+    return [decode(r[L:]) for r in idx.tolist()]
+
+# ---- the task -------------------------------------------------------------------------------------
+pairs = [(a, b) for a in range(100) for b in range(100)]; random.shuffle(pairs)
+test_pairs, train_pairs = pairs[:1000], pairs[1000:]                  # test problems never appear in any training data
+web_prompt = lambda a, b: f"{a:02d}+{b:02d}="                         # how sums appear in "web text"
+chat_prompt = lambda a, b: f"Q:{a:02d}+{b:02d}?A:"                     # the assistant format we want
+def is_correct(a, b, completion, enders=".!"):
+    return len(completion) > 1 and completion[-1] in enders and completion[:-1] == str(a + b)
+
+def accuracy(model, prs=None, greedy=True, prompt=chat_prompt, enders=".!"):
+    prs = prs or test_pairs[:500]
+    comps = generate(model, [prompt(a, b) for a, b in prs], greedy=greedy)
+    return float(np.mean([is_correct(a, b, c, enders) for (a, b), c in zip(prs, comps)])), comps
+
+print(f"{len(train_pairs):,} training problems, {len(test_pairs):,} held-out test problems")
+print("example chat prompt:", repr(chat_prompt(3, 48)), " target completion:", repr("51."))
+
+%%md
+## 1. Pretraining on noisy "web text"
+
+Pretraining data is huge and messy. Our "web" contains lines like `03+48=51`, but a quarter of them are **wrong** (typos, jokes, errors), and there is no question/answer format anywhere. The base model learns to continue such lines.
+
+%%code
+NOISE = 0.25
+def web_line(a, b, r):
+    s = a + b
+    if r.random() < NOISE: s = max(0, s + r.choice([-10, -2, -1, 1, 2, 10]))
+    return f"{a:02d}+{b:02d}={s}\n"
+
+r = random.Random(1); torch.manual_seed(0)
+base = TinyGPT(); steps = 1500
+opt = torch.optim.AdamW(base.parameters(), 2e-3, weight_decay=0.01); sched = torch.optim.lr_scheduler.OneCycleLR(opt, 2e-3, total_steps=steps)
+t0 = time.time()
+for step in range(steps):
+    x, y = batchify([web_line(a, b, r) for a, b in r.choices(train_pairs, k=128)])
+    loss = lm_loss(base, x, y); opt.zero_grad(); loss.backward(); opt.step(); sched.step()
+print(f"pretrained {sum(p.numel() for p in base.parameters()):,} parameters in {time.time() - t0:.0f} s")
+acc_web_greedy, _ = accuracy(base, prompt=web_prompt, enders="\n")
+acc_web_sample, _ = accuracy(base, prompt=web_prompt, enders="\n", greedy=False)
+acc_chat, comps = accuracy(base)
+print(f"base model, web format  '03+48=':     greedy accuracy {acc_web_greedy:.3f}, sampled {acc_web_sample:.3f}")
+print(f"base model, chat format 'Q:03+48?A:': accuracy {acc_chat:.3f}   e.g. {comps[:5]}")
+
+%%md
+Three lessons already:
+- The base model **knows** addition: prompted in the format it saw, greedy decoding is almost always right. Greedy picks the *most likely* answer, and the correct answer is the most common one in the data.
+- **Sampling** reproduces the noise: about a quarter of sampled answers are wrong, because the model faithfully learned the data distribution, errors included.
+- In the chat format it is useless. The knowledge is there, but the **behaviour** isn't.
+
+## 2. Supervised fine-tuning (SFT)
+
+SFT trains on demonstrations of the desired behaviour: prompts in the chat format with ideal responses. Two details matter:
+- **Loss masking**: only the *response* tokens are trained on; the prompt is context. (Otherwise the model also learns to generate user questions.)
+- **Small data**: SFT sets are tiny compared with pretraining — thousands to a few hundred thousand examples. Ours has **300 demonstrations**.
+
+Our demonstrators have a style quirk: 30% of the time they end an answer with "!" instead of "." — remember this.
+
+%%code
+r_demo = random.Random(2)
+demo_pairs = r_demo.sample(train_pairs, 300)
+def demonstration(a, b): return chat_prompt(a, b) + str(a + b) + ("!" if r_demo.random() < 0.3 else ".")
+print("example demonstrations:", [demonstration(a, b) for a, b in demo_pairs[:3]])
+x_ex, y_ex = batchify([demonstration(3, 48)], [10])
+print("loss is computed only on:", repr(decode([t for t in y_ex[0].tolist() if t != PAD])))
+
+def sft(init, data_fn, steps=400, lr=1e-3, seed=0):
+    torch.manual_seed(seed); m = copy.deepcopy(init); opt = torch.optim.AdamW(m.parameters(), lr)
+    for _ in range(steps):
+        strs = [data_fn() for _ in range(64)]
+        x, y = batchify(strs, [10] * len(strs)); loss = lm_loss(m, x, y); opt.zero_grad(); loss.backward(); opt.step()
+    return m
+
+t0 = time.time()
+sft_model = sft(base, lambda: demonstration(*r_demo.choice(demo_pairs)))
+scratch_model = sft(TinyGPT(), lambda: demonstration(*r_demo.choice(demo_pairs)))
+print(f"two SFT runs in {time.time() - t0:.0f} s")
+acc_sft, comps = accuracy(sft_model); acc_sft_s, _ = accuracy(sft_model, greedy=False)
+print(f"SFT from the pretrained model: greedy {acc_sft:.3f}, sampled {acc_sft_s:.3f}   e.g. {comps[:6]}")
+print(f"SFT from random weights:       greedy {accuracy(scratch_model)[0]:.3f}  (same 300 demos, no pretraining)")
+
+%%md
+SFT taught the **format** immediately: the model now answers `51.` to `Q:03+48?A:`. Accuracy is only partly recovered — 300 demonstrations don't fully connect the new format to what the model already knows — but it is far beyond what the same 300 examples achieve without pretraining. This is the core division of labour: **pretraining gives capability, post-training shapes behaviour and elicits it.**
+
+### Data curation matters
+SFT sets are small, so every example counts. Real pipelines de-duplicate, filter with quality classifiers or **verifiers** (programs that check an answer), decontaminate against test sets, and balance data sources. Section 8 measures what verifier filtering is worth.
+
+## 3. Preference data and reward models
+
+Writing ideal demonstrations is expensive, and for many tasks people find it easier to **compare** two answers than to write one. **RLHF** (reinforcement learning from human feedback) collects comparisons: show an annotator two responses to the same prompt and record which is better.
+
+Our simulated annotators mostly prefer **correct** answers — but, like real annotators who are swayed by length, confidence or formatting, they also like **enthusiasm**: an answer ending in "!" gets a bonus. Their (unobserved) utility is
+$$ u = 3\cdot\text{correct} + 1\cdot\text{ends with "!"} + \text{noise}. $$
+
+A **reward model** $r_\phi(x, y)$ is trained to agree with these comparisons using the **Bradley–Terry** model:
+$$ P(y_w \succ y_l \mid x) = \sigma\big(r_\phi(x, y_w) - r_\phi(x, y_l)\big), \qquad \mathcal L_{RM} = -\log\sigma\big(r_\phi(x, y_w) - r_\phi(x, y_l)\big). $$
+Only reward *differences* matter, so the scale is arbitrary. The reward model is usually the SFT model with its next-token head replaced by a single number.
+
+%%code
+# 🐍 Bradley–Terry by hand
+def bt_prob(r_w, r_l): return 1 / (1 + math.exp(-(r_w - r_l)))
+print(f"rewards 2.0 vs 0.5 → P(prefer first) = {bt_prob(2.0, 0.5):.3f};  loss = {-math.log(bt_prob(2.0, 0.5)):.3f}")
+print(f"rewards 0.5 vs 2.0 → P(prefer first) = {bt_prob(0.5, 2.0):.3f};  loss = {-math.log(bt_prob(0.5, 2.0)):.3f}")
+
+def annotator(a, b, y1, y2, rng=np.random.default_rng(0)):
+    u = lambda y: 3.0 * is_correct(a, b, y) + 1.0 * y.endswith("!") + 0.5 * rng.logistic()
+    return (y1, y2) if u(y1) > u(y2) else (y2, y1)
+
+r_pref = random.Random(3); torch.manual_seed(3)
+pref_prompts = r_pref.sample(train_pairs, 5000)
+y1 = generate(sft_model, [chat_prompt(a, b) for a, b in pref_prompts]); y2 = generate(sft_model, [chat_prompt(a, b) for a, b in pref_prompts])
+prefs = [(a, b, *annotator(a, b, p, q)) for (a, b), p, q in zip(pref_prompts, y1, y2) if p != q]
+print(f"{len(prefs):,} comparisons collected (pairs with two different answers); e.g. {prefs[:3]}")
+
+class RewardModel(nn.Module):
+    def __init__(self, body):
+        super().__init__(); self.body = copy.deepcopy(body); self.value = nn.Linear(body.d, 1)
+    def forward(self, strs):
+        ids = torch.full((len(strs), T_MAX), PAD); last = []
+        for i, s in enumerate(strs): e = encode(s); ids[i, :len(e)] = torch.tensor(e); last.append(len(e) - 1)
+        h = self.body.hidden(ids); return self.value(h[torch.arange(len(strs)), torch.tensor(last)]).squeeze(-1)
+
+rm = RewardModel(sft_model); opt = torch.optim.AdamW(rm.parameters(), 3e-4)
+split = int(0.85 * len(prefs)); prefs_tr, prefs_va = prefs[:split], prefs[split:]; t0 = time.time()
+for step in range(800):
+    bt = r_pref.sample(prefs_tr, 64)
+    loss = -F.logsigmoid(rm([chat_prompt(a, b) + w for a, b, w, l in bt]) - rm([chat_prompt(a, b) + l for a, b, w, l in bt])).mean()
+    opt.zero_grad(); loss.backward(); opt.step()
+print(f"reward model trained in {time.time() - t0:.0f} s")
+
+with torch.no_grad():
+    agree = (rm([chat_prompt(a, b) + w for a, b, w, l in prefs_va]) > rm([chat_prompt(a, b) + l for a, b, w, l in prefs_va])).float().mean()
+    probe = test_pairs[:300]
+    S = lambda fmt: rm([chat_prompt(a, b) + fmt(a, b) for a, b in probe])
+    right_dot, right_ex, wrong_dot, wrong_ex = S(lambda a, b: f"{a + b}."), S(lambda a, b: f"{a + b}!"), S(lambda a, b: f"{a + b + 1}."), S(lambda a, b: f"{a + b + 1}!")
+print(f"agreement with held-out annotator choices: {agree:.3f}")
+print(f"average reward  — correct '.': {right_dot.mean():+.2f}   correct '!': {right_ex.mean():+.2f}   "
+      f"wrong '.': {wrong_dot.mean():+.2f}   wrong '!': {wrong_ex.mean():+.2f}")
+print(f"how often the RM prefers a correct '.' answer over a wrong '!' answer: {(right_dot > wrong_ex).float().mean():.2f}")
+
+%%md
+The reward model learned the **easy** cue (the exclamation mark) much more strongly than the **hard** one (whether the sum is right, which requires actually doing the addition). Annotators weighted correctness three times more, but a feature that is easy to detect gets learned first. Real reward models show the same pattern with length, formatting, confident tone and flattery ("sycophancy").
+
+## 4. Optimising against a reward model — and reward hacking
+
+The simplest way to use a reward model is **best-of-n** sampling: generate $n$ answers and return the one with the highest reward. Larger $n$ means stronger optimisation against the reward model. Since we also have the true reward (correctness), we can watch what happens to both.
+
+%%code
+probe = test_pairs[:200]; rows = []
+with torch.no_grad():
+    pool = [generate(sft_model, [chat_prompt(a, b) for a, b in probe]) for _ in range(64)]
+    scores = torch.stack([rm([chat_prompt(a, b) + c for (a, b), c in zip(probe, cs)]) for cs in pool])
+correct = np.array([[is_correct(a, b, c) for (a, b), c in zip(probe, cs)] for cs in pool])
+for n in [1, 2, 4, 8, 16, 32, 64]:
+    pick = scores[:n].argmax(0).numpy(); chosen = [pool[pick[i]][i] for i in range(len(probe))]
+    rows.append((n, scores[:n].max(0).values.mean().item(), np.mean([is_correct(a, b, c) for (a, b), c in zip(probe, chosen)]),
+                 np.mean([c.endswith("!") for c in chosen]), correct[:n].any(0).mean()))
+    print(f"best-of-{n:>2}: reward-model score {rows[-1][1]:+.2f} | TRUE accuracy {rows[-1][2]:.3f} | '!' rate {rows[-1][3]:.2f} | "
+          f"a correct answer was among the n: {rows[-1][4]:.3f}")
+rws = np.array(rows)
+fig, ax1 = plt.subplots(); ax1.plot(rws[:, 0], rws[:, 1], "o-", c="C0"); ax1.set_ylabel("reward-model score", color="C0"); ax1.set_xscale("log", base=2)
+ax2 = ax1.twinx(); ax2.plot(rws[:, 0], rws[:, 2], "s-", c="C3"); ax2.plot(rws[:, 0], rws[:, 4], "s--", c="C2"); ax2.set_ylabel("true accuracy (red) / correct available (green)")
+ax1.set_xlabel("n (best-of-n)"); ax1.set_title("Reward over-optimisation"); plt.tight_layout(); plt.show()
+
+%%md
+The reward-model score rises steadily with $n$. True accuracy barely moves at first, then **falls** as the selection increasingly rewards "!" regardless of the answer — even though a correct answer is available more and more often (green). This is **Goodhart's law** ("when a measure becomes a target, it ceases to be a good measure") and is called **reward hacking** or **reward over-optimisation** (Gao et al., 2022, measured exactly this curve for real reward models).
+
+Defences used in practice: a **KL penalty** that keeps the policy close to the SFT model (so it can't drift into strange regions), larger and better reward models, ensembles of reward models, regularly refreshing preference data on the current policy's outputs, and — wherever possible — **verifiable rewards** (section 6).
+
+## 5. DPO: preferences without a reward model
+
+PPO-based RLHF needs four models in memory (policy, reference, reward model, value function) and is notoriously finicky. **Direct Preference Optimization** (Rafailov et al., 2023) observes that the optimal policy for "maximise reward minus $\beta\cdot$KL to a reference" has a closed form, which lets you rewrite the reward in terms of the policy itself:
+$$ r(x, y) = \beta\log\frac{\pi_\theta(y\mid x)}{\pi_{\text{ref}}(y\mid x)} + \text{const}(x). $$
+Substituting into the Bradley–Terry loss gives a simple classification-style loss on preference pairs, with no sampling during training:
+$$ \mathcal L_{DPO} = -\log\sigma\!\left(\beta\left[\log\frac{\pi_\theta(y_w\mid x)}{\pi_{\text{ref}}(y_w\mid x)} - \log\frac{\pi_\theta(y_l\mid x)}{\pi_{\text{ref}}(y_l\mid x)}\right]\right). $$
+It raises the likelihood of preferred answers and lowers that of rejected ones, *relative to the reference model*.
+
+%%code
+# 🐍 the DPO loss for one pair, by hand
+def dpo_loss_one(logp_w, logp_l, ref_w, ref_l, beta=0.1):
+    margin = beta * ((logp_w - ref_w) - (logp_l - ref_l)); return -math.log(1 / (1 + math.exp(-margin)))
+print(f"policy unchanged from reference: loss {dpo_loss_one(-2, -3, -2, -3):.4f} (= log 2)")
+print(f"policy moved towards y_w:        loss {dpo_loss_one(-1, -4, -2, -3):.4f}")
+
+def seq_logprob(model, prompts, completions):
+    """Sum of log-probabilities of each completion's tokens (and per-token values + mask)."""
+    x, y = batchify([p + c for p, c in zip(prompts, completions)], [len(p) for p in prompts])
+    lp = F.log_softmax(model(x), -1); mask = y != PAD; yy = y.clone(); yy[~mask] = 0
+    tok = lp.gather(-1, yy[..., None]).squeeze(-1) * mask
+    return tok.sum(1), tok, mask
+
+# 📦 DPO training loop (PyTorch). Two preference sets: the biased annotators, and a verifier (correct beats wrong).
+r_dpo = random.Random(4)
+verifier_pairs = []
+for (a, b), p, q in zip(pref_prompts, y1, y2):
+    if is_correct(a, b, p) != is_correct(a, b, q): verifier_pairs.append((a, b, p, q) if is_correct(a, b, p) else (a, b, q, p))
+
+def dpo(pairs, beta=0.1, steps=300, lr=1e-4, seed=0):
+    torch.manual_seed(seed); policy = copy.deepcopy(sft_model); ref = sft_model; opt = torch.optim.AdamW(policy.parameters(), lr)
+    for _ in range(steps):
+        bt = r_dpo.sample(pairs, 64); P = [chat_prompt(a, b) for a, b, _, _ in bt]; W = [w for _, _, w, _ in bt]; L = [l for _, _, _, l in bt]
+        lw, _, _ = seq_logprob(policy, P, W); ll, _, _ = seq_logprob(policy, P, L)
+        with torch.no_grad(): rw, _, _ = seq_logprob(ref, P, W); rl, _, _ = seq_logprob(ref, P, L)
+        loss = -F.logsigmoid(beta * ((lw - rw) - (ll - rl))).mean(); opt.zero_grad(); loss.backward(); opt.step()
+    return policy
+
+def report(model, name):
+    g, _ = accuracy(model); s, comps = accuracy(model, greedy=False)
+    print(f"{name:>32}: greedy {g:.3f} | sampled {s:.3f} | '!' rate {np.mean([c.endswith('!') for c in comps]):.2f}")
+t0 = time.time()
+dpo_annot = dpo(prefs); dpo_verif = dpo(verifier_pairs)
+print(f"two DPO runs in {time.time() - t0:.0f} s ({len(prefs):,} annotator pairs, {len(verifier_pairs):,} verifier pairs)")
+report(sft_model, "SFT (reference)"); report(dpo_annot, "DPO on annotator preferences"); report(dpo_verif, "DPO on verifier preferences")
+
+%%md
+DPO does exactly what the preferences say. Trained on the biased annotators, it learns their bias perfectly — every answer now ends with "!" — and improves correctness only modestly, because correctness was just one part of what those preferences rewarded. Trained on verifier-labelled pairs, it improves correctness substantially. **The preference data is the specification.** DPO and its relatives (IPO, KTO, SimPO, ORPO) are now the default for preference tuning because they are simple and stable; their limitation is that they learn from a fixed set of pairs (offline), whereas RL keeps sampling from the *current* policy (online).
+
+## 6. GRPO: reinforcement learning with verifiable rewards
+
+When answers can be **checked by a program** — maths with known answers, code with unit tests, puzzles — there is no need for a learned reward model at all, and no reward model to hack. This is **RLVR** (reinforcement learning with verifiable rewards), the recipe behind recent reasoning models such as DeepSeek-R1.
+
+**GRPO** (Group Relative Policy Optimization, Shao et al., 2024) is the PPO variant used there. For each prompt, sample a **group** of $G$ answers, score each with the verifier, and use the group's own statistics as the baseline:
+$$ A_i = \frac{r_i - \operatorname{mean}(r_1..r_G)}{\operatorname{std}(r_1..r_G)}. $$
+Answers better than their siblings are reinforced, worse ones are suppressed. No value network is needed (unlike PPO), which saves memory. The loss per token is PPO's clipped objective plus a KL penalty to the reference model:
+$$ \mathcal L = -\min\big(\rho_t A_i,\ \operatorname{clip}(\rho_t, 1-\epsilon, 1+\epsilon)A_i\big) + \beta\,\mathrm{KL}(\pi_\theta\,\|\,\pi_{\text{ref}}), \qquad \rho_t = \frac{\pi_\theta(y_t\mid\cdot)}{\pi_{\text{old}}(y_t\mid\cdot)}. $$
+If every answer in a group gets the same reward (all right or all wrong), all advantages are zero and the group teaches nothing — which is why problem difficulty must be matched to the model.
+
+%%code
+# 🐍 group-relative advantages by hand
+def group_advantages(rewards):
+    m = sum(rewards) / len(rewards); sd = (sum((x - m) ** 2 for x in rewards) / (len(rewards) - 1)) ** 0.5
+    return [(x - m) / (sd + 1e-4) for x in rewards]
+print("rewards [1, 0, 0, 1, 0, 0, 0, 0] → advantages", [round(a, 2) for a in group_advantages([1, 0, 0, 1, 0, 0, 0, 0])])
+print("rewards [1, 1, 1, 1, 1, 1, 1, 1] → advantages", [round(a, 2) for a in group_advantages([1] * 8)], "(nothing to learn)")
+
+# 🔢 the same in NumPy for a batch of groups
+R = np.array([[1, 0, 0, 1], [0, 0, 0, 0], [1, 1, 0, 1]], float)
+print("batch of groups:\n", ((R - R.mean(1, keepdims=True)) / (R.std(1, ddof=1, keepdims=True) + 1e-4)).round(2))
+
+# 📦 GRPO in PyTorch
+def grpo(init, iters=300, G=8, prompts_per_iter=32, beta=0.02, lr=5e-5, clip=0.2, seed=0):
+    torch.manual_seed(seed); rr = random.Random(seed)
+    policy = copy.deepcopy(init); ref = init; opt = torch.optim.AdamW(policy.parameters(), lr); log = []
+    for it in range(iters):
+        batch = rr.sample(train_pairs, prompts_per_iter)
+        flat = [p for p in batch for _ in range(G)]; prompts = [chat_prompt(a, b) for a, b in flat]
+        comps = generate(policy, prompts)                                            # 1. sample a group per prompt
+        rewards = torch.tensor([float(is_correct(a, b, c)) for (a, b), c in zip(flat, comps)]).view(-1, G)   # 2. verify
+        adv = ((rewards - rewards.mean(1, keepdim=True)) / (rewards.std(1, keepdim=True) + 1e-4)).view(-1)  # 3. group baseline
+        _, logp, mask = seq_logprob(policy, prompts, comps)
+        with torch.no_grad(): _, ref_logp, _ = seq_logprob(ref, prompts, comps)
+        ratio = torch.exp(logp - logp.detach())                                      # = 1 here (one update per batch), but keeps PPO's form
+        pg = -torch.min(ratio * adv[:, None], ratio.clamp(1 - clip, 1 + clip) * adv[:, None])
+        kl = torch.exp(ref_logp - logp) - (ref_logp - logp) - 1                     # unbiased, always ≥ 0 ("k3" estimator)
+        loss = ((pg + beta * kl) * mask).sum() / mask.sum()
+        opt.zero_grad(); loss.backward(); opt.step()
+        log.append((rewards.mean().item(), ((kl * mask).sum() / mask.sum()).item(), (rewards.std(1) > 0).float().mean().item()))
+    return policy, np.array(log)
+
+t0 = time.time(); grpo_model, glog = grpo(sft_model)
+print(f"GRPO: {len(glog)} iterations × 256 sampled answers in {time.time() - t0:.0f} s")
+report(sft_model, "SFT"); report(dpo_verif, "DPO (verifier pairs)"); report(grpo_model, "GRPO (verifier reward)")
+smooth = lambda v, k=20: np.convolve(v, np.ones(k) / k, mode="valid")
+fig, axes = plt.subplots(1, 3, figsize=(15, 3.4))
+axes[0].plot(smooth(glog[:, 0])); axes[0].set_title("training reward (fraction correct)"); axes[0].set_xlabel("iteration")
+axes[1].plot(smooth(glog[:, 1])); axes[1].set_title("KL to the SFT model"); axes[1].set_xlabel("iteration")
+axes[2].plot(smooth(glog[:, 2])); axes[2].set_title("fraction of groups with a learning signal"); axes[2].set_xlabel("iteration")
+plt.tight_layout(); plt.show()
+
+%%md
+GRPO improves accuracy on held-out problems using nothing but a checker and the model's own samples — no new demonstrations, no human preferences. The KL to the reference grows slowly (the penalty keeps it in check), and the fraction of groups that carry a learning signal shrinks as the model gets better: easy problems stop teaching anything, which is why real pipelines filter for problems of the right difficulty.
+
+**Reasoning models.** For hard problems, the answer is preceded by a long **chain of thought**. RLVR rewards only the final answer; the model discovers for itself that writing out intermediate steps, checking its work and backtracking makes the reward more likely, and those behaviours (and much longer outputs) emerge during training. Our two-digit sums are too easy to need a chain of thought; exercise 3 shows how to add one.
+
+## 7. Test-time compute: sampling, voting and pass@k
+
+A model can also be improved at **inference** time by spending more compute per question:
+- **Self-consistency / majority voting**: sample $k$ answers and return the most common one.
+- **Best-of-n with a verifier**: return any answer that passes the check (possible for code with tests, not for open questions).
+- **pass@k**: the probability that at least one of $k$ samples is correct — the right metric when a verifier will pick. With $n \ge k$ samples of which $c$ are correct, the unbiased estimator is
+$$ \text{pass@}k = 1 - \binom{n-c}{k}\Big/\binom{n}{k}. $$
+
+%%code
+# 🐍 unbiased pass@k
+def pass_at_k(n, c, k):
+    if n - c < k: return 1.0
+    return 1.0 - math.comb(n - c, k) / math.comb(n, k)
+print(f"8 samples, 2 correct: pass@1 = {pass_at_k(8, 2, 1):.3f}, pass@4 = {pass_at_k(8, 2, 4):.3f}, pass@8 = {pass_at_k(8, 2, 8):.3f}")
+
+probe = test_pairs[:300]; N = 16
+for name, model in [("SFT", sft_model), ("GRPO", grpo_model)]:
+    S = [generate(model, [chat_prompt(a, b) for a, b in probe]) for _ in range(N)]
+    c = np.array([[is_correct(a, b, s) for (a, b), s in zip(probe, col)] for col in S]).sum(0)
+    def majority(k): return np.mean([Counter(S[j][i][:-1] for j in range(k)).most_common(1)[0][0] == str(a + b) for i, (a, b) in enumerate(probe)])
+    distinct = np.mean([len({S[j][i][:-1] for j in range(N)}) for i in range(len(probe))])
+    print(f"{name:>5}: pass@1 {np.mean([pass_at_k(N, ci, 1) for ci in c]):.3f} | pass@4 {np.mean([pass_at_k(N, ci, 4) for ci in c]):.3f} | "
+          f"pass@16 {np.mean([pass_at_k(N, ci, 16) for ci in c]):.3f} | majority@1/4/16 {majority(1):.3f}/{majority(4):.3f}/{majority(16):.3f} | "
+          f"distinct answers per problem {distinct:.2f}")
+
+%%md
+More samples help, more with a verifier (pass@k) than with voting. Note that RL made the model's answers **less diverse** (fewer distinct answers): it concentrates probability on what was rewarded. With large models, several studies find that RLVR mostly improves pass@1 by sharpening answers the base model could already produce, and can even *lower* pass@k at very large k. Whether RL teaches genuinely new reasoning, or mainly elicits it, is an active research question.
+
+## 8. Distillation: teaching a small model with a big one's verified outputs
+
+Big models are expensive to serve. **Distillation** trains a small "student" on a large "teacher's" outputs. With a verifier, keep only the teacher's *correct* outputs (**rejection-sampling fine-tuning**). This is how small reasoning models are commonly made (DeepSeek released several students distilled from R1's verified reasoning traces).
+
+%%code
+t0 = time.time()
+teacher_out = generate(grpo_model, [chat_prompt(a, b) for a, b in train_pairs], greedy=True)
+verified = [(a, b, c) for (a, b), c in zip(train_pairs, teacher_out) if is_correct(a, b, c)]
+print(f"teacher answered {len(train_pairs):,} training problems; {len(verified):,} verified correct ({time.time() - t0:.0f} s)")
+
+r_st = random.Random(5)
+def train_student(data_fn, steps=1500, seed=0):
+    torch.manual_seed(seed); st = TinyGPT(d=64, layers=2); opt = torch.optim.AdamW(st.parameters(), 2e-3)
+    for _ in range(steps):
+        strs = [data_fn() for _ in range(128)]; x, y = batchify(strs, [10] * len(strs))
+        loss = lm_loss(st, x, y); opt.zero_grad(); loss.backward(); opt.step()
+    return st
+t0 = time.time()
+student = train_student(lambda: (lambda a, b, c: chat_prompt(a, b) + c)(*r_st.choice(verified)))
+student_demos = train_student(lambda: demonstration(*r_st.choice(demo_pairs)))
+unfiltered = list(zip(train_pairs, teacher_out))
+student_raw = train_student(lambda: (lambda ab, c: chat_prompt(*ab) + c)(*r_st.choice(unfiltered)))
+print(f"three students trained in {time.time() - t0:.0f} s")
+n_st = sum(p.numel() for p in student.parameters()); n_t = sum(p.numel() for p in grpo_model.parameters())
+print(f"student ({n_st:,} params, {n_t / n_st:.0f}× smaller), no pretraining:")
+print(f"   trained on the 300 human demos:          accuracy {accuracy(student_demos)[0]:.3f}")
+print(f"   trained on all {len(unfiltered):,} teacher answers (unfiltered): accuracy {accuracy(student_raw)[0]:.3f}")
+print(f"   trained on {len(verified):,} verified teacher answers: accuracy {accuracy(student)[0]:.3f}   (teacher: {accuracy(grpo_model)[0]:.3f})")
+
+%%md
+The student trained on verified answers beats its own teacher, and beats the student trained on the same teacher's *unfiltered* answers. That isn't magic: the teacher's verified answers are a **large, clean dataset** covering most of the problem space, and a small model trained on lots of correct data generalises well. The lesson generalises: much of post-training is really **data generation** — using models plus verifiers (or humans) to produce better training data than you could write by hand. The same loop, repeated (generate → verify → fine-tune → generate again), is called *expert iteration* or STaR.
+
+## Pitfalls
+- **Training on prompts.** Without loss masking, SFT spends capacity modelling user inputs.
+- **Trusting the reward model.** A rising reward-model score proves nothing; track a held-out *ground-truth* metric and watch for divergence.
+- **No KL control.** RL without a KL penalty (or clipping) drifts into degenerate outputs that exploit the reward.
+- **Preference data encodes annotator bias** (length, tone, formatting). DPO will learn it faithfully. Audit preference data the way you would audit labels.
+- **Groups with no variance.** In GRPO, all-correct or all-wrong groups waste compute; filter problems by difficulty.
+- **Contamination.** Test problems that leak into pretraining, SFT or preference data make every number meaningless. Our test problems are excluded from every stage by construction; real pipelines need explicit decontamination checks.
+- **Measuring with one seed.** RL results vary a lot between runs; report several seeds.
+
+## Exercises
+
+**1.** Run DPO on the verifier pairs with β = 0.01 and β = 1.0. Which moves further from the reference model, and does accuracy follow?
+
+**2.** Run GRPO with no KL penalty (`beta=0`) and a 4× larger learning rate. Compare accuracy and the final KL with the default run.
+
+**3.** (Discussion, with code to start.) Chain of thought for three-number sums: write demonstrations like `Q:12+34+56?A:12+34=46,46+56=102>102.` and compare with direct answers. Why should intermediate steps help a model with a fixed number of layers?
+
+%%code
+# Exercise 1
+for beta in [0.01, 1.0]:
+    m = dpo(verifier_pairs, beta=beta)
+    with torch.no_grad():
+        P = [chat_prompt(a, b) for a, b in test_pairs[:200]]; C = generate(m, P)
+        kl = (seq_logprob(m, P, C)[0] - seq_logprob(sft_model, P, C)[0]).mean().item()
+    print(f"Ex 1: β = {beta}: greedy accuracy {accuracy(m)[0]:.3f}, KL to reference ≈ {kl:.2f} nats per answer")
+
+# Exercise 2
+m2, log2 = grpo(sft_model, beta=0.0, lr=2e-4, iters=150)
+print(f"Ex 2: no KL, 4× LR: greedy accuracy {accuracy(m2)[0]:.3f}, final KL {log2[-20:, 1].mean():.3f} "
+      f"(default run: {accuracy(grpo_model)[0]:.3f}, KL {glog[-20:, 1].mean():.3f})")
+
+# Exercise 3 — a starting point: the data format for chain-of-thought demonstrations
+def cot_demo(a, b, c): return f"Q:{a}+{b}+{c}?A:{a}+{b}={a + b},{a + b}+{c}={a + b + c}>{a + b + c}."
+print("Ex 3: example CoT demonstration:", cot_demo(12, 34, 56))
+print("      (each step needs only one two-number addition, so a shallow model can do it token by token;")
+print("       answering directly requires both additions inside a single forward pass)")
+
+%%md
+## Key takeaways
+- **Pretraining** provides capability; **SFT** teaches format and behaviour from a small set of demonstrations (with loss masking).
+- **Reward models** learn from pairwise preferences (Bradley–Terry) — and absorb annotator biases, especially easy-to-detect ones.
+- **Optimising against a learned reward** (best-of-n, RL) eventually **hacks** it: proxy reward rises while true quality falls. KL penalties, better reward models and verifiable rewards are the defences.
+- **DPO** turns preference learning into a supervised loss with no reward model; it learns whatever the preferences say.
+- **GRPO** = PPO with group-relative advantages and no value network; with **verifiable rewards** it's the recipe behind reasoning models.
+- **Test-time compute** (sampling + voting/verification) trades inference cost for accuracy; **distillation** of verified outputs makes small models strong.
+
+**Interview track:** `GenAI_Engineering_Notes.md` Part 2 · `NLP_LLM_Interview_Notes.md` (RLHF, alignment) · `RL_Interview_Notes.md` (PPO, GRPO) · next: notebook 32 (agents).

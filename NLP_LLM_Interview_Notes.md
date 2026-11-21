@@ -19,6 +19,89 @@
 
 **The 5 questions behind almost every NLP/LLM interview question:** How is text turned into units (**tokenization**)? How are those units represented (**sparse vs dense, static vs contextual**)? What is the **training objective**? How is output produced (**decoding**)? How is it **evaluated**, and does the metric measure what you care about?
 
+## Key equations (rendered)
+
+| Topic | Equation | Where |
+|---|---|---|
+| Edit distance DP | $D[i,j]=\min\{D[i-1,j]+1,\ D[i,j-1]+1,\ D[i-1,j-1]+[a_i\ne b_j]\}$ | §1.3 |
+| n-gram MLE / add-k | $P(w_i\mid w_{i-1})=\frac{c(w_{i-1}w_i)+k}{c(w_{i-1})+kV}$ | §3.1, §3.2 |
+| Perplexity | $\mathrm{PPL}=\exp\!\left(-\frac1N\sum_{i}\log p(w_i\mid w_{<i})\right)$ | §3.3 |
+| Temperature sampling | $p_i\propto\exp(z_i/T)$ | §4.1 |
+| TF-IDF | $\mathrm{tf}(t,d)\cdot\log\frac{N}{\mathrm{df}(t)}$ | §5.1 |
+| BM25 | $\sum_{t\in q}\mathrm{IDF}(t)\frac{f(t,d)(k_1+1)}{f(t,d)+k_1\left(1-b+b\frac{\lvert d\rvert}{\mathrm{avgdl}}\right)}$ | §5.1 |
+| Skip-gram with negative sampling | $\log\sigma(u_o^\top v_c)+\sum_{k}\log\sigma(-u_k^\top v_c)$ | §5.2 |
+| Chinchilla-style loss law | $L(N,D)=E+\frac{A}{N^\alpha}+\frac{B}{D^\beta}$; compute $C\approx6ND$ | §7.2 |
+| RoPE | rotate each 2-D pair of $q,k$ by angle $p\,\theta_i$, so $q_m^\top k_n$ depends on $m-n$ | §7.5 |
+| KV cache size | $2\cdot L\cdot n_{kv}\cdot d_h\cdot\text{bytes}$ per token | §8.1 |
+| LoRA | $W=W_0+\frac{\alpha}{r}BA,\ B\in\mathbb R^{d\times r},A\in\mathbb R^{r\times k}$ | §8.4 |
+| RLHF objective | $\max_\pi\ \mathbb E[r(x,y)]-\beta\,\mathrm{KL}(\pi\,\Vert\,\pi_{ref})$ | §7.1 |
+| DPO | $-\log\sigma\!\left(\beta\left[\log\frac{\pi(y_w\mid x)}{\pi_{ref}(y_w\mid x)}-\log\frac{\pi(y_l\mid x)}{\pi_{ref}(y_l\mid x)}\right]\right)$ | §7.1 |
+| Recall@k / MRR | $\frac{\#\{\text{relevant in top }k\}}{\#\text{relevant}}$; $\ \mathrm{MRR}=\frac1{\lvert Q\rvert}\sum\frac1{\mathrm{rank}_q}$ | §9.6 |
+
+
+<!-- toc -->
+**Contents**
+
+- [PART 0 — CHEAT SHEET](#part-0--cheat-sheet)
+- [PART 1 — TEXT PROCESSING](#part-1--text-processing)
+  - [1.1 Normalization and tokenization](#11-normalization-and-tokenization)
+  - [1.2 Stemming vs lemmatization](#12-stemming-vs-lemmatization)
+  - [1.3 Edit distance — the DP to know cold](#13-edit-distance--the-dp-to-know-cold)
+  - [1.4 Noisy-channel spelling correction](#14-noisy-channel-spelling-correction)
+- [PART 2 — SUBWORD TOKENIZATION](#part-2--subword-tokenization)
+  - [2.1 Why subwords](#21-why-subwords)
+  - [2.2 BPE (GPT family)](#22-bpe-gpt-family)
+  - [2.3 WordPiece (BERT)](#23-wordpiece-bert)
+  - [2.4 SentencePiece / Unigram](#24-sentencepiece--unigram)
+  - [2.5 Tokenization consequences interviewers probe](#25-tokenization-consequences-interviewers-probe)
+- [PART 3 — LANGUAGE MODELS](#part-3--language-models)
+  - [3.1 n-gram models](#31-n-gram-models)
+  - [3.2 Smoothing](#32-smoothing)
+  - [3.3 Perplexity](#33-perplexity)
+  - [3.4 Neural language models](#34-neural-language-models)
+- [PART 4 — DECODING](#part-4--decoding)
+  - [4.1 The strategies](#41-the-strategies)
+  - [4.2 What each one actually does](#42-what-each-one-actually-does)
+  - [4.3 Why top-p replaced top-k](#43-why-top-p-replaced-top-k)
+  - [4.4 Other decoding knobs](#44-other-decoding-knobs)
+- [PART 5 — REPRESENTATIONS](#part-5--representations)
+  - [5.1 Sparse: bag of words, TF-IDF, BM25](#51-sparse-bag-of-words-tf-idf-bm25)
+  - [5.2 Static word embeddings](#52-static-word-embeddings)
+  - [5.3 Sentence embeddings and their limits](#53-sentence-embeddings-and-their-limits)
+- [PART 6 — CLASSIC NLP TASKS](#part-6--classic-nlp-tasks)
+  - [6.1 Text classification](#61-text-classification)
+  - [6.2 Sequence labeling](#62-sequence-labeling)
+  - [6.3 Other tasks to be able to define](#63-other-tasks-to-be-able-to-define)
+- [PART 7 — LARGE LANGUAGE MODELS](#part-7--large-language-models)
+  - [7.1 The training pipeline](#71-the-training-pipeline)
+  - [7.2 Scaling laws](#72-scaling-laws)
+  - [7.3 Architecture choices in modern LLMs](#73-architecture-choices-in-modern-llms)
+  - [7.4 In-context learning and prompting](#74-in-context-learning-and-prompting)
+  - [7.5 Position encoding: RoPE](#75-position-encoding-rope)
+- [PART 8 — LLM EFFICIENCY](#part-8--llm-efficiency)
+  - [8.1 KV cache](#81-kv-cache)
+  - [8.2 Serving: why inference is memory-bound](#82-serving-why-inference-is-memory-bound)
+  - [8.3 Quantization](#83-quantization)
+  - [8.4 LoRA and parameter-efficient fine-tuning](#84-lora-and-parameter-efficient-fine-tuning)
+  - [8.5 Other efficiency techniques](#85-other-efficiency-techniques)
+- [PART 9 — RETRIEVAL-AUGMENTED GENERATION](#part-9--retrieval-augmented-generation)
+  - [9.1 Why RAG](#91-why-rag)
+  - [9.2 The pipeline](#92-the-pipeline)
+  - [9.3 What the measurements show](#93-what-the-measurements-show)
+  - [9.4 Prompt assembly and generation](#94-prompt-assembly-and-generation)
+  - [9.5 RAG failure modes](#95-rag-failure-modes)
+  - [9.6 Evaluating RAG](#96-evaluating-rag)
+- [PART 10 — EVALUATION](#part-10--evaluation)
+  - [10.1 Classic generation metrics](#101-classic-generation-metrics)
+  - [10.2 Evaluating LLMs](#102-evaluating-llms)
+- [PART 11 — AGENTS, TOOLS, AND SAFETY](#part-11--agents-tools-and-safety)
+  - [11.1 Tool use and agents](#111-tool-use-and-agents)
+  - [11.2 Safety and reliability](#112-safety-and-reliability)
+- [PART 12 — RAPID-FIRE Q&A](#part-12--rapid-fire-qa)
+- [PART 13 — COVERAGE INDEX](#part-13--coverage-index)
+- [PART 14 — 10-DAY PLAN](#part-14--10-day-plan)
+<!-- /toc -->
+
 ---
 
 # PART 0 — CHEAT SHEET

@@ -115,8 +115,11 @@ def mean(v):
 
 def r2_score(y, p):
     m = mean(y)
-    return 1 - sum((a - b) ** 2 for a, b in zip(y, p)) / max(
-        sum((a - m) ** 2 for a in y), EPS)
+    ss_res = sum((a - b) ** 2 for a, b in zip(y, p))
+    ss_tot = sum((a - m) ** 2 for a in y)
+    if ss_tot < EPS:                   # constant target: R^2 undefined;
+        return 1.0 if ss_res < EPS else 0.0   # follow scikit-learn's convention
+    return 1 - ss_res / ss_tot
 
 
 def accuracy(y, p):

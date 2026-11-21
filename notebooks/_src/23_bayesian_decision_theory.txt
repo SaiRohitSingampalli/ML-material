@@ -1,0 +1,460 @@
+%%md
+# 23 · Bayesian Decision Theory — Pattern Recognition from First Principles
+
+Every classifier in this course outputs a score and then **makes a decision**. Decision theory is the maths of that last step: given what we believe about the world, which action minimises the expected cost? It explains *why* thresholds, priors and cost matrices matter, what the best possible error rate is, and when a model should **refuse to answer**.
+
+**What you'll learn**
+1. Priors, likelihoods, posteriors, and the **Bayes classifier**, the best possible classifier
+2. The **Bayes error rate**: the floor no model can beat
+3. **Minimum-risk** decisions with a loss matrix, and the threshold they imply
+4. The **reject option**: abstaining when unsure (Chow's rule) and the error–reject trade-off
+5. **Generative classifiers** — LDA and QDA from scratch — 🐍 → 🔢 → 📦
+6. Generative vs discriminative: who wins with little data, and who wins with a lot
+7. **Prior shift**: re-weighting posteriors when the class balance changes in deployment
+8. Non-parametric pattern recognition: k-NN and the **Cover–Hart bound**
+
+Prerequisites: notebooks 02 (logistic regression), 04 (Naive Bayes) and 13 (Bayes' rule).
+
+%%code
+import math, random
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy import stats
+plt.rcParams["figure.figsize"] = (5.5, 3.6)
+plt.rcParams["axes.grid"] = True; plt.rcParams["grid.alpha"] = 0.3
+rng = np.random.default_rng(0); random.seed(0)
+
+%%md
+## 1. The ingredients
+
+A pattern-recognition problem has:
+- **classes** $\omega_1, \dots, \omega_K$ (e.g. healthy / sick),
+- **priors** $P(\omega_k)$: how common each class is before we look at the data,
+- **class-conditional densities** $p(x \mid \omega_k)$: what the measurement $x$ looks like within each class,
+- and, from Bayes' rule, the **posterior**
+$$P(\omega_k \mid x) = \frac{p(x \mid \omega_k)\,P(\omega_k)}{\sum_j p(x \mid \omega_j)\,P(\omega_j)}.$$
+
+The running example is a blood test. Healthy people have a marker level $x \sim \mathcal N(0, 1)$, sick people $x \sim \mathcal N(2, 1)$, and only 10% of patients are sick.
+
+%%code
+PRIOR_SICK = 0.10
+MU = {0: 0.0, 1: 2.0}; SD = {0: 1.0, 1: 1.0}          # class 0 = healthy, class 1 = sick
+PRIOR = {0: 1 - PRIOR_SICK, 1: PRIOR_SICK}
+
+# 🐍 pure Python
+def normal_pdf(x, mu, sd):
+    return math.exp(-0.5 * ((x - mu) / sd) ** 2) / (sd * math.sqrt(2 * math.pi))
+
+def posterior_sick(x, prior=PRIOR):
+    num = normal_pdf(x, MU[1], SD[1]) * prior[1]
+    return num / (num + normal_pdf(x, MU[0], SD[0]) * prior[0])
+
+# 🔢 NumPy (all x at once)
+def posterior_sick_np(x, prior_sick=PRIOR_SICK):
+    l1 = stats.norm.pdf(x, MU[1], SD[1]) * prior_sick
+    l0 = stats.norm.pdf(x, MU[0], SD[0]) * (1 - prior_sick)
+    return l1 / (l0 + l1)
+
+for x in [0.0, 1.0, 2.0, 3.0]:
+    print(f"x = {x}:  P(sick | x) = {posterior_sick(x):.3f}  (NumPy {posterior_sick_np(x):.3f})")
+
+xs = np.linspace(-4, 6, 400)
+fig, axes = plt.subplots(1, 2, figsize=(11, 3.6))
+axes[0].plot(xs, stats.norm.pdf(xs, 0, 1) * PRIOR[0], label="p(x | healthy) P(healthy)")
+axes[0].plot(xs, stats.norm.pdf(xs, 2, 1) * PRIOR[1], label="p(x | sick) P(sick)")
+axes[0].set_title("Joint densities: what we actually compare"); axes[0].legend(fontsize=8)
+axes[1].plot(xs, posterior_sick_np(xs)); axes[1].axhline(0.5, ls="--", c="gray")
+axes[1].set_title("Posterior P(sick | x)"); axes[1].set_xlabel("marker level x")
+plt.tight_layout(); plt.show()
+
+%%md
+Even at $x = 2$ — exactly the average sick person — the posterior is only about 0.45, because sick people are rare. This is the **base-rate effect** from notebook 13, now seen as a curve.
+
+## 2. The Bayes classifier and the Bayes error
+
+If every mistake costs the same, the decision that minimises the probability of error is: **pick the class with the largest posterior.** This is the **Bayes classifier**. No classifier, however clever, can do better *on this distribution*, because at every single $x$ it makes the choice that is most likely right.
+
+Its error rate is the **Bayes error**:
+$$ R^* = \int \big(1 - \max_k P(\omega_k \mid x)\big)\, p(x)\, dx. $$
+It is the overlap between the classes that no amount of data or modelling can remove. Real models have error = Bayes error + **estimation error** (finite data) + **approximation error** (wrong model family).
+
+For two classes with equal variance, "largest posterior" is a single threshold $t$ where $p(x\mid 1)P(1) = p(x\mid 0)P(0)$. Taking logs:
+$$ t = \frac{\mu_0+\mu_1}{2} + \frac{\sigma^2}{\mu_1-\mu_0}\ln\frac{P(\omega_0)}{P(\omega_1)}. $$
+
+%%code
+def bayes_threshold(prior_sick):
+    s2 = SD[0] ** 2
+    return (MU[0] + MU[1]) / 2 + s2 / (MU[1] - MU[0]) * math.log((1 - prior_sick) / prior_sick)
+
+def error_rate(t, prior_sick):
+    """Classify sick if x > t. Errors = missed sick + false alarms."""
+    miss = stats.norm.cdf(t, MU[1], SD[1]); false_alarm = 1 - stats.norm.cdf(t, MU[0], SD[0])
+    return prior_sick * miss + (1 - prior_sick) * false_alarm
+
+t_star = bayes_threshold(PRIOR_SICK)
+print(f"Bayes threshold t* = {t_star:.3f}  (naive midpoint would be 1.0)")
+print(f"Bayes error at t*   = {error_rate(t_star, PRIOR_SICK):.4f}")
+print(f"Error at midpoint 1 = {error_rate(1.0, PRIOR_SICK):.4f}")
+print(f"'Always healthy'    = {PRIOR_SICK:.4f}")
+
+# check numerically: the Bayes error integral
+p_x = PRIOR[0] * stats.norm.pdf(xs, 0, 1) + PRIOR[1] * stats.norm.pdf(xs, 2, 1)
+post = posterior_sick_np(xs)
+bayes_err_integral = np.trapezoid((1 - np.maximum(post, 1 - post)) * p_x, xs)
+print(f"Bayes error from the integral = {bayes_err_integral:.4f}")
+
+ts = np.linspace(-1, 4, 200)
+plt.plot(ts, [error_rate(t, PRIOR_SICK) for t in ts]); plt.axvline(t_star, ls="--", c="r", label=f"t* = {t_star:.2f}")
+plt.xlabel("threshold t"); plt.ylabel("error rate"); plt.title("Every other threshold does worse"); plt.legend(); plt.show()
+
+%%md
+Two lessons:
+- The best threshold moved from 1.0 to about 2.1 purely because of the prior. A classifier trained on balanced data and deployed on 10%-positive data uses the wrong threshold (section 7 fixes this).
+- The Bayes error (≈ 0.070) is *below* the 10% of "always healthy", but not by much. When the classes overlap this much, accuracy is a poor goal; costs matter.
+
+### Estimating the Bayes error empirically
+With real data we never know $p(x\mid\omega)$, but simulation from a known distribution shows that a well-specified model converges to the Bayes error, and a misspecified one does not.
+
+%%code
+from sklearn.linear_model import LogisticRegression
+from sklearn.tree import DecisionTreeClassifier
+
+def sample(n, prior_sick=PRIOR_SICK, rng=rng):
+    y = (rng.random(n) < prior_sick).astype(int)
+    x = rng.normal(np.where(y == 1, MU[1], MU[0]), 1.0)
+    return x.reshape(-1, 1), y
+
+X_test, y_test = sample(200_000)
+print(f"{'n train':>8} | {'logistic':>8} | {'deep tree':>9}   (Bayes error {error_rate(t_star, PRIOR_SICK):.4f})")
+for n in [50, 500, 5_000, 50_000]:
+    X_tr, y_tr = sample(n)
+    lr = LogisticRegression().fit(X_tr, y_tr)
+    tree = DecisionTreeClassifier(random_state=0).fit(X_tr, y_tr)
+    print(f"{n:>8} | {1 - lr.score(X_test, y_test):>8.4f} | {1 - tree.score(X_test, y_test):>9.4f}")
+
+%%md
+Logistic regression is the *right* model here (two equal-variance Gaussians give an exactly logistic posterior) and its error approaches the floor. The unpruned tree memorises the noise: its error stays well above the Bayes error even with 50,000 examples. That gap is estimation error from overfitting, not a property of the problem.
+
+## 3. Minimum-risk decisions
+
+Errors rarely cost the same. Write a **loss matrix** $\lambda(\alpha_i \mid \omega_j)$ = cost of taking action $\alpha_i$ when the truth is $\omega_j$. The **conditional risk** of an action is its expected cost under the posterior:
+$$ R(\alpha_i \mid x) = \sum_j \lambda(\alpha_i \mid \omega_j)\, P(\omega_j \mid x). $$
+The **Bayes decision rule** picks the action with the smallest conditional risk at every $x$, which minimises the overall risk.
+
+For two classes, "treat" beats "don't treat" exactly when
+$$ P(\text{sick}\mid x) > \frac{\lambda_{\text{FP}}}{\lambda_{\text{FP}} + \lambda_{\text{FN}}}, $$
+the same cost-ratio threshold used in notebook 09, now derived.
+
+%%code
+# rows = action (0: send home, 1: treat), columns = truth (0: healthy, 1: sick)
+LOSS = [[0, 50],    # sending a sick patient home costs 50
+        [1, 0]]     # treating a healthy patient costs 1
+
+# 🐍 pure Python: conditional risk of each action, pick the minimum
+def bayes_action(x, loss=LOSS, prior=PRIOR):
+    p1 = posterior_sick(x, prior); post = [1 - p1, p1]
+    risks = [sum(loss[a][j] * post[j] for j in range(2)) for a in range(2)]
+    return min(range(2), key=lambda a: risks[a]), risks
+
+# 🔢 NumPy: the matrix product gives all risks for all x at once
+L = np.array(LOSS, dtype=float)
+P = np.stack([1 - posterior_sick_np(xs), posterior_sick_np(xs)])   # (2 classes, n points)
+risk = L @ P                                                         # (2 actions, n points)
+action = risk.argmin(0)
+
+p_threshold = LOSS[1][0] / (LOSS[1][0] + LOSS[0][1])
+x_threshold = xs[np.argmax(action == 1)]
+print(f"treat when P(sick|x) > {p_threshold:.4f}  ⇒  when x > {x_threshold:.2f}")
+for x in [0.0, 0.5, 1.0]:
+    a, r = bayes_action(x)
+    print(f"x = {x}: risk(send home) = {r[0]:.3f}, risk(treat) = {r[1]:.3f} → {['send home', 'treat'][a]}")
+
+def expected_cost(t, prior_sick=PRIOR_SICK, c_fn=50, c_fp=1):
+    return prior_sick * stats.norm.cdf(t, 2, 1) * c_fn + (1 - prior_sick) * (1 - stats.norm.cdf(t, 0, 1)) * c_fp
+for name, t in [("min-error threshold", t_star), ("min-risk threshold", x_threshold)]:
+    print(f"{name:>20}: x > {t:.2f}, error {error_rate(t, PRIOR_SICK):.3f}, expected cost/patient {expected_cost(t):.3f}")
+
+%%md
+The minimum-risk rule makes over five times **more errors** (it treats many healthy people) yet cuts the expected cost per patient by about 80%. Accuracy and risk disagree whenever costs are asymmetric, which is most of the time in practice.
+
+## 4. The reject option: knowing when not to decide
+
+Sometimes a third action is available: **abstain** — refer the case to a human, ask for another test, or decline to answer. If abstaining costs $c$ (with $0 < c < 0.5$ relative to a unit error cost), **Chow's rule** says:
+$$ \text{reject if } \max_k P(\omega_k \mid x) < 1 - c, \text{ otherwise predict } \arg\max_k P(\omega_k\mid x). $$
+Lowering $c$ rejects more and leaves fewer errors among the accepted cases. Plotting the two against each other gives the **error–reject curve**, a standard way to evaluate a model's confidence. A model whose probabilities are miscalibrated (notebook 09) produces a worse curve, because it rejects the wrong cases.
+
+%%code
+X_r, y_r = sample(100_000, prior_sick=0.5)                # balanced, for a clearer picture
+p1 = posterior_sick_np(X_r[:, 0], 0.5)
+conf = np.maximum(p1, 1 - p1); pred = (p1 > 0.5).astype(int)
+
+def error_reject(conf, pred, y, cs):
+    out = []
+    for c in cs:
+        accept = conf >= 1 - c
+        out.append((1 - accept.mean(), (pred[accept] != y[accept]).mean() if accept.any() else 0.0))
+    return np.array(out)
+
+cs = np.linspace(0.01, 0.5, 50)
+curve_true = error_reject(conf, pred, y_r, cs)
+# an overconfident model: same ranking of cases, but probabilities pushed towards 0/1
+p_over = 1 / (1 + np.exp(-3 * np.log(p1 / (1 - p1))))
+curve_over = error_reject(np.maximum(p_over, 1 - p_over), pred, y_r, cs)
+# a model that is uncertain in the wrong places: confidence unrelated to correctness
+curve_rand = error_reject(rng.random(len(y_r)) * 0.5 + 0.5, pred, y_r, cs)
+
+plt.plot(*curve_true.T, label="true posterior (Chow's rule)")
+plt.plot(*curve_over.T, label="overconfident probabilities")
+plt.plot(*curve_rand.T, label="confidence unrelated to correctness")
+plt.xlabel("reject rate"); plt.ylabel("error on accepted cases"); plt.legend(fontsize=8); plt.title("Error–reject curves"); plt.show()
+for c in [0.5, 0.3, 0.2, 0.1]:
+    acc = conf >= 1 - c
+    print(f"c = {c:.1f}: reject {1 - acc.mean():5.1%} of cases, error on the rest {(pred[acc] != y_r[acc]).mean():.4f}")
+
+%%md
+Notice that the overconfident model gives the **same curve** as the true posterior: it ranks cases by confidence in the same order, it just labels them with different numbers. What it gets wrong is the *threshold*: with $c = 0.2$, Chow's rule on its probabilities would reject far fewer cases than intended. The curve measures **ranking**; calibration determines whether a stated cost $c$ produces the intended behaviour. A confidence signal unrelated to correctness gives a flat line: rejecting cases doesn't help at all.
+
+This is the same idea behind "selective prediction" and abstention in LLM systems (notebook 32): an answer is only useful if the system knows when to say "I don't know".
+
+## 5. Generative classifiers: LDA and QDA
+
+So far we *knew* the densities. A **generative classifier** estimates them from data, then applies Bayes' rule:
+1. estimate priors $\hat P(\omega_k) = n_k / n$,
+2. fit a Gaussian $\mathcal N(\hat\mu_k, \hat\Sigma_k)$ to each class,
+3. classify with the largest $\log p(x\mid\omega_k) + \log P(\omega_k)$, the **discriminant function** $g_k(x)$.
+
+- **QDA** (quadratic discriminant analysis) gives each class its own covariance. The boundary $g_1 = g_2$ is quadratic in $x$.
+- **LDA** (linear discriminant analysis) shares one pooled covariance $\Sigma$. The quadratic terms $x^\top\Sigma^{-1}x$ cancel, leaving a **linear** boundary:
+$$ g_k(x) = x^\top \Sigma^{-1}\mu_k - \tfrac12 \mu_k^\top\Sigma^{-1}\mu_k + \log P(\omega_k). $$
+- **Gaussian Naive Bayes** (notebook 04) is QDA with diagonal covariances.
+
+%%code
+# 🐍 Pure Python LDA for 2-D inputs (2×2 matrix inverse by hand)
+def lda_fit_python(X, y):
+    classes = sorted(set(y)); n, d = len(X), len(X[0])
+    means, priors = {}, {}
+    for k in classes:
+        rows = [x for x, t in zip(X, y) if t == k]
+        means[k] = [sum(r[j] for r in rows) / len(rows) for j in range(d)]
+        priors[k] = len(rows) / n
+    S = [[0.0] * d for _ in range(d)]                                      # pooled covariance
+    for x, t in zip(X, y):
+        diff = [x[j] - means[t][j] for j in range(d)]
+        for a in range(d):
+            for b in range(d):
+                S[a][b] += diff[a] * diff[b] / (n - len(classes))
+    det = S[0][0] * S[1][1] - S[0][1] * S[1][0]
+    Sinv = [[S[1][1] / det, -S[0][1] / det], [-S[1][0] / det, S[0][0] / det]]
+    w, b = {}, {}
+    for k in classes:
+        w[k] = [sum(Sinv[a][c] * means[k][c] for c in range(d)) for a in range(d)]
+        b[k] = -0.5 * sum(means[k][a] * w[k][a] for a in range(d)) + math.log(priors[k])
+    return classes, w, b
+
+def lda_predict_python(model, X):
+    classes, w, b = model
+    return [max(classes, key=lambda k: sum(wi * xi for wi, xi in zip(w[k], x)) + b[k]) for x in X]
+
+# 🔢 NumPy LDA and QDA for any dimension and number of classes
+class GaussianClassifier:
+    def __init__(self, shared_cov=True, reg=1e-6): self.shared, self.reg = shared_cov, reg
+    def fit(self, X, y):
+        self.classes = np.unique(y); d = X.shape[1]
+        self.means = np.array([X[y == k].mean(0) for k in self.classes])
+        self.log_priors = np.log(np.array([(y == k).mean() for k in self.classes]))
+        covs = [np.cov(X[y == k].T, bias=False) + self.reg * np.eye(d) for k in self.classes]
+        if self.shared:
+            pooled = sum((np.sum(y == k) - 1) * C for k, C in zip(self.classes, covs)) / (len(y) - len(self.classes))
+            covs = [pooled] * len(self.classes)
+        self.covs = covs
+        return self
+    def log_joint(self, X):
+        out = []
+        for mu, C, lp in zip(self.means, self.covs, self.log_priors):
+            diff = X - mu; sign, logdet = np.linalg.slogdet(C)
+            maha = np.einsum("ij,ij->i", diff @ np.linalg.inv(C), diff)
+            out.append(-0.5 * (maha + logdet + X.shape[1] * np.log(2 * np.pi)) + lp)
+        return np.stack(out, 1)
+    def predict_proba(self, X):
+        lj = self.log_joint(X); lj -= lj.max(1, keepdims=True); p = np.exp(lj); return p / p.sum(1, keepdims=True)
+    def predict(self, X): return self.classes[self.log_joint(X).argmax(1)]
+
+# data: class 0 is round, class 1 is stretched — QDA's assumption is right, LDA's is wrong
+n = 400
+X0 = rng.multivariate_normal([0, 0], [[1, 0], [0, 1]], n)
+X1 = rng.multivariate_normal([2.0, 1.0], [[3.0, 1.5], [1.5, 1.2]], n)
+X2d = np.vstack([X0, X1]); y2d = np.r_[np.zeros(n, int), np.ones(n, int)]
+
+from sklearn.discriminant_analysis import LinearDiscriminantAnalysis, QuadraticDiscriminantAnalysis   # 📦
+lda_py = lda_fit_python(X2d.tolist(), y2d.tolist())
+lda_np = GaussianClassifier(True).fit(X2d, y2d); qda_np = GaussianClassifier(False).fit(X2d, y2d)
+lda_sk = LinearDiscriminantAnalysis().fit(X2d, y2d); qda_sk = QuadraticDiscriminantAnalysis().fit(X2d, y2d)
+print("LDA agreement: Python vs NumPy", np.mean(np.array(lda_predict_python(lda_py, X2d.tolist())) == lda_np.predict(X2d)),
+      "| NumPy vs sklearn", np.mean(lda_np.predict(X2d) == lda_sk.predict(X2d)))
+print("QDA agreement: NumPy vs sklearn", np.mean(qda_np.predict(X2d) == qda_sk.predict(X2d)),
+      "| max prob difference", np.abs(qda_np.predict_proba(X2d) - qda_sk.predict_proba(X2d)).max().round(8))
+print(f"training accuracy: LDA {lda_sk.score(X2d, y2d):.3f}, QDA {qda_sk.score(X2d, y2d):.3f}")
+
+gx, gy = np.meshgrid(np.linspace(-4, 7, 200), np.linspace(-4, 5, 200)); grid = np.c_[gx.ravel(), gy.ravel()]
+fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+for ax, (name, m) in zip(axes, [("LDA (shared covariance → line)", lda_np), ("QDA (own covariances → curve)", qda_np)]):
+    ax.contourf(gx, gy, m.predict_proba(grid)[:, 1].reshape(gx.shape), levels=20, cmap="RdBu_r", alpha=0.6)
+    ax.contour(gx, gy, m.predict_proba(grid)[:, 1].reshape(gx.shape), levels=[0.5], colors="k")
+    ax.scatter(*X0.T, s=4, c="b"); ax.scatter(*X1.T, s=4, c="r"); ax.set_title(name)
+plt.tight_layout(); plt.show()
+
+%%md
+QDA's curved boundary wraps around the compact class. LDA must use a straight line.
+
+**Why use LDA at all, then?** QDA estimates a full covariance per class: $K \cdot d(d+1)/2$ numbers. With $d = 100$ features that is 5,050 per class, so with little data QDA overfits badly and LDA's stronger assumption wins. This is the bias–variance trade-off (notebook 03) again, in the form of a modelling assumption. Regularised versions (`reg_param` in sklearn's QDA, shrinkage in LDA) interpolate between the two.
+
+LDA is also a **dimensionality reduction** method: projecting onto the directions $\Sigma^{-1}(\mu_k - \mu)$ keeps at most $K - 1$ dimensions that maximise between-class over within-class spread (Fisher's criterion). Unlike PCA it uses the labels.
+
+%%code
+from sklearn.datasets import load_digits
+from sklearn.decomposition import PCA
+digits = load_digits()
+Z_lda = LinearDiscriminantAnalysis(n_components=2).fit_transform(digits.data, digits.target)
+Z_pca = PCA(2).fit_transform(digits.data)
+fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+for ax, Z, name in [(axes[0], Z_pca, "PCA (ignores labels)"), (axes[1], Z_lda, "LDA (uses labels)")]:
+    ax.scatter(*Z.T, c=digits.target, cmap="tab10", s=4); ax.set_title(f"Digits in 2-D: {name}")
+plt.tight_layout(); plt.show()
+
+%%md
+## 6. Generative vs discriminative: who wins?
+
+A discriminative model (logistic regression) estimates $P(y\mid x)$ directly; a generative one (LDA, Naive Bayes) estimates $p(x\mid y)$ and $P(y)$ and derives the posterior. When the generative assumptions hold, both give the same *form* of boundary — LDA's posterior is exactly logistic — but they learn its parameters differently.
+
+Ng & Jordan (2001) showed the classic pattern: **the generative model approaches its (higher) asymptotic error faster; the discriminative model needs more data but reaches a lower asymptote** when the generative assumptions are wrong. Let's reproduce it with a spam-filter-like setup: 60 binary "word present?" features that are independent given the class, plus 30 near-copies of 10 of them (phrases that always appear together). The copies violate Naive Bayes' independence assumption, so it counts that evidence several times over.
+
+%%code
+from sklearn.naive_bayes import BernoulliNB
+D_IND, N_DUP_SRC, N_COPIES, DELTA = 60, 10, 3, 0.12
+def sample_words(n):
+    y = rng.integers(0, 2, n)
+    direction = np.r_[np.ones(D_IND // 2), -np.ones(D_IND // 2)]          # half the words signal spam, half signal ham
+    X = (rng.random((n, D_IND)) < 0.5 + DELTA * (2 * y[:, None] - 1) * direction).astype(float)
+    copies = np.repeat(X[:, :N_DUP_SRC], N_COPIES, axis=1)
+    copies = np.abs(copies - (rng.random(copies.shape) < 0.05))           # copies agree 95% of the time
+    return np.hstack([X, copies]), y
+
+X_te, y_te = sample_words(20_000)
+sizes = [10, 15, 20, 30, 40, 80, 160, 320, 1000, 3000]
+res = {"Naive Bayes (generative)": [], "logistic regression (discriminative)": []}
+for n in sizes:
+    errs = {k: [] for k in res}
+    for rep in range(30):
+        X_tr, y_tr = sample_words(n)
+        if len(np.unique(y_tr)) < 2: continue
+        errs["Naive Bayes (generative)"].append(1 - BernoulliNB().fit(X_tr, y_tr).score(X_te, y_te))
+        errs["logistic regression (discriminative)"].append(1 - LogisticRegression(max_iter=3000).fit(X_tr, y_tr).score(X_te, y_te))
+    for k in res: res[k].append(np.mean(errs[k]))
+for k, v in res.items(): plt.plot(sizes, v, "o-", label=k)
+plt.xscale("log"); plt.xlabel("training examples"); plt.ylabel("test error"); plt.legend(fontsize=8)
+plt.title("Generative learns fast, discriminative ends lower"); plt.show()
+for n, a, b in zip(sizes, *res.values()): print(f"n = {n:>5}: NB {a:.3f}   LR {b:.3f}   {'← NB better' if a < b else ''}")
+
+%%md
+With a handful of examples, Naive Bayes is better: each of its parameters is a simple per-feature count, so it needs few examples to estimate them (Ng & Jordan: roughly logarithmic in the number of features, versus linear for logistic regression). With more data, its wrong independence assumption caps it, and logistic regression overtakes it within a few dozen examples here. Neither is "better" in general; which one to use depends on how much data you have and how wrong the assumptions are.
+
+## 7. Prior shift: when the class balance changes
+
+Suppose a model was trained where 50% of cases were positive, but in deployment only 5% are. If $p(x\mid y)$ hasn't changed (**label shift** / prior shift), Bayes' rule says exactly how to fix the posterior, without retraining:
+$$ P_{\text{new}}(y\mid x) \propto P_{\text{old}}(y\mid x)\,\frac{P_{\text{new}}(y)}{P_{\text{old}}(y)}. $$
+If the new prior is *unknown*, it can be estimated from unlabelled deployment data with a short EM loop (Saerens et al., 2002): average the adjusted posteriors to get a new prior, re-adjust, repeat.
+
+%%code
+def adjust_posterior(p, old_prior, new_prior):
+    w1 = p * new_prior / old_prior; w0 = (1 - p) * (1 - new_prior) / (1 - old_prior)
+    return w1 / (w0 + w1)
+
+def estimate_new_prior(p, old_prior, iters=100):
+    prior = old_prior
+    for _ in range(iters):
+        prior = adjust_posterior(p, old_prior, prior).mean()
+    return prior
+
+X_tr, y_tr = sample(20_000, prior_sick=0.5)
+model = LogisticRegression().fit(X_tr, y_tr)                          # trained on balanced data
+X_dep, y_dep = sample(20_000, prior_sick=0.05)                         # deployed where 5% are sick
+p_raw = model.predict_proba(X_dep)[:, 1]
+est = estimate_new_prior(p_raw, 0.5)
+p_adj = adjust_posterior(p_raw, 0.5, est)
+from sklearn.metrics import log_loss
+print(f"mean predicted P(sick): raw {p_raw.mean():.3f}   true rate {y_dep.mean():.3f}")
+print(f"EM estimate of the new prior (no labels used): {est:.3f}")
+print(f"log-loss: raw {log_loss(y_dep, p_raw):.4f}  →  adjusted {log_loss(y_dep, p_adj):.4f}")
+print(f"error at 0.5: raw {np.mean((p_raw > 0.5) != y_dep):.4f}  →  adjusted {np.mean((p_adj > 0.5) != y_dep):.4f}")
+
+%%md
+Without any new labels, the corrected model is both better calibrated and more accurate. This only works for *prior* shift. If $p(x\mid y)$ itself changes (concept drift, notebook 22), there is no shortcut — you need new labels. Notebook 26 covers the other kinds of shift.
+
+## 8. Non-parametric pattern recognition: k-NN and the Cover–Hart bound
+
+Instead of assuming Gaussians, estimate the posterior locally: among the $k$ nearest training points, what fraction are in each class? As $n \to \infty$ and $k \to \infty$ with $k/n \to 0$, k-NN converges to the Bayes classifier.
+
+Even **1-NN** has a remarkable guarantee (Cover & Hart, 1967): as $n\to\infty$, its error is at most **twice the Bayes error** (more precisely, $R^* \le R_{1NN} \le 2R^*(1 - R^*)$ for two classes). Half of all the information about the label is in the nearest neighbour. Let's check by simulation.
+
+%%code
+from sklearn.neighbors import KNeighborsClassifier
+X_te, y_te = sample(40_000, prior_sick=0.5)
+bayes_err = error_rate(bayes_threshold(0.5), 0.5)
+print(f"Bayes error R* = {bayes_err:.4f};  Cover–Hart upper bound 2R*(1−R*) = {2 * bayes_err * (1 - bayes_err):.4f}")
+for n in [100, 1_000, 10_000, 100_000]:
+    X_tr, y_tr = sample(n, prior_sick=0.5)
+    e1 = 1 - KNeighborsClassifier(1).fit(X_tr, y_tr).score(X_te, y_te)
+    k = int(np.sqrt(n)); ek = 1 - KNeighborsClassifier(k).fit(X_tr, y_tr).score(X_te, y_te)
+    print(f"n = {n:>7}: 1-NN error {e1:.4f}   {k}-NN error {ek:.4f}")
+
+%%md
+1-NN settles around 0.22–0.23, between $R^*$ and the bound, and stays there forever. More data does not help, because it copies the noisy label of its nearest neighbour. Growing $k$ with $n$ averages that noise away and approaches the Bayes error. In high dimensions, though, "nearest" stops meaning "similar" (the curse of dimensionality, notebook 04), which is why these guarantees are asymptotic comfort, not practical advice.
+
+## Pitfalls
+- **"The model is 91% accurate" with a 9% minority class** means the model may have learned nothing. Compare to the prior and, when you can, to an estimate of the Bayes error.
+- **Thresholding at 0.5 by habit.** The right threshold comes from the priors and the costs. It changes when either changes.
+- **Using a loss matrix with uncalibrated probabilities.** The min-risk threshold $\lambda_{FP}/(\lambda_{FP}+\lambda_{FN})$ assumes the scores *are* posteriors.
+- **Assuming prior shift when it is concept drift.** The posterior-adjustment trick silently gives wrong answers if $p(x\mid y)$ changed.
+- **Treating the reject option as free.** Every rejected case costs a human's time; choose $c$ from that cost, and measure the error–reject curve, not one point.
+
+## Exercises
+
+**1.** With LOSS = [[0, 5], [1, 0]] instead of 50, derive the posterior threshold and the corresponding threshold on $x$ for prior 0.1.
+
+**2.** Add a third action "order a second test" costing 0.5 regardless of the truth. For which range of $P(\text{sick}\mid x)$ is it the best action?
+
+**3.** Show by simulation that LDA beats QDA on the two-Gaussian data of section 5 when each class has only 8 examples in 10 dimensions.
+
+%%code
+# Exercise 1
+p_t = 1 / (1 + 5)
+x_t = xs[np.argmax(posterior_sick_np(xs) > p_t)]
+print(f"Ex 1: treat if P(sick|x) > {p_t:.3f}, i.e. x > {x_t:.2f}")
+
+# Exercise 2: risks of send-home = 50 p, treat = 1 - p, test = 0.5
+p = np.linspace(0, 1, 100_001)
+best = np.argmin(np.stack([50 * p, 1 - p, np.full_like(p, 0.5)]), 0)
+rng_test = p[best == 2]
+print(f"Ex 2: second test is best for {rng_test.min():.3f} < P(sick|x) < {rng_test.max():.3f}  (exactly 0.01 to 0.5)")
+
+# Exercise 3
+d3 = 10; wins = []
+for rep in range(200):
+    Xa = rng.normal(0, 1, (8, d3)); Xb = rng.normal(0.8, 1, (8, d3))
+    Xt = np.vstack([rng.normal(0, 1, (500, d3)), rng.normal(0.8, 1, (500, d3))]); yt = np.r_[np.zeros(500), np.ones(500)]
+    Xtr = np.vstack([Xa, Xb]); ytr = np.r_[np.zeros(8), np.ones(8)]
+    e_lda = np.mean(GaussianClassifier(True, reg=1e-3).fit(Xtr, ytr).predict(Xt) != yt)
+    e_qda = np.mean(GaussianClassifier(False, reg=1e-3).fit(Xtr, ytr).predict(Xt) != yt)
+    wins.append(e_lda < e_qda)
+print(f"Ex 3: LDA beats QDA in {np.mean(wins):.0%} of 200 small-sample runs")
+
+%%md
+## Key takeaways
+- The **Bayes classifier** (largest posterior) is optimal; its error is a hard floor set by class overlap.
+- With costs, minimise **expected risk**: the threshold is $\lambda_{FP}/(\lambda_{FP}+\lambda_{FN})$ on the posterior, which also depends on the prior.
+- **Abstaining** is a legitimate action. Chow's rule and error–reject curves evaluate whether a model's confidence is useful.
+- **LDA/QDA** are Bayes' rule with Gaussian class models; the shared-covariance assumption trades bias for variance.
+- Generative models learn faster; discriminative models usually end lower.
+- Prior shift can be corrected with Bayes' rule, even without labels; other shifts can't.
+
+**Interview track:** `AI_Foundations_Notes.md` Part 1 · `ML_Interview_Notes.md` §2.4 (calibration) · next: notebook 24 (graphical models).

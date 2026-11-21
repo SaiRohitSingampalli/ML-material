@@ -1,0 +1,476 @@
+%%md
+# 27 · Classical AI I — Search, Heuristics and Games
+
+Before machine learning dominated AI, the central idea was **search**: describe a problem as states and actions, then systematically explore for a solution. Search is still everywhere: route planners, puzzle solvers, compilers, chip layout, game engines. Combined with learned evaluation functions it produced AlphaGo, and "search over reasoning steps" is a live idea in LLM research (notebook 31).
+
+**What you'll learn**
+1. Formulating a problem as **state-space search**
+2. Uninformed search: **BFS, DFS, iterative deepening, uniform-cost (Dijkstra)** — 🐍 → 🔢 → 📦 (`networkx`)
+3. Informed search: **greedy best-first** and **A\***, admissible and consistent **heuristics**, solving the 8-puzzle
+4. **Local search**: hill climbing, random restarts, **simulated annealing** (N-queens, travelling salesman)
+5. **Adversarial search**: minimax, **alpha–beta pruning**, solving tic-tac-toe
+6. **Monte Carlo tree search** (MCTS), the algorithm behind AlphaGo
+
+Prerequisites: Python basics (notebook 00). Notebook 18's value iteration is a close cousin of the search algorithms here.
+
+%%code
+import heapq, itertools, math, random, time
+from collections import deque
+import numpy as np
+import matplotlib.pyplot as plt
+import networkx as nx
+plt.rcParams["figure.figsize"] = (5.5, 3.6)
+plt.rcParams["axes.grid"] = True; plt.rcParams["grid.alpha"] = 0.3
+random.seed(0); rng = np.random.default_rng(0)
+
+%%md
+## 1. Problems as search
+
+A search problem has:
+- an **initial state**,
+- **actions** available in each state, and a **transition model** (which state each action leads to),
+- a **goal test**, and
+- a **step cost** for each action.
+
+A **solution** is a sequence of actions from the initial state to a goal; an **optimal** solution has the lowest total cost. Search algorithms build a **search tree**: the **frontier** holds states discovered but not yet expanded, and the **explored set** holds those already expanded (so we never expand the same state twice). Algorithms differ only in *which frontier state they expand next*.
+
+Our first problem is a grid maze. Each cell is a state; actions are up/down/left/right into a free cell; every step costs 1, except "mud" cells, which cost 5 to enter.
+
+%%code
+def make_maze(h=25, w=40, wall_p=0.28, mud_p=0.12, seed=3):
+    r = np.random.default_rng(seed)
+    grid = np.where(r.random((h, w)) < wall_p, 1, 0)                   # 1 = wall
+    grid[(grid == 0) & (r.random((h, w)) < mud_p)] = 2                 # 2 = mud (expensive)
+    grid[0, 0] = grid[-1, -1] = 0
+    return grid
+MAZE = make_maze(); START, GOAL = (0, 0), (MAZE.shape[0] - 1, MAZE.shape[1] - 1)
+
+def neighbours(cell, grid=MAZE):
+    r, c = cell
+    for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        nr, nc = r + dr, c + dc
+        if 0 <= nr < grid.shape[0] and 0 <= nc < grid.shape[1] and grid[nr, nc] != 1:
+            yield (nr, nc), (5 if grid[nr, nc] == 2 else 1)
+
+def path_cost(path): return sum(5 if MAZE[p] == 2 else 1 for p in path[1:])
+print(f"maze {MAZE.shape}, {np.mean(MAZE == 1):.0%} walls, {np.mean(MAZE == 2):.0%} mud")
+
+%%md
+## 2. Uninformed search
+
+| Algorithm | Frontier | Complete? | Optimal? | Memory |
+|---|---|---|---|---|
+| **Breadth-first (BFS)** | FIFO queue | yes | yes, if all steps cost the same | $O(b^d)$ — stores a whole level |
+| **Depth-first (DFS)** | LIFO stack | only on finite graphs | no | $O(bm)$ — one path |
+| **Iterative deepening (IDS)** | DFS with depth limit 0, 1, 2, … | yes | yes (equal costs) | $O(bd)$ |
+| **Uniform-cost (UCS / Dijkstra)** | priority queue on path cost $g$ | yes | **yes**, for any non-negative costs | $O(b^{1+C^*/\epsilon})$ |
+
+($b$ = branching factor, $d$ = depth of the shallowest solution, $m$ = maximum depth, $C^*$ = optimal cost.)
+
+IDS looks wasteful (it re-explores the top of the tree every time), but most nodes of a tree are at the bottom level, so the repetition costs only a constant factor while keeping DFS's tiny memory.
+
+%%code
+# 🐍 one generic best-first search; the algorithms differ only in the priority they give each node
+def best_first(start, goal, priority, nbrs=neighbours):
+    counter = itertools.count()                                         # tie-breaker so heapq never compares states
+    frontier = [(priority(0, start), next(counter), 0, start)]
+    parent, best_g, expanded = {start: None}, {start: 0}, 0
+    while frontier:
+        _, _, g, state = heapq.heappop(frontier)
+        if g > best_g[state]: continue                                  # stale entry: a cheaper route was found later
+        expanded += 1
+        if state == goal:
+            path = [state]
+            while parent[path[-1]] is not None: path.append(parent[path[-1]])
+            return path[::-1], expanded
+        for nxt, cost in nbrs(state):
+            ng = g + cost
+            if nxt not in best_g or ng < best_g[nxt]:
+                best_g[nxt] = ng; parent[nxt] = state
+                heapq.heappush(frontier, (priority(ng, nxt), next(counter), ng, nxt))
+    return None, expanded
+
+def bfs(start, goal, nbrs=neighbours):
+    frontier, parent, expanded = deque([start]), {start: None}, 0
+    while frontier:
+        s = frontier.popleft(); expanded += 1
+        if s == goal:
+            path = [s]
+            while parent[path[-1]] is not None: path.append(parent[path[-1]])
+            return path[::-1], expanded
+        for nxt, _ in nbrs(s):
+            if nxt not in parent: parent[nxt] = s; frontier.append(nxt)
+    return None, expanded
+
+def dfs(start, goal, nbrs=neighbours):
+    stack, parent, expanded, seen = [start], {start: None}, 0, set()
+    while stack:
+        s = stack.pop()
+        if s in seen: continue
+        seen.add(s); expanded += 1
+        if s == goal:
+            path = [s]
+            while parent[path[-1]] is not None: path.append(parent[path[-1]])
+            return path[::-1], expanded
+        for nxt, _ in nbrs(s):
+            if nxt not in seen: parent[nxt] = s; stack.append(nxt)
+    return None, expanded
+
+manhattan = lambda s: abs(s[0] - GOAL[0]) + abs(s[1] - GOAL[1])
+results = {
+    "BFS": bfs(START, GOAL),
+    "DFS": dfs(START, GOAL),
+    "UCS (Dijkstra)": best_first(START, GOAL, lambda g, s: g),
+    "greedy best-first": best_first(START, GOAL, lambda g, s: manhattan(s)),
+    "A* (Manhattan)": best_first(START, GOAL, lambda g, s: g + manhattan(s)),
+}
+
+# 📦 networkx Dijkstra on the same graph, to check optimality
+G = nx.DiGraph()
+for r in range(MAZE.shape[0]):
+    for c in range(MAZE.shape[1]):
+        if MAZE[r, c] != 1:
+            for nxt, cost in neighbours((r, c)): G.add_edge((r, c), nxt, weight=cost)
+nx_cost = nx.dijkstra_path_length(G, START, GOAL)
+print(f"networkx optimal cost: {nx_cost}")
+print(f"{'algorithm':>18} | {'cost':>5} | {'steps':>5} | expanded")
+for name, (path, exp) in results.items():
+    print(f"{name:>18} | {path_cost(path):>5} | {len(path) - 1:>5} | {exp:>6}" + ("   ← optimal" if path_cost(path) == nx_cost else ""))
+
+fig, axes = plt.subplots(1, 3, figsize=(15, 4))
+for ax, name in zip(axes, ["BFS", "UCS (Dijkstra)", "A* (Manhattan)"]):
+    ax.imshow(MAZE, cmap=plt.matplotlib.colors.ListedColormap(["white", "black", "tan"]))
+    p = np.array(results[name][0]); ax.plot(p[:, 1], p[:, 0], "r-", lw=2)
+    ax.set_title(f"{name}: cost {path_cost(results[name][0])}"); ax.axis("off")
+plt.tight_layout(); plt.show()
+
+%%md
+- **BFS** finds the path with the fewest *steps*, which here wades through mud and costs more.
+- **DFS** finds *a* path — a long, winding one.
+- **UCS** finds the cheapest path but expands almost every reachable cell.
+- **Greedy best-first** rushes towards the goal: few expansions, but not optimal.
+- **A\*** finds the optimal path while expanding far fewer cells than UCS.
+
+### 🔢 NumPy: BFS on a grid as a "wavefront"
+On a grid, BFS distances can be computed for every cell at once by repeatedly growing the reached region by one cell, the same operation as image dilation. Each iteration is one BFS level.
+
+%%code
+def bfs_distances_numpy(free, start):
+    dist = np.full(free.shape, -1); dist[start] = 0; frontier = np.zeros(free.shape, bool); frontier[start] = True; d = 0
+    while frontier.any():
+        d += 1
+        grown = np.zeros_like(frontier)
+        grown[1:] |= frontier[:-1]; grown[:-1] |= frontier[1:]; grown[:, 1:] |= frontier[:, :-1]; grown[:, :-1] |= frontier[:, 1:]
+        frontier = grown & free & (dist == -1); dist[frontier] = d
+    return dist
+dist = bfs_distances_numpy(MAZE != 1, START)
+print(f"NumPy wavefront BFS: goal is {dist[GOAL]} steps away (pure-Python BFS: {len(results['BFS'][0]) - 1})")
+print(f"networkx unweighted shortest path: {nx.shortest_path_length(G, START, GOAL)} steps")
+
+%%md
+## 3. A* and heuristics
+
+A\* expands the frontier node with the smallest
+$$ f(n) = g(n) + h(n), $$
+where $g(n)$ is the cost so far and $h(n)$ is a **heuristic** estimate of the remaining cost to the goal.
+
+- $h$ is **admissible** if it never *overestimates* the true remaining cost. Then A\* (tree search) is **optimal**.
+- $h$ is **consistent** if $h(n) \le c(n, n') + h(n')$ for every step (a triangle inequality). Consistent ⇒ admissible, and with a consistent $h$, A\* never needs to re-expand a state, and it expands nodes in order of increasing $f$.
+- With $h = 0$, A\* is UCS. The closer an admissible $h$ is to the true cost, the fewer nodes A\* expands.
+- **Weighted A\***, $f = g + w\,h$ with $w > 1$, gives up optimality (cost at most $w \times$ optimal) for speed.
+
+Manhattan distance is admissible in the maze because every step moves one cell and costs at least 1.
+
+### The 8-puzzle
+Slide tiles into the blank to reach the ordered board. There are 9!/2 = 181,440 reachable states. Two admissible heuristics:
+- $h_1$ = number of **misplaced tiles** (each must move at least once),
+- $h_2$ = sum of each tile's **Manhattan distance** to its goal square (each must move at least that far).
+
+$h_2 \ge h_1$ for every state: $h_2$ **dominates** $h_1$, so it can only expand fewer nodes.
+
+%%code
+GOAL8 = (1, 2, 3, 4, 5, 6, 7, 8, 0)
+def puzzle_neighbours(s):
+    i = s.index(0); r, c = divmod(i, 3)
+    for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        nr, nc = r + dr, c + dc
+        if 0 <= nr < 3 and 0 <= nc < 3:
+            j = nr * 3 + nc; t = list(s); t[i], t[j] = t[j], t[i]; yield tuple(t), 1
+
+def h_misplaced(s): return sum(1 for i, v in enumerate(s) if v and v != GOAL8[i])
+def h_manhattan(s): return sum(abs(i // 3 - (v - 1) // 3) + abs(i % 3 - (v - 1) % 3) for i, v in enumerate(s) if v)
+
+def scramble(n_moves, seed):
+    r = random.Random(seed); s = GOAL8
+    for _ in range(n_moves): s = r.choice([t for t, _ in puzzle_neighbours(s)])
+    return s
+
+print(f"{'scramble':>8} | {'optimal':>7} | {'UCS':>7} | {'A* h1':>7} | {'A* h2':>7} | {'wA* (w=2) h2':>13}")
+for n_moves, seed in [(10, 1), (20, 2), (40, 3), (80, 4)]:
+    s0 = scramble(n_moves, seed); row = []
+    for pr in [lambda g, s: g, lambda g, s: g + h_misplaced(s), lambda g, s: g + h_manhattan(s), lambda g, s: g + 2 * h_manhattan(s)]:
+        path, exp = best_first(s0, GOAL8, pr, puzzle_neighbours); row.append((len(path) - 1, exp))
+    print(f"{n_moves:>8} | {row[0][0]:>7} | {row[0][1]:>7,} | {row[1][1]:>7,} | {row[2][1]:>7,} | {row[3][1]:>6,} (len {row[3][0]})")
+
+%%md
+For a 20-move solution, uniform-cost search expands over 40,000 states; A\* with Manhattan distance expands a few hundred. Weighted A\* is faster still, sometimes at the price of a longer solution. A good heuristic is worth orders of magnitude.
+
+**Where do heuristics come from?** Usually from a **relaxed problem**: Manhattan distance is the exact cost if tiles could slide *through* each other. **Pattern databases** precompute exact costs for a subset of tiles. And heuristics can be **learned**: a neural network trained to predict cost-to-go, as in AlphaGo's value network or in learned planners. A learned heuristic usually isn't admissible, so optimality is lost, but it can be far more informative.
+
+## 4. Local search: when only the final state matters
+
+For many problems the *path* is irrelevant and only the final configuration counts: scheduling, layout, the N-queens puzzle. **Local search** keeps a single current state and moves to a neighbouring state, using almost no memory.
+
+- **Hill climbing**: move to the best neighbour; stop when no neighbour is better. Gets stuck in **local optima** and on **plateaus**.
+- **Random restarts**: run hill climbing from many random starts and keep the best. Surprisingly effective.
+- **Simulated annealing**: sometimes accept a *worse* move, with probability $e^{-\Delta/T}$, and slowly lower the "temperature" $T$. Early on it explores; late it behaves like hill climbing.
+
+Gradient descent (notebook 01) is local search in a continuous space; genetic algorithms and beam search are population-based relatives.
+
+%%code
+def queens_conflicts(cols):                                            # cols[r] = column of the queen in row r
+    n = len(cols)
+    return sum(1 for a in range(n) for b in range(a + 1, n) if cols[a] == cols[b] or abs(cols[a] - cols[b]) == b - a)
+
+def hill_climb(n, r, max_steps=1000):
+    cols = [r.randrange(n) for _ in range(n)]; cur = queens_conflicts(cols)
+    for step in range(max_steps):
+        if cur == 0: return cols, 0, step
+        best = (cur, None)
+        for row in range(n):
+            orig = cols[row]
+            for c in range(n):
+                if c == orig: continue
+                cols[row] = c; v = queens_conflicts(cols)
+                if v < best[0]: best = (v, (row, c))
+            cols[row] = orig
+        if best[1] is None: return cols, cur, step                     # local optimum
+        cols[best[1][0]] = best[1][1]; cur = best[0]
+    return cols, cur, max_steps
+
+def simulated_annealing(n, r, T0=2.0, cooling=0.995, max_steps=20_000):
+    cols = [r.randrange(n) for _ in range(n)]; cur = queens_conflicts(cols); T = T0
+    for step in range(max_steps):
+        if cur == 0: return cols, 0, step
+        row, c = r.randrange(n), r.randrange(n); old = cols[row]; cols[row] = c
+        new = queens_conflicts(cols); delta = new - cur
+        if delta <= 0 or r.random() < math.exp(-delta / T): cur = new
+        else: cols[row] = old
+        T = max(T * cooling, 0.05)
+    return cols, cur, max_steps
+
+N = 12; r = random.Random(0); trials = 100
+hc = [hill_climb(N, r) for _ in range(trials)]; sa = [simulated_annealing(N, r) for _ in range(trials)]
+print(f"{N}-queens, {trials} random starts each:")
+print(f"  hill climbing:       solved {sum(c == 0 for _, c, _ in hc)}/{trials}  (the rest stuck at local optima, avg {np.mean([c for _, c, _ in hc if c]):.1f} conflicts)")
+print(f"  random restarts:     expected restarts to solve ≈ {trials / max(1, sum(c == 0 for _, c, _ in hc)):.1f}")
+print(f"  simulated annealing: solved {sum(c == 0 for _, c, _ in sa)}/{trials}")
+sol = next(cols for cols, c, _ in sa if c == 0)
+board = np.zeros((N, N)); board[np.arange(N), sol] = 1
+plt.figure(figsize=(3.2, 3.2)); plt.imshow((np.indices((N, N)).sum(0) % 2) * 0.15, cmap="Greys", vmin=0, vmax=1)
+plt.scatter(sol, np.arange(N), s=120, c="crimson", marker="*"); plt.title(f"{N}-queens solution"); plt.axis("off"); plt.show()
+
+%%md
+### Travelling salesman with 2-opt and annealing
+The travelling salesman problem (shortest tour through all cities) is NP-hard, but local search finds very good tours quickly. A **2-opt** move reverses a segment of the tour, which removes two edges and reconnects the pieces; it is the move that untangles crossing edges.
+
+%%code
+cities = rng.random((60, 2))
+D = np.linalg.norm(cities[:, None] - cities[None], axis=-1)
+tour_len = lambda t: D[t, np.roll(t, -1)].sum()
+
+def two_opt_anneal(T0, steps=60_000, seed=0):
+    r = np.random.default_rng(seed); t = r.permutation(len(cities)); cur = tour_len(t); T = T0; best = (cur, t.copy())
+    for s in range(steps):
+        i, j = sorted(r.choice(len(t), 2, replace=False))
+        if j - i < 2: continue
+        a, b, c, d = t[i - 1], t[i], t[j - 1], t[j % len(t)]
+        delta = D[a, c] + D[b, d] - D[a, b] - D[c, d]                  # change from reversing t[i:j]
+        if delta < 0 or (T > 0 and r.random() < math.exp(-delta / T)):
+            t[i:j] = t[i:j][::-1]; cur += delta
+            if cur < best[0]: best = (cur, t.copy())
+        T *= 0.9999
+    return best
+
+greedy_hc = two_opt_anneal(T0=0.0)
+annealed = two_opt_anneal(T0=0.3)
+print(f"random tour length {tour_len(rng.permutation(60)):.2f} | 2-opt hill climbing {greedy_hc[0]:.3f} | 2-opt + annealing {annealed[0]:.3f}")
+fig, axes = plt.subplots(1, 2, figsize=(9, 4))
+for ax, (L, t), name in [(axes[0], greedy_hc, "2-opt hill climbing"), (axes[1], annealed, "2-opt + simulated annealing")]:
+    loop = np.r_[t, t[:1]]; ax.plot(*cities[loop].T, "-o", ms=3); ax.set_title(f"{name}: {L:.3f}"); ax.set_aspect("equal")
+plt.tight_layout(); plt.show()
+
+%%md
+## 5. Adversarial search: minimax and alpha–beta
+
+In a two-player, zero-sum game with perfect information, one player (MAX) tries to maximise the final score and the other (MIN) to minimise it. The **minimax value** of a position is the score reached if both play perfectly:
+$$ \text{minimax}(s) = \begin{cases} \text{utility}(s) & \text{if } s \text{ is terminal} \\ \max_a \text{minimax}(\text{result}(s,a)) & \text{MAX to move} \\ \min_a \text{minimax}(\text{result}(s,a)) & \text{MIN to move.}\end{cases} $$
+
+**Alpha–beta pruning** computes the *same* value while skipping branches that can't affect the decision. It tracks $\alpha$ (the best value MAX can already guarantee) and $\beta$ (the best MIN can guarantee). As soon as a position is shown to be worse for the mover's opponent than an alternative they already have ($\alpha \ge \beta$), its remaining children are skipped. With perfect move ordering it searches $O(b^{d/2})$ nodes instead of $O(b^d)$ — effectively doubling the search depth.
+
+Tic-tac-toe is small enough to solve completely.
+
+%%code
+LINES = [(0, 1, 2), (3, 4, 5), (6, 7, 8), (0, 3, 6), (1, 4, 7), (2, 5, 8), (0, 4, 8), (2, 4, 6)]
+def winner(b):
+    for i, j, k in LINES:
+        if b[i] != "." and b[i] == b[j] == b[k]: return b[i]
+    return None
+def moves(b): return [i for i, v in enumerate(b) if v == "."]
+def play(b, i, p): return b[:i] + p + b[i + 1:]
+
+def minimax(b, player, stats):
+    stats["nodes"] += 1; w = winner(b)
+    if w: return 1 if w == "X" else -1
+    if not moves(b): return 0
+    vals = [minimax(play(b, i, player), "O" if player == "X" else "X", stats) for i in moves(b)]
+    return max(vals) if player == "X" else min(vals)
+
+def alphabeta(b, player, alpha, beta, stats, order=None):
+    stats["nodes"] += 1; w = winner(b)
+    if w: return 1 if w == "X" else -1
+    ms = moves(b)
+    if not ms: return 0
+    if order: ms = sorted(ms, key=order)
+    if player == "X":
+        v = -2
+        for i in ms:
+            v = max(v, alphabeta(play(b, i, "X"), "O", alpha, beta, stats, order)); alpha = max(alpha, v)
+            if alpha >= beta: break                                    # MIN would never let us get here
+        return v
+    v = 2
+    for i in ms:
+        v = min(v, alphabeta(play(b, i, "O"), "X", alpha, beta, stats, order)); beta = min(beta, v)
+        if alpha >= beta: break
+    return v
+
+empty = "." * 9
+s1, s2, s3 = {"nodes": 0}, {"nodes": 0}, {"nodes": 0}
+v1 = minimax(empty, "X", s1); v2 = alphabeta(empty, "X", -2, 2, s2)
+centre_first = lambda i: [4, 0, 2, 6, 8, 1, 3, 5, 7].index(i)          # try centre, then corners: good moves first
+v3 = alphabeta(empty, "X", -2, 2, s3, order=centre_first)
+print(f"value of the empty board: minimax {v1}, alpha–beta {v2}, alpha–beta + move ordering {v3}   (0 = draw with perfect play)")
+print(f"nodes searched: minimax {s1['nodes']:,} | alpha–beta {s2['nodes']:,} | alpha–beta + ordering {s3['nodes']:,}")
+
+%%md
+Perfect play is a draw, and alpha–beta finds that while visiting a small fraction of the tree. Good move ordering prunes even more. Chess engines add **depth limits** with an **evaluation function** (a heuristic score for non-terminal positions — classically hand-written, now usually a neural network), **transposition tables** (memoising positions reached by different move orders), and iterative deepening.
+
+## 6. Monte Carlo tree search
+
+Some games are too big and too hard to evaluate for minimax: Go has a branching factor around 250 and no good hand-written evaluation function. **MCTS** replaces the evaluation function with **random playouts** and grows the tree selectively. Each iteration has four steps:
+1. **Selection**: walk down the tree choosing children by the **UCT** rule — the bandit formula from notebook 18:
+$$ \text{UCT}(child) = \frac{W}{N} + c\sqrt{\frac{\ln N_{\text{parent}}}{N}} $$
+   (exploit the win rate, explore rarely-visited children).
+2. **Expansion**: add one new child.
+3. **Simulation**: play random moves to the end of the game.
+4. **Backpropagation**: update win counts along the path.
+
+AlphaGo and AlphaZero replace the random playout with a learned **value network** and bias the selection with a learned **policy network** — search plus learning.
+
+%%code
+class Node:
+    __slots__ = ("board", "player", "parent", "move", "children", "untried", "N", "W")
+    def __init__(self, board, player, parent=None, move=None):
+        self.board, self.player, self.parent, self.move = board, player, parent, move
+        self.children, self.untried = [], ([] if winner(board) else moves(board)); self.N = self.W = 0
+
+def mcts(board, player, iterations, r, c=1.4):
+    root = Node(board, player)
+    for _ in range(iterations):
+        node = root
+        while not node.untried and node.children:                                   # 1. selection
+            node = max(node.children, key=lambda ch: ch.W / ch.N + c * math.sqrt(math.log(node.N) / ch.N))
+        if node.untried:                                                            # 2. expansion
+            m = node.untried.pop(r.randrange(len(node.untried)))
+            child = Node(play(node.board, m, node.player), "O" if node.player == "X" else "X", node, m)
+            node.children.append(child); node = child
+        b, p = node.board, node.player                                              # 3. random playout
+        while not winner(b) and moves(b):
+            b = play(b, r.choice(moves(b)), p); p = "O" if p == "X" else "X"
+        w = winner(b)
+        while node:                                                                 # 4. backpropagate
+            node.N += 1
+            mover = "O" if node.player == "X" else "X"                              # the player who made the move into this node
+            node.W += 1 if w == mover else (0.5 if w is None else 0)
+            node = node.parent
+    return max(root.children, key=lambda ch: ch.N).move
+
+def perfect_move(b, p):
+    best = None
+    for i in moves(b):
+        v = alphabeta(play(b, i, p), "O" if p == "X" else "X", -2, 2, {"nodes": 0})
+        if best is None or (v > best[0] if p == "X" else v < best[0]): best = (v, i)
+    return best[1]
+
+def match(agent_x, agent_o, n, r):
+    res = {"X": 0, "O": 0, "draw": 0}
+    for _ in range(n):
+        b, p = empty, "X"
+        while not winner(b) and moves(b):
+            b = play(b, (agent_x if p == "X" else agent_o)(b, p), p); p = "O" if p == "X" else "X"
+        res[winner(b) or "draw"] += 1
+    return res
+
+r = random.Random(1)
+random_agent = lambda b, p: r.choice(moves(b))
+for iters in [10, 50, 300]:
+    mcts_agent = lambda b, p, it=iters: mcts(b, p, it, r)
+    vs_random = match(mcts_agent, random_agent, 50, r)
+    vs_perfect = match(mcts_agent, perfect_move, 20, r)
+    print(f"MCTS with {iters:>3} playouts/move as X — vs random: {vs_random} | vs perfect O: {vs_perfect}")
+
+%%md
+With a few hundred playouts per move, MCTS — which knows only the rules — never loses to a perfect opponent. Its strength grows smoothly with the compute budget, a property ("more search, better answers") that recurs in LLM inference-time scaling (notebook 31).
+
+## Pitfalls
+- **Forgetting the explored set.** Tree search on a graph with cycles revisits states forever.
+- **Inadmissible heuristics with A\*** silently lose optimality. Weighted A\* does this deliberately; make sure it's deliberate.
+- **BFS for weighted problems.** It minimises the number of steps, not the cost.
+- **Comparing algorithms by run time alone.** Count expanded nodes too; run time depends on implementation details.
+- **Local search without restarts.** A single hill-climbing run usually ends at a local optimum.
+- **Evaluation functions at fixed depth** suffer from the *horizon effect*: a disaster just beyond the depth limit is invisible. Quiescence search extends unstable positions.
+
+## Exercises
+
+**1.** Is $h(s) = 2 \times$ Manhattan distance admissible for the maze? Run A\* with it and compare the cost with the optimum.
+
+**2.** Implement iterative deepening search for the 8-puzzle and check that it finds the same solution length as BFS on the 20-move scramble.
+
+**3.** Count how many of the 9 opening moves in tic-tac-toe lead to a draw with perfect play (and none to a forced win).
+
+%%code
+# Exercise 1
+p1, e1 = best_first(START, GOAL, lambda g, s: g + 2 * manhattan(s))
+print(f"Ex 1: A* with 2×Manhattan → cost {path_cost(p1)} (optimum {nx_cost}), expanded {e1}. "
+      f"Not admissible: one step from the goal the true cost is 1 but h = 2, so optimality is lost.")
+
+# Exercise 2
+def ids(start, goal, nbrs, max_depth=40):
+    def dls(state, depth, path):
+        if state == goal: return path
+        if depth == 0: return None
+        for nxt, _ in nbrs(state):
+            if nxt not in path:
+                found = dls(nxt, depth - 1, path + [nxt])
+                if found: return found
+        return None
+    for limit in range(max_depth + 1):
+        res = dls(start, limit, [start])
+        if res: return res, limit
+s20 = scramble(20, 2)
+p_ids, depth = ids(s20, GOAL8, puzzle_neighbours)
+print(f"Ex 2: IDS solution length {len(p_ids) - 1}, BFS solution length {len(bfs(s20, GOAL8, puzzle_neighbours)[0]) - 1}")
+
+# Exercise 3
+vals = [alphabeta(play(empty, i, "X"), "O", -2, 2, {"nodes": 0}) for i in range(9)]
+print(f"Ex 3: values of the 9 opening moves: {vals} → {vals.count(0)} draws, {vals.count(1)} forced wins")
+
+%%md
+## Key takeaways
+- A search algorithm is defined by **which frontier node it expands next**: FIFO (BFS), LIFO (DFS), cost $g$ (UCS), heuristic $h$ (greedy), $g + h$ (A\*).
+- **A\*** with an admissible heuristic is optimal; better heuristics expand exponentially fewer nodes. Heuristics come from **relaxed problems** or from **learning**.
+- **Local search** (hill climbing, restarts, simulated annealing) handles huge spaces when only the final state matters.
+- **Minimax + alpha–beta** solves deterministic two-player games; **MCTS** replaces the evaluation function with playouts and scales with compute.
+- AlphaZero = MCTS + learned policy and value networks.
+
+**Interview track:** `AI_Foundations_Notes.md` Part 5 · `RL_Interview_Notes.md` (planning, MCTS) · next: notebook 28 (constraints, logic and planning).

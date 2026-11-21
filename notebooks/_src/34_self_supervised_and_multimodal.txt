@@ -1,0 +1,435 @@
+%%md
+# 34 · Self-Supervised and Multimodal Learning
+
+Labels are expensive; raw data is cheap. **Self-supervised learning** (SSL) invents a training signal from the data itself — "predict the hidden part", "recognise two views of the same thing" — and learns representations that later need only a few labels. The same idea, applied across **two modalities** (images and their captions), produced CLIP, which in turn underlies today's vision–language models and text-to-image systems.
+
+**What you'll learn**
+1. Why representation quality is measured with a **linear probe** and few labels
+2. **Contrastive learning** (SimCLR): augmentations, the **InfoNCE** loss — 🐍 → 🔢 → 📦
+3. **Representation collapse**, and how negatives or stop-gradients prevent it
+4. **Masked autoencoding** (MAE-style): learning by filling in the blanks
+5. **CLIP**: contrastive image–text training, **zero-shot classification**, prompt ensembling, retrieval
+6. A tiny **vision–language model** (LLaVA-style): an image encoder projected into a language model that writes captions
+7. Evaluating multimodal models: retrieval recall, zero-shot accuracy, caption accuracy and **hallucination**
+
+All on 8×8 digits with synthetic captions so it trains on a CPU in minutes.
+
+Prerequisites: notebooks 07 (neural networks), 15 (CNNs), 16–17 (transformers), 26 (few labels).
+
+%%code
+import math, random, time
+import numpy as np
+import matplotlib.pyplot as plt
+import torch
+from torch import nn
+import torch.nn.functional as F
+from sklearn.datasets import load_digits
+from sklearn.linear_model import LogisticRegression
+import warnings; warnings.filterwarnings("ignore", message=".*nested tensors.*")
+plt.rcParams["figure.figsize"] = (5.5, 3.6)
+plt.rcParams["axes.grid"] = True; plt.rcParams["grid.alpha"] = 0.3
+torch.set_num_threads(2); torch.manual_seed(0); random.seed(0); rng = np.random.default_rng(0)
+
+digits = load_digits()
+X = torch.tensor(digits.data / 16.0, dtype=torch.float32).view(-1, 1, 8, 8); Y = torch.tensor(digits.target)
+perm = torch.randperm(len(X)); tr, te = perm[:1300], perm[1300:]
+X_tr, Y_tr, X_te, Y_te = X[tr], Y[tr], X[te], Y[te]
+print(f"{len(X_tr)} unlabelled training images (we pretend), {len(X_te)} test images")
+
+%%md
+## 1. How to judge a representation
+
+An encoder $f$ maps an image to a vector $z = f(x)$. A good representation makes the things we care about **easy to read off**. The standard test is a **linear probe**: freeze the encoder, and train only a logistic regression on top using a *small* labelled set. If a linear model on $z$ classifies well with few labels, the encoder did the hard work.
+
+Baselines to beat: a linear probe on **raw pixels**, and on a **randomly initialised** encoder (random features are surprisingly decent).
+
+%%code
+class Encoder(nn.Module):
+    def __init__(self, d_out=64):
+        super().__init__()
+        self.conv = nn.Sequential(nn.Conv2d(1, 32, 3, padding=1), nn.ReLU(), nn.Conv2d(32, 64, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
+                                  nn.Conv2d(64, 64, 3, padding=1), nn.ReLU(), nn.AdaptiveAvgPool2d(2), nn.Flatten())
+        self.fc = nn.Linear(256, d_out)
+    def forward(self, x): return self.fc(self.conv(x))
+
+@torch.no_grad()
+def embed(enc, x): enc.eval(); z = enc(x); enc.train(); return z.numpy()
+
+def linear_probe(feat_tr, feat_te, n_labels_per_class=(1, 5, 20), seeds=5):
+    out = {}
+    for k in n_labels_per_class:
+        accs = []
+        for s in range(seeds):
+            r = np.random.default_rng(s); idx = np.concatenate([r.choice(np.where(Y_tr.numpy() == c)[0], k, replace=False) for c in range(10)])
+            clf = LogisticRegression(C=1.0, max_iter=3000).fit(feat_tr[idx], Y_tr.numpy()[idx]); accs.append(clf.score(feat_te, Y_te.numpy()))
+        out[k] = np.mean(accs)
+    return out
+
+def probe_report(name, enc=None, feats=None):
+    ftr, fte = feats if feats is not None else (embed(enc, X_tr), embed(enc, X_te))
+    mu, sd = ftr.mean(0), ftr.std(0) + 1e-6; res = linear_probe((ftr - mu) / sd, (fte - mu) / sd)
+    print(f"{name:>34}: linear-probe accuracy with 1 / 5 / 20 labels per class = " + " / ".join(f"{v:.3f}" for v in res.values()))
+    return res
+
+results = {}
+results["raw pixels"] = probe_report("raw pixels", feats=(X_tr.view(len(X_tr), -1).numpy(), X_te.view(len(X_te), -1).numpy()))
+torch.manual_seed(0); results["random encoder"] = probe_report("random (untrained) encoder", Encoder())
+
+%%md
+## 2. Contrastive learning (SimCLR)
+
+**Idea:** make two randomly **augmented views** of the same image, and train the encoder so their embeddings are close, while embeddings of *different* images are far apart. The augmentations define what the representation should ignore (small shifts, thickness changes, noise) — this is where domain knowledge goes in.
+
+**The InfoNCE loss.** In a batch of $N$ images we get $2N$ views. For view $i$ with positive partner $j$, using cosine similarity $\text{sim}$ and a **temperature** $\tau$:
+$$ \ell_i = -\log\frac{\exp(\text{sim}(z_i, z_j)/\tau)}{\sum_{k\ne i}\exp(\text{sim}(z_i, z_k)/\tau)}. $$
+It is a softmax classification problem: "which of the other $2N-1$ views is my partner?" The other views act as **negatives**. SimCLR computes the loss on a small **projection head** $g(f(x))$ and keeps $f(x)$ as the representation.
+
+%%code
+def augment(x):
+    """Random shift (±1 pixel), random stroke-intensity change, and pixel noise."""
+    B = len(x); out = torch.zeros_like(x)
+    pad = F.pad(x, (1, 1, 1, 1))
+    dx, dy = torch.randint(0, 3, (B,)), torch.randint(0, 3, (B,))
+    for i in range(B): out[i] = pad[i, :, dy[i]:dy[i] + 8, dx[i]:dx[i] + 8]
+    gamma = torch.empty(B, 1, 1, 1).uniform_(0.6, 1.6); out = out.clamp(0, 1) ** gamma
+    out = out + 0.1 * torch.randn_like(out)
+    drop = (torch.rand(B, 1, 8, 8) < 0.1).float(); return out * (1 - drop)
+
+fig, axes = plt.subplots(2, 8, figsize=(9, 2.4))
+for j in range(8):
+    axes[0, j].imshow(X_tr[j, 0], cmap="gray_r"); axes[1, j].imshow(augment(X_tr[j:j + 1])[0, 0], cmap="gray_r")
+for a in axes.ravel(): a.axis("off")
+plt.suptitle("originals (top) and one random augmented view (bottom)", fontsize=9); plt.tight_layout(); plt.show()
+
+# 🐍 InfoNCE for one anchor, by hand
+def info_nce_one(sim_row, pos, i, tau):
+    logits = [s / tau for k, s in enumerate(sim_row) if k != i]
+    pos_logit = sim_row[pos] / tau
+    return -(pos_logit - math.log(sum(math.exp(l) for l in logits)))
+print("anchor with similarities [self, partner, other, other] = [1.0, 0.9, 0.1, -0.2]:",
+      f"loss {info_nce_one([1.0, 0.9, 0.1, -0.2], pos=1, i=0, tau=0.5):.3f}")
+print("same, but the partner is no closer than the others [1.0, 0.1, 0.1, 0.1]:", f"loss {info_nce_one([1.0, 0.1, 0.1, 0.1], pos=1, i=0, tau=0.5):.3f}")
+
+# 🔢 NumPy InfoNCE for a whole batch (views 0..N−1 pair with N..2N−1)
+def info_nce_numpy(z, tau=0.5):
+    z = z / np.linalg.norm(z, axis=1, keepdims=True); S = z @ z.T / tau; n2 = len(z); N = n2 // 2
+    np.fill_diagonal(S, -np.inf); pos = np.r_[np.arange(N, n2), np.arange(N)]
+    logsumexp = np.log(np.exp(S - S.max(1, keepdims=True)).sum(1)) + S.max(1)
+    return np.mean(logsumexp - S[np.arange(n2), pos])
+
+# 📦 the same in PyTorch (as cross-entropy) — used for training
+def info_nce(z, tau=0.5):
+    z = F.normalize(z, dim=1); S = z @ z.T / tau; n2 = len(z); N = n2 // 2
+    S = S.masked_fill(torch.eye(n2, dtype=torch.bool), float("-inf"))
+    target = torch.cat([torch.arange(N, n2), torch.arange(N)])
+    return F.cross_entropy(S, target)
+zz = torch.randn(8, 16)
+print(f"batch InfoNCE: NumPy {info_nce_numpy(zz.numpy()):.5f}  PyTorch {info_nce(zz).item():.5f}")
+
+def train_simclr(epochs=60, batch=256, tau=0.5, seed=0, loss_kind="infonce"):
+    torch.manual_seed(seed); enc = Encoder(); head = nn.Sequential(nn.Linear(64, 128), nn.ReLU(), nn.Linear(128, 32))
+    opt = torch.optim.Adam(list(enc.parameters()) + list(head.parameters()), 1e-3); hist = []
+    for ep in range(epochs):
+        for s in range(0, len(X_tr), batch):
+            xb = X_tr[torch.randperm(len(X_tr))[:batch]]
+            z = head(enc(torch.cat([augment(xb), augment(xb)])))
+            if loss_kind == "infonce": loss = info_nce(z, tau)
+            else:                                                              # positives only: pull views together, no negatives
+                a, b = F.normalize(z, dim=1).chunk(2); loss = -(a * b).sum(1).mean()
+            opt.zero_grad(); loss.backward(); opt.step()
+        hist.append(loss.item())
+    return enc, head, hist
+
+t0 = time.time(); simclr_enc, simclr_head, hist = train_simclr()
+print(f"SimCLR trained in {time.time() - t0:.0f} s (no labels used); final loss {hist[-1]:.3f}")
+results["SimCLR"] = probe_report("SimCLR encoder (frozen)", simclr_enc)
+
+%%md
+With **one label per class**, a linear probe on the self-supervised encoder beats raw pixels and random features by a wide margin: the encoder already groups digits by identity, because that is what survives the augmentations.
+
+## 3. Representation collapse
+
+Why are the negatives needed? Remove them and the loss "make the two views similar" has a trivial solution: **map every image to the same vector**. The loss is then perfect and the representation is useless. This is **collapse**.
+
+%%code
+torch.manual_seed(0); col_enc, col_head, col_hist = train_simclr(epochs=30, loss_kind="positives_only")
+with torch.no_grad():
+    z_col = F.normalize(col_head(col_enc(X_te)), dim=1); z_ok = F.normalize(simclr_head(simclr_enc(X_te)), dim=1)
+print(f"positives-only loss: {col_hist[-1]:.4f} (−1 is 'perfect')")
+print(f"spread of projections across images (mean per-dimension std): positives-only {z_col.std(0).mean():.4f} vs InfoNCE {z_ok.std(0).mean():.4f}")
+results["positives only (collapsed)"] = probe_report("positives-only encoder", col_enc)
+
+%%md
+The projections have (nearly) zero spread: every image maps to the same point, exactly as predicted. (The encoder *below* the head can keep a little residual information, which is why its probe isn't at chance.) Methods that avoid negatives prevent collapse in other ways: **BYOL** and **SimSiam** use an asymmetric predictor plus a **stop-gradient** on one branch; **VICReg** and **Barlow Twins** add terms that keep the variance of each dimension up and decorrelate dimensions; **DINO** uses centring and sharpening of a teacher's outputs. DINOv2 and similar models are among the strongest general-purpose image encoders today.
+
+## 4. Masked autoencoding
+
+A different pretext task: **hide** part of the input and train the model to reconstruct it. BERT does this with words (notebook 17); **MAE** (He et al., 2021) does it with image patches, masking a large fraction (75%) so the task can't be solved by interpolating neighbours. Here: mask half of the 2×2 patches and reconstruct the pixels, with the loss only on masked pixels.
+
+%%code
+class MAE(nn.Module):
+    def __init__(self):
+        super().__init__(); self.enc = Encoder(); self.dec = nn.Sequential(nn.Linear(64, 256), nn.ReLU(), nn.Linear(256, 64))
+    def forward(self, x): return self.dec(self.enc(x)).view(-1, 1, 8, 8)
+
+def random_patch_mask(B, ratio=0.5):
+    m = (torch.rand(B, 1, 4, 4) < ratio).float()
+    return m.repeat_interleave(2, 2).repeat_interleave(2, 3)                 # 1 = hidden
+
+torch.manual_seed(0); mae = MAE(); opt = torch.optim.Adam(mae.parameters(), 1e-3); t0 = time.time()
+for ep in range(60):
+    for s in range(0, len(X_tr), 256):
+        xb = X_tr[torch.randperm(len(X_tr))[:256]]; m = random_patch_mask(len(xb))
+        rec = mae(xb * (1 - m)); loss = (((rec - xb) ** 2) * m).sum() / m.sum()
+        opt.zero_grad(); loss.backward(); opt.step()
+print(f"MAE trained in {time.time() - t0:.0f} s; masked-pixel MSE {loss.item():.4f}")
+results["MAE"] = probe_report("masked-autoencoder encoder (frozen)", mae.enc)
+
+with torch.no_grad():
+    m = random_patch_mask(8); rec = mae(X_te[:8] * (1 - m))
+fig, axes = plt.subplots(3, 8, figsize=(9, 3.4))
+for j in range(8):
+    for r_, im in enumerate([X_te[j, 0], (X_te[j] * (1 - m[j]))[0] - m[j, 0] * 0.3, rec[j, 0]]): axes[r_, j].imshow(im, cmap="gray_r", vmin=-0.3, vmax=1)
+for a in axes.ravel(): a.axis("off")
+plt.suptitle("original / masked input (grey = hidden) / reconstruction", fontsize=9); plt.tight_layout(); plt.show()
+
+%%md
+The reconstructions are plausible, but on this tiny dataset the MAE encoder's *linear* probe is no better than raw pixels — far behind contrastive learning. That is consistent with the literature, in exaggerated form: MAE features are excellent after **fine-tuning** but weaker for linear probing than contrastive or DINO-style features, because reconstruction keeps low-level detail that a linear classifier doesn't need.
+
+%%code
+names = list(results); ks = [1, 5, 20]
+for i, k in enumerate(ks): plt.bar(np.arange(len(names)) + i * 0.27, [results[n][k] for n in names], 0.27, label=f"{k} labels/class")
+plt.xticks(np.arange(len(names)) + 0.27, names, rotation=20, fontsize=8); plt.ylabel("linear-probe accuracy"); plt.legend(fontsize=8)
+plt.title("Label efficiency of different representations"); plt.tight_layout(); plt.show()
+
+%%md
+## 5. CLIP: learning from images and text together
+
+**CLIP** (Radford et al., 2021) trains an image encoder and a text encoder so that an image and *its own caption* have similar embeddings, and mismatched pairs don't. It is InfoNCE again, but across modalities: in a batch of $N$ (image, caption) pairs, the $N\times N$ similarity matrix should be large on the diagonal. The loss is the average of image→text and text→image cross-entropies.
+
+Because the text side can describe *anything*, the trained model can classify into categories it was never explicitly trained on (**zero-shot**): embed one caption per class ("a photo of a dog", "a photo of a cat"…) and pick the closest.
+
+Our captions are synthetic but varied: different phrasings, plus an attribute (**thick/thin** stroke, computed from the image's ink) that the labels don't contain.
+
+%%code
+WORDS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]
+TEMPLATES = ["a handwritten {w}", "the digit {w}", "a {t} {w}", "number {w} written by hand", "a scan of a {t} {w}", "{w}"]
+ink = X.view(len(X), -1).sum(1); thick_thr = ink.median()
+def caption(i, r):
+    t = "thick" if ink[i] > thick_thr else "thin"; return r.choice(TEMPLATES).format(w=WORDS[Y[i]], t=t)
+r_cap = random.Random(0)
+vocab = sorted({w for tpl in TEMPLATES for w in tpl.replace("{w}", "").replace("{t}", "").split()} | set(WORDS) | {"thick", "thin", "photo", "of"})
+wtoi = {w: i + 1 for i, w in enumerate(vocab)}                                 # 0 = padding
+def tokenize(texts, L=8):
+    out = torch.zeros(len(texts), L, dtype=torch.long)
+    for i, t in enumerate(texts):
+        ids = [wtoi[w] for w in t.split() if w in wtoi][:L]; out[i, :len(ids)] = torch.tensor(ids)
+    return out
+print("example captions:", [caption(int(i), r_cap) for i in tr[:4]])
+
+class TextEncoder(nn.Module):
+    """Word embeddings + a small transformer, mean-pooled over non-padding tokens."""
+    def __init__(self, d=64):
+        super().__init__(); self.emb = nn.Embedding(len(vocab) + 1, d, padding_idx=0); self.pos = nn.Embedding(8, d)
+        self.tf = nn.TransformerEncoder(nn.TransformerEncoderLayer(d, 4, 128, batch_first=True, dropout=0.0), 2); self.out = nn.Linear(d, 64)
+    def forward(self, tok):
+        pad = tok == 0; h = self.tf(self.emb(tok) + self.pos(torch.arange(tok.shape[1])), src_key_padding_mask=pad)
+        h = (h * (~pad)[..., None]).sum(1) / (~pad).sum(1, keepdim=True).clamp(min=1); return self.out(h)
+
+class CLIP(nn.Module):
+    def __init__(self):
+        super().__init__(); self.img = Encoder(); self.txt = TextEncoder(); self.log_temp = nn.Parameter(torch.tensor(math.log(1 / 0.07)))
+    def encode_image(self, x): return F.normalize(self.img(x), dim=1)
+    def encode_text(self, tok): return F.normalize(self.txt(tok), dim=1)
+    def loss(self, x, tok):
+        logits = self.encode_image(x) @ self.encode_text(tok).T * self.log_temp.exp().clamp(max=100)
+        target = torch.arange(len(x))
+        return (F.cross_entropy(logits, target) + F.cross_entropy(logits.T, target)) / 2
+
+torch.manual_seed(0); clip = CLIP(); opt = torch.optim.Adam(clip.parameters(), 1e-3); t0 = time.time()
+for ep in range(80):
+    order = torch.randperm(len(tr))
+    for s in range(0, len(tr), 128):
+        idx = tr[order[s:s + 128]]
+        loss = clip.loss(augment(X[idx]), tokenize([caption(int(i), r_cap) for i in idx]))
+        opt.zero_grad(); loss.backward(); opt.step()
+print(f"CLIP trained in {time.time() - t0:.0f} s on (image, caption) pairs; final loss {loss.item():.3f}; learned temperature {1 / clip.log_temp.exp().item():.3f}")
+
+%%md
+### Zero-shot classification and prompt ensembling
+No classifier is trained: the "weights" of the classifier are the text embeddings of one prompt per class. **Prompt engineering** matters on real data (the CLIP paper gained several points by writing "a photo of a {label}" instead of just "{label}"), and **prompt ensembling** — averaging the embeddings of several templates per class — helps further. Our synthetic captions are so regular that every prompt works about equally well here; with real web captions, the choice of words makes a clear difference.
+
+%%code
+@torch.no_grad()
+def zero_shot(templates, x=X_te, y=Y_te):
+    clip.eval()
+    class_emb = torch.stack([F.normalize(clip.encode_text(tokenize([t.format(w=w, t="") .replace("  ", " ").strip() for t in templates])).mean(0), dim=0) for w in WORDS])
+    pred = (clip.encode_image(x) @ class_emb.T).argmax(1); clip.train()
+    return (pred == y).float().mean().item()
+for tpls in [["{w}"], ["the digit {w}"], ["a scan of a {w}"], TEMPLATES]:
+    print(f"zero-shot accuracy with prompts {tpls if len(tpls) < 3 else 'ensemble of all ' + str(len(tpls)) + ' templates'}: {zero_shot(tpls):.3f}")
+results["CLIP image encoder"] = probe_report("CLIP image encoder (frozen)", clip.img)
+print("(not a fair comparison with SimCLR: every caption names the digit, so CLIP was effectively supervised by its text)")
+
+%%md
+### Retrieval, and an attribute the labels never had
+CLIP is evaluated on **retrieval**: given a caption, rank all test images (text→image), and vice versa. **Recall@k** is the fraction of queries whose correct match is in the top $k$. Because captions mentioned stroke thickness, CLIP can also retrieve "a thick seven" vs "a thin seven" — information no class label contained.
+
+%%code
+@torch.no_grad()
+def retrieval_recall(ks=(1, 5, 10)):
+    clip.eval(); caps = [caption(int(i), random.Random(int(i))) for i in te]
+    I = clip.encode_image(X_te); T = clip.encode_text(tokenize(caps)); S = I @ T.T
+    # a "hit" means the retrieved caption describes the same class AND thickness (captions are not unique per image)
+    key = [(int(Y[i]), bool(ink[i] > thick_thr)) for i in te]
+    def recall(Smat):
+        top = Smat.topk(max(ks), dim=1).indices
+        return {k: np.mean([any(key[j] == key[q] for j in top[q, :k].tolist()) for q in range(len(key))]) for k in ks}
+    clip.train(); return recall(S), recall(S.T)
+i2t, t2i = retrieval_recall()
+print("image → text recall@1/5/10:", {k: round(v, 3) for k, v in i2t.items()})
+print("text → image recall@1/5/10:", {k: round(v, 3) for k, v in t2i.items()})
+
+with torch.no_grad():
+    clip.eval(); I = clip.encode_image(X_te)
+    for q in ["a thick seven", "a thin seven", "a thick zero", "a thin one"]:
+        top = (I @ clip.encode_text(tokenize([q])).T).squeeze(1).topk(20).indices
+        w = q.split()[-1]; th = q.split()[1] == "thick"
+        print(f"query '{q}': top-20 are the right digit {np.mean([Y_te[i].item() == WORDS.index(w) for i in top]):.0%}, "
+              f"right thickness {np.mean([(ink[te[i]] > thick_thr).item() == th for i in top]):.0%}")
+    clip.train()
+
+%%md
+Digit identity is retrieved almost perfectly; thickness — a subtler, continuous property that only some captions mention — is retrieved well for most queries but not all. Attributes that appear rarely or inconsistently in captions are learned weakly, a well-known limitation of CLIP-style models (counting, spatial relations and negation are classic failure cases).
+
+%%md
+## 6. A tiny vision–language model
+
+Modern vision–language models (LLaVA, Qwen-VL, Gemini, Claude, GPT-4o…) let a **language model** look at images. The simplest widely used design (**LLaVA**, Liu et al., 2023):
+1. a pretrained **vision encoder** (often a CLIP image encoder) turns the image into a few feature vectors;
+2. a small **projector** maps them into the language model's embedding space, as "visual tokens";
+3. the **language model** reads [visual tokens + text] and generates text as usual.
+
+Training typically freezes the vision encoder, first trains only the projector on captions, then fine-tunes the language model on instruction-style data. Here: freeze our CLIP image encoder, and train a projector plus a small GPT to write captions.
+
+%%code
+CAP_WORDS = ["<bos>", "<eos>", "a", "thick", "thin"] + WORDS
+ctoi = {w: i for i, w in enumerate(CAP_WORDS)}
+def target_caption(i): return ["a", "thick" if ink[i] > thick_thr else "thin", WORDS[Y[i]]]
+
+class TinyVLM(nn.Module):
+    def __init__(self, vision, d=64, n_visual=4):
+        super().__init__(); self.vision = vision; self.n_visual = n_visual
+        for p in self.vision.parameters(): p.requires_grad = False                       # frozen vision encoder
+        self.proj = nn.Sequential(nn.Linear(256, 128), nn.GELU(), nn.Linear(128, n_visual * d))   # features → 4 visual tokens
+        self.emb = nn.Embedding(len(CAP_WORDS), d); self.pos = nn.Embedding(16, d)
+        self.lm = nn.TransformerEncoder(nn.TransformerEncoderLayer(d, 4, 128, batch_first=True, dropout=0.0), 2); self.head = nn.Linear(d, len(CAP_WORDS))
+    def forward(self, x, tok):
+        with torch.no_grad(): feats = self.vision.conv(x)                                 # the CLIP encoder's conv features (256-d)
+        vis = self.proj(feats).view(len(x), self.n_visual, -1)
+        h = torch.cat([vis, self.emb(tok)], 1); T = h.shape[1]; h = h + self.pos(torch.arange(T))
+        mask = torch.triu(torch.full((T, T), float("-inf")), 1)
+        return self.head(self.lm(h, mask=mask))[:, self.n_visual:]                       # predictions at the text positions
+    @torch.no_grad()
+    def caption(self, x, max_len=4):
+        tok = torch.full((len(x), 1), ctoi["<bos>"])
+        for _ in range(max_len): tok = torch.cat([tok, self(x, tok)[:, -1].argmax(-1, keepdim=True)], 1)
+        return [[CAP_WORDS[t] for t in row[1:] if t != ctoi["<eos>"]][:3] for row in tok.tolist()]
+
+torch.manual_seed(0); vlm = TinyVLM(clip.img); opt = torch.optim.Adam([p for p in vlm.parameters() if p.requires_grad], 2e-3); t0 = time.time()
+seqs = {int(i): torch.tensor([ctoi["<bos>"]] + [ctoi[w] for w in target_caption(int(i))] + [ctoi["<eos>"]]) for i in range(len(X))}
+for ep in range(60):
+    order = torch.randperm(len(tr))
+    for s in range(0, len(tr), 128):
+        idx = tr[order[s:s + 128]]; tok = torch.stack([seqs[int(i)] for i in idx])
+        logits = vlm(X[idx], tok[:, :-1]); loss = F.cross_entropy(logits.reshape(-1, len(CAP_WORDS)), tok[:, 1:].reshape(-1))
+        opt.zero_grad(); loss.backward(); opt.step()
+print(f"VLM trained in {time.time() - t0:.0f} s (vision encoder frozen); final loss {loss.item():.3f}")
+
+caps = vlm.caption(X_te)
+digit_ok = np.mean([c[-1] == WORDS[y] if c else False for c, y in zip(caps, Y_te.tolist())])
+thick_ok = np.mean([len(c) == 3 and c[1] == ("thick" if ink[te[j]] > thick_thr else "thin") for j, c in enumerate(caps)])
+print(f"caption accuracy on test images: digit word {digit_ok:.3f} | thickness word {thick_ok:.3f} | exact caption "
+      f"{np.mean([c == target_caption(int(te[j])) for j, c in enumerate(caps)]):.3f}")
+fig, axes = plt.subplots(1, 8, figsize=(11, 1.9))
+for j, a in enumerate(axes): a.imshow(X_te[j, 0], cmap="gray_r"); a.set_title(" ".join(caps[j]), fontsize=8); a.axis("off")
+plt.tight_layout(); plt.show()
+
+%%md
+### Hallucination
+VLMs sometimes describe things that aren't in the image. A simple probe (in the spirit of the POPE benchmark): show images that contain **no digit** at all — blank or pure noise — and see what the model says. A model that only ever learned to describe digits has no way to say "nothing here".
+
+%%code
+blank = torch.zeros(10, 1, 8, 8); noise = torch.rand(10, 1, 8, 8) * 0.5
+print("captions for blank images:", [" ".join(c) for c in vlm.caption(blank)[:4]])
+print("captions for noise images:", [" ".join(c) for c in vlm.caption(noise)[:4]])
+with torch.no_grad():
+    clip.eval(); conf = (clip.encode_image(noise) @ clip.encode_text(tokenize(["the digit " + w for w in WORDS])).T * clip.log_temp.exp()).softmax(1).max(1).values; clip.train()
+print(f"CLIP's zero-shot confidence on noise images: mean {conf.mean():.2f} (it still 'sees' a digit)")
+
+%%md
+Every blank or noisy image gets a confident caption of a digit. Real VLMs hallucinate for the same structural reason — they are trained to produce fluent descriptions, and "there's nothing there" or "I can't tell" is rare in training data — which is why multimodal training sets now include negative and unanswerable examples, and why evaluation must include them.
+
+### Evaluating multimodal models
+| Capability | Typical metrics / benchmarks |
+|---|---|
+| Representation quality | linear probe, k-NN accuracy, few-shot accuracy |
+| Image–text alignment | zero-shot accuracy, retrieval recall@k (e.g. on COCO, Flickr30k) |
+| Captioning | CIDEr, SPICE, human ratings; exact-match only for constrained tasks like ours |
+| Visual question answering | accuracy on VQA-style benchmarks, chart/document understanding sets |
+| Grounding and hallucination | object-presence probes (POPE-style), counting, spatial relations |
+| Generation (text-to-image) | FID, CLIPScore, human preference (notebook 30) |
+
+Audio follows the same recipes with spectrograms as "images": contrastive audio–text models (CLAP) and speech encoders feeding language models (Whisper-style encoders as the "vision encoder" of a speech LLM).
+
+## Pitfalls
+- **Augmentations that destroy the label.** A horizontal flip turns some digits into others; heavy crops can remove the object. SSL learns to ignore whatever the augmentations change.
+- **Probing with too many labels.** With lots of labels, every representation looks fine; probe with few.
+- **Collapse.** If all embeddings become identical, the SSL loss can look great. Monitor embedding variance.
+- **Too few negatives / batch too small** weakens contrastive learning; CLIP used batches of 32,768.
+- **Zero-shot numbers that depend on one prompt.** Report the template, and prefer ensembles.
+- **Evaluating VLMs only on questions with answers.** Include absent objects and unanswerable questions to measure hallucination.
+
+## Exercises
+
+**1.** Train SimCLR with temperature 0.05 and 2.0. Which gives the better 1-label probe?
+
+**2.** Remove the intensity-change augmentation (keep shifts and noise). Does the CLIP-free SimCLR representation still ignore stroke thickness? Test with a linear probe that predicts *thick vs thin* from the frozen features.
+
+**3.** Add 10% of training captions of the form "nothing" for blank images (and train the VLM to output a new word "nothing"). Does it stop hallucinating digits on blanks?
+
+%%code
+# Exercise 1
+for tau in [0.05, 2.0]:
+    enc, _, _ = train_simclr(epochs=30, tau=tau)
+    probe_report(f"Ex 1: SimCLR τ = {tau} (30 epochs)", enc)
+
+# Exercise 2
+thick_tr = (ink[tr] > thick_thr).numpy(); thick_te = (ink[te] > thick_thr).numpy()
+def thickness_probe(enc):
+    ftr, fte = embed(enc, X_tr), embed(enc, X_te); mu, sd = ftr.mean(0), ftr.std(0) + 1e-6
+    return LogisticRegression(max_iter=3000).fit((ftr - mu) / sd, thick_tr).score((fte - mu) / sd, thick_te)
+_orig_augment = augment
+def augment(x):                                                                    # same as before, without the intensity change
+    B = len(x); out = torch.zeros_like(x); pad = F.pad(x, (1, 1, 1, 1)); dx, dy = torch.randint(0, 3, (B,)), torch.randint(0, 3, (B,))
+    for i in range(B): out[i] = pad[i, :, dy[i]:dy[i] + 8, dx[i]:dx[i] + 8]
+    return out + 0.1 * torch.randn_like(out)
+enc_no_int, _, _ = train_simclr(epochs=30)
+augment = _orig_augment
+print(f"Ex 2: thickness readable from features — with intensity augmentation {thickness_probe(simclr_enc):.3f}, "
+      f"without it {thickness_probe(enc_no_int):.3f}, raw-pixel baseline "
+      f"{LogisticRegression(max_iter=3000).fit(X_tr.view(len(X_tr), -1).numpy(), thick_tr).score(X_te.view(len(X_te), -1).numpy(), thick_te):.3f}")
+
+# Exercise 3 (a sketch: extend the vocabulary and data, then retrain)
+print("Ex 3: add 'nothing' to CAP_WORDS, append (blank/noise image, ['nothing']) pairs to the training batches, retrain TinyVLM,")
+print("      then check vlm.caption(blank). Expect it to answer 'nothing' for blanks — and test it on faint real digits, which it may now wrongly call 'nothing'.")
+
+%%md
+## Key takeaways
+- **Self-supervised learning** gets a training signal from the data: matching augmented views (**contrastive**), or filling in hidden parts (**masked modelling**).
+- Judge representations by **linear probes with few labels**; SSL features are far more label-efficient than pixels.
+- **InfoNCE** = softmax over "which one is my partner?"; negatives (or stop-gradients/variance terms) prevent **collapse**.
+- **CLIP** aligns images and text in one space, enabling **zero-shot classification**, retrieval, and attributes no label contained. Prompts matter; ensembles help.
+- **VLMs** = vision encoder + projector + language model; they inherit a tendency to **hallucinate** that must be tested explicitly.
+
+**Interview track:** `GenAI_Engineering_Notes.md` Part 5 · `DL_Interview_Notes.md` (self-supervised learning, CLIP) · next: notebook 35 (distributed training).

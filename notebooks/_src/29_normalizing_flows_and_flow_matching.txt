@@ -1,0 +1,362 @@
+%%md
+# 29 · Normalizing Flows and Flow Matching
+
+Notebook 21 built three kinds of generative model: VAEs (approximate likelihood), GANs (no likelihood) and diffusion (a noise-removal process). This notebook covers the other main family and its modern successor:
+
+- **Normalizing flows** learn an *invertible* map from simple noise to data. Because the map is invertible, they give **exact log-likelihoods** and one-step sampling.
+- **Flow matching** learns a *velocity field* that moves noise to data along an ODE, with a simple regression loss. It is the training method behind several current image, video and audio generators (e.g. Stable Diffusion 3 and Flux use the related "rectified flow" formulation), and it contains diffusion as a special case.
+
+**What you'll learn**
+1. The **change-of-variables formula** and why flows need cheap Jacobian determinants — 🐍 → 🔢
+2. **Coupling layers** (RealNVP) built from scratch, with the log-determinant checked against autograd — 📦 PyTorch
+3. Training a flow by **maximum likelihood** and reading its density
+4. From discrete flows to **continuous flows** (ODEs)
+5. **Flow matching**: the loss, the derivation, and sampling with an ODE solver
+6. **Steps vs quality**, measured with **MMD**; straightening paths with **reflow** (rectified flow)
+7. How flow matching relates to **diffusion**: noise-, score- and velocity-prediction
+
+Prerequisites: notebooks 07 (neural networks), 14 (Jacobians), 21 (VAEs, diffusion).
+
+%%code
+import math, time
+import numpy as np
+import matplotlib.pyplot as plt
+import torch
+from torch import nn
+from sklearn.datasets import make_moons
+plt.rcParams["figure.figsize"] = (5.5, 3.6)
+plt.rcParams["axes.grid"] = True; plt.rcParams["grid.alpha"] = 0.3
+rng = np.random.default_rng(0); torch.manual_seed(0)
+torch.set_num_threads(2)
+
+X_data = make_moons(4000, noise=0.05, random_state=0)[0].astype(np.float32)
+X_data = (X_data - X_data.mean(0)) / X_data.std(0)                    # standardise: easier to model
+X_t = torch.tensor(X_data)
+X_val = torch.tensor(((make_moons(2000, noise=0.05, random_state=1)[0] - make_moons(4000, noise=0.05, random_state=0)[0].mean(0))
+                      / make_moons(4000, noise=0.05, random_state=0)[0].std(0)).astype(np.float32))
+
+def scatter(ax, pts, title, c="C0"):
+    pts = np.asarray(pts); ax.scatter(pts[:, 0], pts[:, 1], s=1.5, c=c, alpha=0.5); ax.set_title(title, fontsize=9)
+    ax.set_xlim(-2.5, 2.5); ax.set_ylim(-2.5, 2.5); ax.set_aspect("equal")
+
+%%md
+## 1. Change of variables
+
+Take a random variable $z$ with a simple density $p_Z$ (a standard Gaussian), and push it through an **invertible**, differentiable function $x = f(z)$. The density of $x$ is
+$$ p_X(x) = p_Z\big(f^{-1}(x)\big)\,\left|\det \frac{\partial f^{-1}(x)}{\partial x}\right| \quad\Longleftrightarrow\quad \log p_X(x) = \log p_Z(z) - \log\left|\det \frac{\partial f(z)}{\partial z}\right|. $$
+The determinant term accounts for how much $f$ stretches or squeezes space: where $f$ spreads points apart, the density must drop to keep total probability at 1.
+
+In 1-D it's just the derivative. Push $z \sim \mathcal N(0,1)$ through $x = e^z$: the result is the log-normal distribution, whose density is $\frac{1}{x}\phi(\log x)$.
+
+%%code
+# 🐍 pure Python: density of x = exp(z) via change of variables, checked by a histogram of samples
+import random
+random.seed(0)
+def std_normal_pdf(z): return math.exp(-z * z / 2) / math.sqrt(2 * math.pi)
+def density_x(x):                               # z = f^{-1}(x) = log x, |dz/dx| = 1/x
+    return std_normal_pdf(math.log(x)) / x
+
+samples = [math.exp(random.gauss(0, 1)) for _ in range(200_000)]
+for lo, hi in [(0.5, 0.6), (1.0, 1.1), (3.0, 3.1)]:
+    empirical = sum(lo <= s < hi for s in samples) / len(samples) / (hi - lo)
+    print(f"x in [{lo}, {hi}): histogram density {empirical:.4f}  vs  formula {density_x((lo + hi) / 2):.4f}")
+
+%%md
+### Why the determinant is the hard part
+In $d$ dimensions the Jacobian is a $d\times d$ matrix, and a general determinant costs $O(d^3)$ — impossible for a 1-megapixel image at every training step. Flow architectures are designed so the Jacobian is **triangular**: then the determinant is just the product of the diagonal, $O(d)$.
+
+## 2. Coupling layers (RealNVP)
+
+An **affine coupling layer** splits the input into two halves $(x_a, x_b)$. It leaves $x_a$ unchanged and transforms $x_b$ with a scale and shift computed *from $x_a$* by any neural network:
+$$ y_a = x_a, \qquad y_b = x_b \odot e^{s(x_a)} + t(x_a). $$
+- **Invertible**, whatever $s$ and $t$ are: $x_b = (y_b - t(y_a)) \odot e^{-s(y_a)}$.
+- **Triangular Jacobian**: $\partial y_a/\partial x_b = 0$, so $\log|\det J| = \sum s(x_a)$.
+
+Stack several layers, alternating which half is transformed, and the composition can represent complicated distributions. Let's write one layer in NumPy and check the log-determinant against a brute-force Jacobian.
+
+%%code
+# 🔢 NumPy coupling layer for 2-D points with a tiny fixed random "network" for s and t
+W1 = rng.normal(size=(1, 16)); W_s = rng.normal(size=(16, 1)) * 0.3; W_t = rng.normal(size=(16, 1))
+def st_net(xa): h = np.tanh(xa @ W1); return h @ W_s, h @ W_t
+def coupling_forward(x):
+    xa, xb = x[:, :1], x[:, 1:]; s, t = st_net(xa)
+    return np.concatenate([xa, xb * np.exp(s) + t], 1), s.sum(1)          # (y, log|det J|)
+def coupling_inverse(y):
+    ya, yb = y[:, :1], y[:, 1:]; s, t = st_net(ya)
+    return np.concatenate([ya, (yb - t) * np.exp(-s)], 1)
+
+x0 = rng.normal(size=(5, 2)); y0, logdet = coupling_forward(x0)
+print("inverse recovers the input:", np.allclose(coupling_inverse(y0), x0))
+def numeric_jacobian(f, x, eps=1e-6):
+    J = np.zeros((2, 2))
+    for j in range(2):
+        e = np.zeros(2); e[j] = eps
+        J[:, j] = (f((x + e)[None])[0][0] - f((x - e)[None])[0][0]) / (2 * eps)
+    return J
+brute = [np.log(abs(np.linalg.det(numeric_jacobian(coupling_forward, x)))) for x in x0]
+print("log|det J|  formula:", np.round(logdet, 6))
+print("log|det J|  brute force:", np.round(brute, 6))
+
+%%md
+### 📦 A full RealNVP in PyTorch, trained by maximum likelihood
+The training loss is simply the **negative log-likelihood** of the data, computed exactly via the change-of-variables formula. We map data → noise with the inverse direction during training, and noise → data for sampling.
+
+%%code
+class Coupling(nn.Module):
+    def __init__(self, dim=2, hidden=128, flip=False):
+        super().__init__(); self.flip = flip
+        self.net = nn.Sequential(nn.Linear(1, hidden), nn.SiLU(), nn.Linear(hidden, hidden), nn.SiLU(), nn.Linear(hidden, 2))
+    def _split(self, x): return (x[:, 1:], x[:, :1]) if self.flip else (x[:, :1], x[:, 1:])
+    def _join(self, a, b): return torch.cat([b, a], 1) if self.flip else torch.cat([a, b], 1)
+    def forward(self, x):                                   # data direction: x → z
+        a, b = self._split(x); s, t = self.net(a).chunk(2, 1); s = torch.tanh(s) * 2   # bounded scales: stable training
+        return self._join(a, (b - t) * torch.exp(-s)), -s.sum(1)
+    def inverse(self, z):                                   # sampling direction: z → x
+        a, b = self._split(z); s, t = self.net(a).chunk(2, 1); s = torch.tanh(s) * 2
+        return self._join(a, b * torch.exp(s) + t)
+
+class RealNVP(nn.Module):
+    def __init__(self, n_layers=8):
+        super().__init__(); self.layers = nn.ModuleList([Coupling(flip=i % 2 == 1) for i in range(n_layers)])
+    def log_prob(self, x):
+        logdet = torch.zeros(len(x))
+        for layer in self.layers: x, ld = layer(x); logdet = logdet + ld
+        return -0.5 * (x ** 2).sum(1) - math.log(2 * math.pi) + logdet
+    def sample(self, n):
+        z = torch.randn(n, 2)
+        for layer in reversed(self.layers): z = layer.inverse(z)
+        return z
+
+flow = RealNVP(); opt = torch.optim.Adam(flow.parameters(), 2e-3); t0 = time.time()
+for step in range(3000):
+    idx = torch.randint(0, len(X_t), (512,)); loss = -flow.log_prob(X_t[idx]).mean()
+    opt.zero_grad(); loss.backward(); opt.step()
+    if step % 1000 == 0 or step == 2999:
+        with torch.no_grad(): print(f"step {step:>4}: train NLL {loss.item():.3f}   validation NLL {-flow.log_prob(X_val).mean().item():.3f}")
+print(f"trained in {time.time() - t0:.0f} s")
+
+# check one whole flow's log-det against autograd's full Jacobian
+from torch.autograd.functional import jacobian
+xq = X_val[:3]
+def full_map(x):
+    for layer in flow.layers: x, _ = layer(x)
+    return x
+ld_formula = torch.zeros(3); xx = xq.clone()
+with torch.no_grad():
+    for layer in flow.layers: xx, ld = layer(xx); ld_formula += ld
+ld_autograd = torch.stack([torch.logdet(jacobian(lambda v: full_map(v[None])[0], x)).detach() for x in xq])
+print("log|det J| of the 8-layer flow — formula:", ld_formula.numpy().round(5), " autograd:", ld_autograd.numpy().round(5))
+
+%%code
+with torch.no_grad():
+    samples_flow = flow.sample(4000).numpy()
+    g = torch.linspace(-2.5, 2.5, 200); gx, gy = torch.meshgrid(g, g, indexing="xy")
+    dens = flow.log_prob(torch.stack([gx.ravel(), gy.ravel()], 1)).exp().reshape(200, 200).numpy()
+    z_data = X_t.clone()
+    for layer in flow.layers: z_data, _ = layer(z_data)
+fig, axes = plt.subplots(1, 4, figsize=(16, 4))
+scatter(axes[0], X_data, "training data")
+axes[1].imshow(dens, origin="lower", extent=[-2.5, 2.5, -2.5, 2.5], cmap="magma"); axes[1].set_title("learned density p(x) (exact)", fontsize=9)
+scatter(axes[2], samples_flow, "flow samples", c="C1")
+scatter(axes[3], z_data.numpy(), "data mapped to latent space\n(should look Gaussian)", c="C2")
+plt.tight_layout(); plt.show()
+
+%%md
+The flow learned a density we can evaluate exactly at any point. Mapping the data *backwards* gives points that look Gaussian, as they should. Notice the thin "bridge" of samples connecting the two moons: an invertible, continuous map can't tear space, so it can't create two separate pieces from one Gaussian blob without leaving a trail. This is a real limitation of flows on data with disconnected parts.
+
+**Where flows are used:** exact likelihoods make them good for density estimation, anomaly detection, variational inference (flexible posteriors, notebook 21) and physics (sampling molecular configurations). For images they were overtaken by diffusion: architectures with tractable Jacobians are less expressive per parameter (Glow, 2018, was the high point).
+
+## 3. Continuous flows
+
+Instead of stacking discrete layers, define the map by an **ordinary differential equation** (ODE). A point moves through space with a velocity $v_\theta(x, t)$ that depends on where it is and the time $t \in [0, 1]$:
+$$ \frac{dx_t}{dt} = v_\theta(x_t, t), \qquad x_0 \sim \mathcal N(0, I). $$
+Solving from $t = 0$ to $t = 1$ maps noise to data. Any reasonable velocity field gives an invertible map (run the ODE backwards), so no special architecture is needed. **Continuous normalizing flows** (Neural ODEs, 2018) trained these by maximum likelihood, which requires solving the ODE during training — slow.
+
+The breakthrough of **flow matching** (Lipman et al.; Liu et al.'s rectified flow; Albergo & Vanden-Eijnden, all 2022) is a way to train $v_\theta$ **without** simulating the ODE at all.
+
+## 4. Flow matching
+
+**Step 1: choose a path between noise and data.** Pair a noise sample $x_0$ with a data sample $x_1$ and connect them with a straight line:
+$$ x_t = (1-t)\,x_0 + t\,x_1. $$
+Along this line, the velocity is constant: $\frac{dx_t}{dt} = x_1 - x_0$.
+
+**Step 2: regress a network onto those velocities.** Sample $t$, $x_0$, $x_1$, compute $x_t$, and train
+$$ \mathcal L(\theta) = \mathbb E_{t, x_0, x_1}\big\| v_\theta(x_t, t) - (x_1 - x_0) \big\|^2. $$
+
+**Why this works.** Many different lines pass through the same point $x_t$, so the regression target is ambiguous; the network learns the *average* of their velocities, $v^*(x, t) = \mathbb E[x_1 - x_0 \mid x_t = x]$. The key theorem: this averaged ("marginal") velocity field transports the *whole* noise distribution exactly to the data distribution. So the simple per-pair regression (the **conditional** flow-matching loss) has the same gradients as the intractable marginal loss.
+
+**Step 3: sample by solving the ODE** from noise, e.g. with Euler steps $x \leftarrow x + \Delta t\, v_\theta(x, t)$.
+
+%%code
+class VelocityNet(nn.Module):
+    def __init__(self, dim=2, hidden=256):
+        super().__init__()
+        self.net = nn.Sequential(nn.Linear(dim + 1, hidden), nn.SiLU(), nn.Linear(hidden, hidden), nn.SiLU(),
+                                 nn.Linear(hidden, hidden), nn.SiLU(), nn.Linear(hidden, dim))
+    def forward(self, x, t): return self.net(torch.cat([x, t], 1))
+
+def train_flow_matching(pairs_fn, steps=4000, seed=0, batch=512):
+    torch.manual_seed(seed); v = VelocityNet(); opt = torch.optim.Adam(v.parameters(), 1e-3); hist = []
+    for step in range(steps):
+        x0, x1 = pairs_fn(batch)
+        t = torch.rand(batch, 1)
+        xt = (1 - t) * x0 + t * x1
+        loss = ((v(xt, t) - (x1 - x0)) ** 2).mean()            # the entire flow-matching objective
+        opt.zero_grad(); loss.backward(); opt.step(); hist.append(loss.item())
+    return v, hist
+
+def independent_pairs(batch):                                   # noise and data drawn independently
+    return torch.randn(batch, 2), X_t[torch.randint(0, len(X_t), (batch,))]
+
+@torch.no_grad()
+def euler_sample(v, n, n_steps, x0=None, return_path=False):
+    x = torch.randn(n, 2) if x0 is None else x0.clone(); path = [x.clone()]
+    for i in range(n_steps):
+        t = torch.full((len(x), 1), i / n_steps); x = x + v(x, t) / n_steps
+        if return_path: path.append(x.clone())
+    return (x, torch.stack(path)) if return_path else x
+
+t0 = time.time(); v_fm, hist_fm = train_flow_matching(independent_pairs)
+print(f"trained in {time.time() - t0:.0f} s; final loss {np.mean(hist_fm[-200:]):.3f}")
+print("(the loss never reaches 0: the target x1 − x0 is ambiguous at each point, and the network learns its average)")
+
+x_gen, path = euler_sample(v_fm, 2000, 100, return_path=True)
+fig, axes = plt.subplots(1, 4, figsize=(16, 4))
+for ax, k in zip(axes[:3], [0, 50, 100]): scatter(ax, path[k].numpy(), f"t = {k / 100:.1f}", c="C1")
+ax = axes[3]
+for i in range(60): ax.plot(path[:, i, 0], path[:, i, 1], lw=0.6, c="C3", alpha=0.6)
+scatter(ax, X_data[:1500], "ODE trajectories (curved!)")
+plt.tight_layout(); plt.show()
+
+%%md
+The samples look right. But the **trajectories curve**, even though every training path was a straight line. Each point's velocity is the *average* over all the lines passing through it, and averages of crossing lines bend. Curved paths need many ODE steps to follow accurately — let's measure that.
+
+## 5. Steps vs quality, measured
+
+To compare sample sets we need a number. **Maximum mean discrepancy** (MMD) measures the distance between two distributions through a kernel:
+$$ \text{MMD}^2(P, Q) = \mathbb E[k(x, x')] + \mathbb E[k(y, y')] - 2\,\mathbb E[k(x, y)], \qquad x, x' \sim P,\ y, y' \sim Q. $$
+With a Gaussian kernel, MMD is 0 only if the distributions are equal. (For images, the Fréchet distance in a feature space — FID — plays the same role; notebook 30.)
+
+%%code
+def mmd2(a, b, bandwidths=(0.1, 0.3, 1.0)):
+    """Unbiased MMD² with a sum of Gaussian kernels (NumPy)."""
+    a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
+    def k(x, y): d = ((x[:, None] - y[None]) ** 2).sum(-1); return sum(np.exp(-d / (2 * h * h)) for h in bandwidths)
+    kaa, kbb, kab = k(a, a), k(b, b), k(a, b); n, m = len(a), len(b)
+    return (kaa.sum() - np.trace(kaa)) / (n * (n - 1)) + (kbb.sum() - np.trace(kbb)) / (m * (m - 1)) - 2 * kab.mean()
+
+ref = X_val.numpy()[:1500]
+print(f"MMD² between two real samples (the noise floor): {mmd2(X_data[:1500], ref):.5f}")
+print(f"MMD² for RealNVP samples (1 network pass):        {mmd2(samples_flow[:1500], ref):.5f}")
+steps_list = [1, 2, 4, 8, 16, 32, 100]
+mmd_fm = [mmd2(euler_sample(v_fm, 1500, k).numpy(), ref) for k in steps_list]
+for k, m in zip(steps_list, mmd_fm): print(f"flow matching, {k:>3} Euler steps: MMD² {m:.5f}")
+
+%%md
+The unbiased MMD² estimate fluctuates around zero by about ±0.002 at this sample size (it can even be slightly negative), so differences below that are noise.
+
+With one Euler step, flow matching just jumps in the direction of the average velocity at the starting noise, which lands near the mean of the data: terrible. Quality improves steadily with more steps. Diffusion samplers have the same problem; much research goes into solving these ODEs in fewer steps (better solvers like Heun or DPM-Solver, distillation, consistency models).
+
+### Reflow: straightening the paths
+**Rectified flow** has a neat fix. Use the trained model to generate pairs $(x_0, \hat x_1)$ where $\hat x_1$ is what the ODE produces from $x_0$. These pairs are *coupled*: nearby noise goes to nearby data. Retrain flow matching on them. Because the trained flow's trajectories don't cross, the lines between coupled pairs cross much less, so the averaged velocity field is nearly straight, and a few steps suffice.
+
+%%code
+with torch.no_grad():
+    z_pool = torch.randn(20_000, 2); x_pool = euler_sample(v_fm, 20_000, 100, x0=z_pool)
+def coupled_pairs(batch):
+    idx = torch.randint(0, len(z_pool), (batch,)); return z_pool[idx], x_pool[idx]
+t0 = time.time(); v_reflow, _ = train_flow_matching(coupled_pairs, seed=1)
+print(f"reflow model trained in {time.time() - t0:.0f} s")
+mmd_rf = [mmd2(euler_sample(v_reflow, 1500, k).numpy(), ref) for k in steps_list]
+print(f"{'Euler steps':>11} | {'flow matching':>13} | {'after reflow':>12}")
+for k, a, b in zip(steps_list, mmd_fm, mmd_rf): print(f"{k:>11} | {a:>13.5f} | {b:>12.5f}")
+
+_, path_rf = euler_sample(v_reflow, 60, 100, return_path=True)
+_, path_fm = euler_sample(v_fm, 60, 100, x0=path_rf[0], return_path=True)
+fig, axes = plt.subplots(1, 3, figsize=(13, 4))
+for ax, P, name in [(axes[0], path_fm, "flow matching trajectories"), (axes[1], path_rf, "after one reflow: nearly straight")]:
+    for i in range(60): ax.plot(P[:, i, 0], P[:, i, 1], lw=0.7, c="C3")
+    scatter(ax, X_data[:1500], name)
+axes[2].plot(steps_list, mmd_fm, "o-", label="flow matching"); axes[2].plot(steps_list, mmd_rf, "o-", label="after reflow")
+axes[2].axhline(mmd2(X_data[:1500], ref), ls="--", c="gray", label="real-vs-real"); axes[2].set_xscale("log"); axes[2].set_yscale("symlog", linthresh=1e-4)
+axes[2].set_xlabel("Euler steps"); axes[2].set_ylabel("MMD²"); axes[2].legend(fontsize=8)
+plt.tight_layout(); plt.show()
+
+%%md
+After one reflow, a **single** Euler step gives samples as good as the original model with 16–32 steps; beyond a few steps the remaining differences are within the noise of the MMD estimate. The price: the reflowed model inherits the first model's errors (it learns to imitate that model, not the data), so on harder data its best quality is usually slightly lower. This "trade a little quality for much faster sampling" idea is the basis of few-step image generators.
+
+## 6. Flow matching vs diffusion
+
+Diffusion (notebook 21) also moves noise to data, along a *curved*, noisy path, $x_t = \alpha_t x_1 + \sigma_t \epsilon$, and the network predicts the **noise** $\epsilon$. It turns out these are the same family:
+- Every diffusion model has a deterministic **probability-flow ODE** with the same marginal distributions as its stochastic sampler. Its velocity can be written in terms of the noise prediction, or the **score** $\nabla_x \log p_t(x)$.
+- Flow matching with Gaussian paths $x_t = \alpha_t x_1 + \sigma_t x_0$ covers diffusion as the choice $\alpha_t, \sigma_t$ from a noise schedule, and the straight path $\alpha_t = t, \sigma_t = 1 - t$ as the simplest choice.
+- The network can be parameterised to predict noise ($\epsilon$), data ($x_1$), velocity ($v$) or score; for a fixed path these are linear transformations of each other. Here, for the straight path:
+$$ v = x_1 - x_0, \quad x_t = (1-t)x_0 + t x_1 \ \Rightarrow\ \hat x_1 = x_t + (1-t)\,\hat v, \quad \hat x_0 = x_t - t\,\hat v. $$
+
+So the practical differences are the **path** (straight vs curved), the **target** (velocity vs noise), the **time weighting** in the loss, and the **sampler**. Straight paths are simpler and usually allow fewer sampling steps.
+
+%%code
+# The same trained velocity network gives a denoiser: predict clean data from a noisy point
+with torch.no_grad():
+    x1 = X_t[:5]; x0 = torch.randn(5, 2); t = torch.full((5, 1), 0.6)
+    xt = (1 - t) * x0 + t * x1; v_hat = v_fm(xt, t)
+    x1_hat = xt + (1 - t) * v_hat
+fmt = lambda a: [[round(float(v), 2) for v in row] for row in a]
+print("true clean points:      ", fmt(x1))
+print("predicted from x_{t=0.6}:", fmt(x1_hat))
+print("(at t = 0.6 a point is still ambiguous, so the prediction is the *average* plausible clean point)")
+
+%%md
+## Pitfalls
+- **Judging a generator by its loss.** The flow-matching loss can't reach zero and barely changes when samples improve. Measure samples (MMD, FID) or likelihood on held-out data.
+- **Too few ODE steps** with a curved flow gives blurry, mean-collapsed samples. Report the number of steps (NFE, network function evaluations) alongside quality.
+- **Flows on disconnected data** leave "bridges" between modes; continuous invertible maps can't tear space.
+- **Comparing log-likelihoods across different data scalings.** Standardising or dequantising the data changes the NLL by a constant; compare only like with like.
+- **Unstable flows** from unbounded scales $e^{s}$; bound them (tanh) and initialise near the identity.
+
+## Exercises
+
+**1.** Train the RealNVP with only 2 coupling layers. How much worse is the validation NLL?
+
+**2.** Replace Euler with Heun's method (a second-order solver: average the velocity at the start and at the Euler-predicted end). Compare MMD² at 4 and 8 steps.
+
+**3.** Flow matching with a *mismatched* path: use $x_t = (1-t^2)x_0 + t^2 x_1$ (target velocity $2t(x_1 - x_0)$). Does it still learn? Compare MMD² at 100 steps.
+
+%%code
+# Exercise 1
+torch.manual_seed(0); small = RealNVP(n_layers=2); o = torch.optim.Adam(small.parameters(), 2e-3)
+for step in range(3000):
+    idx = torch.randint(0, len(X_t), (512,)); l = -small.log_prob(X_t[idx]).mean(); o.zero_grad(); l.backward(); o.step()
+with torch.no_grad():
+    print(f"Ex 1: validation NLL — 8 layers {-flow.log_prob(X_val).mean():.3f}, 2 layers {-small.log_prob(X_val).mean():.3f}")
+
+# Exercise 2
+@torch.no_grad()
+def heun_sample(v, n, n_steps):
+    x = torch.randn(n, 2); dt = 1 / n_steps
+    for i in range(n_steps):
+        t = torch.full((n, 1), i * dt); d1 = v(x, t); x_e = x + dt * d1
+        d2 = v(x_e, t + dt); x = x + dt * (d1 + d2) / 2
+    return x
+for k in [4, 8]:
+    print(f"Ex 2: {k} steps — Euler MMD² {mmd2(euler_sample(v_fm, 1500, k).numpy(), ref):.5f}, "
+          f"Heun MMD² {mmd2(heun_sample(v_fm, 1500, k).numpy(), ref):.5f} (Heun costs 2 evaluations per step)")
+
+# Exercise 3
+torch.manual_seed(2); v_sq = VelocityNet(); o = torch.optim.Adam(v_sq.parameters(), 1e-3)
+for step in range(4000):
+    x0, x1 = independent_pairs(512); t = torch.rand(512, 1)
+    xt = (1 - t ** 2) * x0 + t ** 2 * x1; l = ((v_sq(xt, t) - 2 * t * (x1 - x0)) ** 2).mean()
+    o.zero_grad(); l.backward(); o.step()
+print(f"Ex 3: quadratic-time path, 100 steps: MMD² {mmd2(euler_sample(v_sq, 1500, 100).numpy(), ref):.5f} "
+      f"(straight path: {mmd_fm[-1]:.5f}) — any valid path works; they differ in how hard they are to integrate")
+
+%%md
+## Key takeaways
+- **Change of variables**: $\log p(x) = \log p(z) - \log|\det J|$. Flows are architectures where $\det J$ is cheap (triangular Jacobians, e.g. **coupling layers**).
+- Flows give **exact likelihoods** and one-pass sampling, but invertibility limits expressiveness (they can't tear space).
+- **Flow matching** trains a velocity field by plain regression onto $x_1 - x_0$ along straight noise–data paths; sampling solves an ODE.
+- The learned paths **curve** (averaging), so quality depends on the number of steps; **reflow** straightens them for few-step sampling.
+- Diffusion is flow matching with a particular Gaussian path; noise, data, velocity and score predictions are interchangeable parameterisations.
+
+**Interview track:** `GenAI_Engineering_Notes.md` Part 1 · `DL_Interview_Notes.md` (generative models) · next: notebook 30 (conditional generation, guidance, latent diffusion and DiT).

@@ -649,7 +649,9 @@ def chi2_independence(table):
 def mann_whitney_u(a, b):
     """
     MANN-WHITNEY U (Wilcoxon rank-sum), normal approximation with tie-averaged
-    ranks. It tests whether one group tends to produce larger values —
+    ranks AND the tie-corrected variance (ties shrink the variance of U;
+    ignoring that makes the test conservative). No continuity correction —
+    matches scipy.stats.mannwhitneyu(..., use_continuity=False, method="asymptotic"). It tests whether one group tends to produce larger values —
     P(A > B) != 1/2 — NOT, in general, whether the medians differ (that
     interpretation needs the two distributions to have the same shape).
     Robust to outliers and heavy tails, where the t-test loses power.
@@ -668,7 +670,15 @@ def mann_whitney_u(a, b):
     na, nb = len(a), len(b)
     U = ra - na * (na + 1) / 2
     mu = na * nb / 2
-    sigma = math.sqrt(na * nb * (na + nb + 1) / 12)
+    n = na + nb
+    tie_sizes, k = [], 0
+    while k < n:                                   # sizes of groups of tied values
+        m = k
+        while m + 1 < n and allv[m + 1][0] == allv[k][0]:
+            m += 1
+        tie_sizes.append(m - k + 1); k = m + 1
+    tie_term = sum(t ** 3 - t for t in tie_sizes) / (n * (n - 1))
+    sigma = math.sqrt(na * nb / 12 * ((n + 1) - tie_term))
     z = (U - mu) / sigma
     return U, z, 2 * (1 - normal_cdf(abs(z)))
 
