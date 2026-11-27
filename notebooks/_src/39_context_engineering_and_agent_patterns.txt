@@ -1,0 +1,554 @@
+%%md
+# 39 · Context Engineering, Prompt Caching, Routing, Agent Patterns and Loop Engineering
+
+Notebook 32 built a reliable agent harness. This notebook covers the design decisions *around* it, which is where most production LLM systems succeed or fail:
+
+| Part | Concepts | What you'll measure |
+|---|---|---|
+| 1. **Context engineering** | deciding what enters the window: rules, history, documents, tools, memory | budgets, ordering, "lost in the middle", how many documents is too many |
+| 2. **Prompt caching** | reusing a shared prompt prefix across calls | real KV-cache reuse timing; cost model; cache-friendly prompt layout |
+| 3. **Model routing** | cheap model for easy requests, strong model for hard ones | cost–quality frontier; learned router vs cascade |
+| 4. **Agent patterns** | workflows vs agents, ReAct, planning, memory types, multi-agent, human-in-the-loop | reliability, cost and steps of each pattern |
+| 5. **Loop engineering** | the outer loop: act → check → adjust, with hooks, verifiers, progress files, skills, isolation | success rate vs iterations; what each component buys |
+
+**About the models.** Sections 1, 3, 4 and 5 use **simulated** models whose behaviour follows published qualitative findings (each is cited). This makes the *effect of a design choice* measurable and reproducible offline; the size of each effect with a real model will differ and should be measured the same way. Section 2 measures real computation on a real (small) transformer.
+
+Prerequisites: notebooks 32 (agent harness) and 33 (KV cache, serving).
+
+%%code
+import hashlib, json, math, random, re, time
+from collections import Counter, defaultdict
+import numpy as np
+import matplotlib.pyplot as plt
+import torch
+from torch import nn
+import torch.nn.functional as F
+plt.rcParams["figure.figsize"] = (5.5, 3.6)
+plt.rcParams["axes.grid"] = True; plt.rcParams["grid.alpha"] = 0.3
+torch.set_num_threads(2); rng = np.random.default_rng(0); random.seed(0)
+def tokens(text): return max(1, len(text) // 4)                       # rough: ~4 characters per token
+
+%%md
+## 1. Context engineering
+
+Everything a model knows about the current task comes from its **context window**: system rules, tool definitions, conversation history, retrieved documents, memory, and the new input. *Context engineering* is deciding what goes in, in what form, in what order, and what stays out. It's where most LLM bugs live: the model wasn't wrong, it simply never saw — or couldn't find — the right information.
+
+Three findings shape it:
+1. **Every token costs** money and latency, on every call (section 2).
+2. **Position matters.** Models use information at the start and end of a long context more reliably than information in the middle ("lost in the middle", Liu et al., 2023).
+3. **More isn't better.** Irrelevant material distracts; accuracy can fall as the context grows even when the answer is present (often called "context rot").
+
+### A context builder with a budget
+Treat the window as a budget and the components as items with **priorities**. When everything doesn't fit, degrade gracefully: compress or drop low-priority items, never the rules or the question.
+
+%%code
+class ContextBuilder:
+    """Assemble a prompt from prioritised parts under a token budget. Lower priority number = more important."""
+    def __init__(self, budget): self.budget, self.parts = budget, []
+    def add(self, name, text, priority, compressible=None):
+        self.parts.append({"name": name, "text": text, "priority": priority, "compress": compressible})
+    def build(self):
+        chosen, used, log = [], 0, []
+        for p in sorted(self.parts, key=lambda p: p["priority"]):
+            t = tokens(p["text"])
+            if used + t <= self.budget: chosen.append(p); used += t; log.append(f"kept {p['name']} ({t})")
+            elif p["compress"]:
+                short = p["compress"](p["text"], self.budget - used)
+                if short: chosen.append({**p, "text": short}); used += tokens(short); log.append(f"compressed {p['name']} ({t}→{tokens(short)})")
+                else: log.append(f"dropped {p['name']} ({t})")
+            else: log.append(f"dropped {p['name']} ({t})")
+        order = {"rules": 0, "tools": 1, "memory": 2, "docs": 3, "history": 4, "question": 5}           # stable parts first (caching), question last
+        chosen.sort(key=lambda p: order.get(p["name"].split(":")[0], 3))
+        return "\n\n".join(p["text"] for p in chosen), used, log
+
+def keep_last_turns(text, budget_tokens):
+    summary = "[earlier turns summarised: user asked about billing; agent confirmed plan = pro]"
+    turns = text.split("\n"); out = []
+    for t in reversed(turns):
+        if tokens("\n".join([summary, t] + out)) > budget_tokens: break               # the summary line counts against the budget too
+        out.insert(0, t)
+    return "\n".join([summary] + out) if out else None
+
+cb = ContextBuilder(budget=400)
+cb.add("rules", "You are Acme's support assistant. Be concise. Cite the document id for every factual claim. " * 3, priority=0)
+cb.add("tools", json.dumps([{"name": "get_order", "description": "Look up an order", "input_schema": {"order_id": "int"}}]), priority=1)
+cb.add("question", "User: can I get a refund for order 1042, which arrived damaged?", priority=0)
+cb.add("docs:refund-policy", "[doc 17] Refunds: damaged items are refunded in full within 30 days of delivery. " * 4, priority=2)
+cb.add("docs:shipping", "[doc 4] Shipping times vary by region; express is 2 days. " * 6, priority=4)
+cb.add("history", "\n".join(f"turn {i}: user and agent discussed something" for i in range(40)), priority=3, compressible=keep_last_turns)
+prompt, used, log = cb.build()
+print(f"{used} of 400 tokens used"); print("\n".join(log))
+
+%%md
+### How position and distractors change what the model uses
+To measure ordering and "how many documents", we need a reader whose behaviour depends on them. The simulated reader below answers correctly with a probability that (a) is zero if the relevant document isn't in the context, (b) follows a U-shape over the document's position — highest at the edges, lowest in the middle — as reported by Liu et al. (2023), and (c) falls slowly as the number of distracting documents grows. The *shape* is from the literature; the exact numbers are illustrative.
+
+%%code
+def p_reader_correct(position, n_docs, edge=0.85, middle=0.55, distraction=0.006):
+    if position is None: return 0.03                                         # not in context: only a lucky guess
+    u = 0.0 if n_docs == 1 else abs(2 * position / (n_docs - 1) - 1)         # 1 at either end, 0 in the middle
+    return max(0.0, middle + (edge - middle) * u ** 2 - distraction * n_docs)
+
+# the retriever (notebook 40) finds the relevant document within the top k with these probabilities
+retriever_recall = {1: 0.55, 2: 0.68, 3: 0.75, 5: 0.84, 10: 0.92, 20: 0.96, 40: 0.98}
+def simulate(k, ordering, trials=4000, seed=1):
+    r = np.random.default_rng(seed + k); ok = 0                                     # same random draws for every ordering at a given k
+    for _ in range(trials):
+        if r.random() > retriever_recall[k]: pos = None
+        else:
+            rank = min(int(r.exponential(k / 4)), k - 1)                      # relevant doc tends to rank high, not always first
+            pos = {"as retrieved (best first)": rank, "best documents at both ends": (rank // 2 if rank % 2 == 0 else k - 1 - rank // 2),
+                   "reversed (best in the middle)": k // 2}[ordering]
+        ok += r.random() < p_reader_correct(pos, k)
+    return ok / trials
+ks = list(retriever_recall)
+for ordering in ["as retrieved (best first)", "best documents at both ends", "reversed (best in the middle)"]:
+    accs = [simulate(k, ordering) for k in ks]; plt.plot(ks, accs, "o-", label=ordering)
+    print(f"{ordering:>32}: " + "  ".join(f"k={k}:{a:.2f}" for k, a in zip(ks, accs)))
+plt.xscale("log"); plt.xlabel("documents put in the context (k)"); plt.ylabel("answer accuracy"); plt.legend(fontsize=7); plt.title("More context isn't always better"); plt.show()
+
+%%md
+Two lessons carry over to real systems:
+- **There is an optimal amount of context.** Too few documents and the answer often isn't there (retrieval recall); too many and the model loses it among distractors. Find the optimum by measuring, not by filling the window.
+- **Order is a free win.** Put the most relevant material where the model attends most (start or end), and the question last.
+
+Other context-engineering techniques you should know:
+| Technique | What it does |
+|---|---|
+| **Just-in-time retrieval** | give the agent search tools instead of pre-loading everything; it fetches what it needs when it needs it |
+| **Compaction / summarisation** | replace old turns and bulky tool outputs with compact summaries (notebook 32 §6 measured what that loses) |
+| **Tool-result trimming** | return only the fields the model needs, paginate long results |
+| **Structured note-taking** | the agent writes durable notes outside the window and re-reads them (section 5's progress file) |
+| **Sub-agent isolation** | delegate a sub-task to a fresh context; get back a short result instead of the whole exploration (section 4) |
+| **Stable prefix** | keep rules, tools and examples identical between calls so they can be cached (section 2) |
+
+## 2. Prompt caching
+
+Many requests share a long **prefix**: the same system prompt, tool definitions and few-shot examples, or the same document asked about repeatedly. Processing that prefix (prefill) is most of the cost of a short question. **Prompt caching** keeps the prefix's KV cache (notebook 33) and reuses it for any later request that starts with exactly the same tokens.
+
+Measured on a real transformer: prefill a 1,500-token shared prefix plus a 30-token question, with and without reusing the cached prefix.
+
+%%code
+class Attn(nn.Module):
+    def __init__(self, d, h):
+        super().__init__(); self.h, self.hd = h, d // h; self.qkv = nn.Linear(d, 3 * d); self.o = nn.Linear(d, d)
+    def forward(self, x, cache=None):
+        B, T, D = x.shape; q, k, v = self.qkv(x).view(B, T, 3, self.h, self.hd).permute(2, 0, 3, 1, 4)
+        past = 0
+        if cache is not None and "k" in cache: past = cache["k"].shape[2]; k = torch.cat([cache["k"], k], 2); v = torch.cat([cache["v"], v], 2)
+        if cache is not None: cache["k"], cache["v"] = k, v
+        mask = torch.ones(T, past + T, dtype=torch.bool).tril(past)                 # causal, offset by the cached length
+        return self.o(F.scaled_dot_product_attention(q, k, v, attn_mask=mask).transpose(1, 2).reshape(B, T, D))
+class Layer(nn.Module):
+    def __init__(self, d, h): super().__init__(); self.n1, self.n2 = nn.LayerNorm(d), nn.LayerNorm(d); self.a = Attn(d, h); self.m = nn.Sequential(nn.Linear(d, 4 * d), nn.GELU(), nn.Linear(4 * d, d))
+    def forward(self, x, cache=None): x = x + self.a(self.n1(x), cache); return x + self.m(self.n2(x))
+class LM(nn.Module):
+    def __init__(self, V=1000, d=256, L=4, h=8, ctx=2048):
+        super().__init__(); self.e = nn.Embedding(V, d); self.p = nn.Embedding(ctx, d); self.L = nn.ModuleList([Layer(d, h) for _ in range(L)]); self.out = nn.Linear(d, V)
+    def forward(self, ids, caches=None, start=0):
+        x = self.e(ids) + self.p(torch.arange(start, start + ids.shape[1]))
+        for i, l in enumerate(self.L): x = l(x, None if caches is None else caches[i])
+        return self.out(x)
+torch.manual_seed(0); lm = LM().eval()
+prefix = torch.randint(0, 1000, (1, 1500)); questions = [torch.randint(0, 1000, (1, 30)) for _ in range(5)]
+with torch.inference_mode():
+    t0 = time.perf_counter(); prefix_cache = [dict() for _ in lm.L]; lm(prefix, prefix_cache); t_prefix = time.perf_counter() - t0
+    cold, warm, same = [], [], []
+    for q in questions:
+        t0 = time.perf_counter(); full = lm(torch.cat([prefix, q], 1))[:, -1]; cold.append(time.perf_counter() - t0)
+        caches = [{"k": c["k"].clone(), "v": c["v"].clone()} for c in prefix_cache]
+        t0 = time.perf_counter(); cached = lm(q, caches, start=1500)[:, -1]; warm.append(time.perf_counter() - t0)
+        same.append(torch.allclose(full, cached, atol=1e-4))
+print(f"building the prefix cache once: {t_prefix * 1e3:.0f} ms")
+print(f"time to first token per question — without cache {np.median(cold) * 1e3:.0f} ms, with cached prefix {np.median(warm) * 1e3:.0f} ms "
+      f"({np.median(cold) / np.median(warm):.0f}× faster); identical outputs: {all(same)}")
+
+%%md
+Identical outputs, a large drop in time to first token. Providers pass this on as a **price discount for cached input tokens** (and sometimes a small premium for writing the cache). The multipliers below are illustrative — read your provider's current pricing.
+
+%%code
+def cost_per_request(prefix_tok, suffix_tok, out_tok, hit, price_in=3e-6, price_out=15e-6, write_mult=1.25, read_mult=0.10):
+    prefix_cost = prefix_tok * price_in * (read_mult if hit else write_mult)
+    return prefix_cost + suffix_tok * price_in + out_tok * price_out
+for hit_rate in [0.0, 0.5, 0.9, 0.99]:
+    c = hit_rate * cost_per_request(5000, 200, 300, True) + (1 - hit_rate) * cost_per_request(5000, 200, 300, False)
+    print(f"cache hit rate {hit_rate:>4.0%}: ${c * 1000:.2f} per 1,000 requests  (no caching at all: ${cost_per_request(5000, 200, 300, False, write_mult=1.0) * 1000:.2f})")
+
+%%md
+### Layout decides the hit rate
+A cache hit needs an **exact prefix match**, block by block. Anything that changes between requests — a timestamp, the user's name, a shuffled tool list — must come *after* the stable part, or every request misses. Simulate a stream of requests with prefix caching in 64-token blocks (as serving engines do), under three prompt layouts.
+
+%%code
+def block_hashes(token_list, block=64):
+    hs, h = [], hashlib.sha256()
+    for i in range(0, len(token_list) - len(token_list) % block, block):
+        h.update(" ".join(token_list[i:i + block]).encode()); hs.append(h.copy().hexdigest())      # hash of the whole prefix up to this block
+    return hs
+SYSTEM = ["sys"] * 3000; TOOLS_DEF = [f"tool{i // 150}" for i in range(1500)]; EXAMPLES = ["ex"] * 2000   # 10 tool definitions of 150 tokens
+def layout(kind, user, t):
+    stamp = [f"time{t}"] * 8; uname = [f"user{user}"] * 8; question = [f"q{t}_{i}" for i in range(150)]
+    if kind == "timestamp first": return stamp + SYSTEM + TOOLS_DEF + EXAMPLES + uname + question
+    if kind == "tools shuffled":                                                     # tool list built from an unordered set: order varies per request
+        tools = [TOOLS_DEF[i * 150:(i + 1) * 150] for i in range(10)]; random.Random(t).shuffle(tools)
+        return SYSTEM + [tok for tl in tools for tok in tl] + EXAMPLES + uname + question
+    return SYSTEM + TOOLS_DEF + EXAMPLES + uname + stamp + question                        # stable first, volatile last
+for kind in ["timestamp first", "tools shuffled", "stable prefix first"]:
+    cache, hit_tokens, total = set(), 0, 0
+    for t in range(300):
+        hs = block_hashes(layout(kind, user=t % 20, t=t)); n_hit = 0
+        for h in hs:
+            if h in cache: n_hit += 1
+            else: break
+        cache.update(hs); hit_tokens += n_hit * 64; total += len(layout(kind, t % 20, t))
+    print(f"{kind:>20}: {hit_tokens / total:.0%} of input tokens served from cache")
+
+%%md
+## 3. Model routing
+
+Most traffic is easy. Sending every request to the strongest (slowest, most expensive) model wastes money; sending everything to a small model fails on the hard ones. **Routing** picks a model per request. Two designs:
+- **Router**: a cheap classifier predicts whether the small model will do; trained on requests labelled by whether the small model's answer was good enough.
+- **Cascade**: try the small model first; if a check fails (a verifier, low confidence, invalid output), escalate. Pays twice on escalated requests, but needs no router training.
+
+The simulated workload: requests with a hidden difficulty; the small model's success probability falls quickly with difficulty, the large model's slowly. Observable features correlate with difficulty imperfectly (length, presence of code, multi-part questions).
+
+%%code
+N_req = 6000; rr = np.random.default_rng(3)
+difficulty = rr.beta(1.4, 3.0, N_req)                                             # most requests are easy
+feats = np.c_[difficulty * 400 + rr.normal(0, 60, N_req),                         # length (tokens)
+              (rr.random(N_req) < difficulty * 0.8).astype(float),                # contains code
+              rr.poisson(1 + 3 * difficulty), rr.normal(difficulty, 0.25, N_req)] # number of sub-questions, keyword score
+p_small = 1 / (1 + np.exp((difficulty - 0.35) * 14)); p_large = 1 / (1 + np.exp((difficulty - 0.85) * 10))
+ok_small, ok_large = rr.random(N_req) < p_small, rr.random(N_req) < p_large
+COST_S, COST_L = 1.0, 15.0                                                          # relative cost per request
+tr_, te_ = np.arange(N_req) < 4000, np.arange(N_req) >= 4000
+
+from sklearn.linear_model import LogisticRegression
+router = LogisticRegression(max_iter=2000).fit(feats[tr_], ok_small[tr_])           # predicts "small model will succeed"
+p_ok = router.predict_proba(feats[te_])[:, 1]
+rows = [("always small", ok_small[te_].mean(), COST_S), ("always large", ok_large[te_].mean(), COST_L)]
+for thr in [0.3, 0.5, 0.7, 0.9]:
+    use_small = p_ok >= thr
+    rows.append((f"router, threshold {thr}", np.where(use_small, ok_small[te_], ok_large[te_]).mean(), np.where(use_small, COST_S, COST_L).mean()))
+verifier_catches = 0.85                                                             # the check catches 85% of small-model failures
+caught = (~ok_small[te_]) & (rr.random(te_.sum()) < verifier_catches)
+rows.append(("cascade (small → large if check fails)", np.where(caught, ok_large[te_], ok_small[te_]).mean(), COST_S + caught.mean() * COST_L))
+oracle = np.where(ok_small[te_], True, ok_large[te_]).mean()
+for name, acc, cost in rows: print(f"{name:>40}: accuracy {acc:.3f} | average cost {cost:5.2f}")
+print(f"{'oracle (perfect routing)':>40}: accuracy {oracle:.3f} | average cost {COST_S * ok_small[te_].mean() + COST_L * (~ok_small[te_]).mean():5.2f}")
+plt.scatter([r[2] for r in rows], [r[1] for r in rows]); [plt.annotate(r[0].replace("router, ", ""), (r[2], r[1]), fontsize=7) for r in rows]
+plt.xlabel("average cost per request"); plt.ylabel("accuracy"); plt.title("Routing: cost–quality trade-off"); plt.show()
+
+%%md
+A router recovers most of the large model's quality at a fraction of its cost; the threshold slides along the trade-off. The cascade does well when a good **check** exists (tests for code, schema validation, a verifier model) and badly when it doesn't — the check's catch rate is the whole design. In practice, routing also uses **reasoning effort** (notebook 38) as a second knob: same model, more thinking only for hard requests.
+
+## 4. Agent patterns
+
+### Workflows vs agents
+A **workflow** follows fixed code paths: your code decides the steps; the model fills them in (classify → retrieve → draft → check). An **agent** chooses its own next step in a loop. Workflows are cheaper, more predictable and easier to test; agents handle open-ended tasks whose steps can't be known in advance. **Choose a workflow when the steps are known**; reach for an agent only when they aren't. Common workflow shapes: prompt chaining, routing (section 3), parallelisation (fan out, then aggregate), orchestrator–workers, and evaluator–optimiser loops (section 5).
+
+### ReAct: reason, act, observe
+Most agent frameworks run a **ReAct** loop (Yao et al., 2022): the model writes a short **thought**, picks an **action** (a tool call), receives an **observation**, and repeats. Below, a simulated model works through a two-step question with a lookup tool and a calculator, printing the trace.
+
+%%code
+FACTS = {"population of Lisbon": 545_000, "population of Porto": 232_000, "area of Lisbon km2": 100, "area of Porto km2": 41}
+def tool_lookup(q): return FACTS.get(q, "not found")
+def tool_calc(expr): return eval(expr, {"__builtins__": {}})                       # demo only; never eval untrusted input
+def react_policy(question, observations):
+    """A scripted stand-in for an LLM: decides the next step from what it has observed so far."""
+    need = ["population of Lisbon", "area of Lisbon km2"]
+    for n in need:
+        if n not in observations: return f"I need the {n}.", ("lookup", n)
+    expr = f"{observations[need[0]]} / {observations[need[1]]}"
+    if "calc" not in observations: return "Now compute the density.", ("calc", expr)
+    return "I have the answer.", ("finish", f"about {observations['calc']:,.0f} people per km²")
+obs = {}
+for step in range(6):
+    thought, (action, arg) = react_policy("What is the population density of Lisbon?", obs)
+    print(f"Thought: {thought}\nAction: {action}[{arg}]")
+    if action == "finish": print(f"Answer: {arg}"); break
+    result = tool_lookup(arg) if action == "lookup" else tool_calc(arg)
+    obs["calc" if action == "calc" else arg] = result; print(f"Observation: {result}\n")
+
+%%md
+### Task planning: plan-then-execute vs step-by-step
+For multi-step tasks, an agent can **plan first** (decompose the goal into sub-tasks, then execute and check each) or **decide step by step** (pure ReAct). Planning reduces wandering and lets you check the plan before acting (a good point for human review); pure ReAct adapts better when early results change what's needed. The simulation: tasks of $n$ sub-goals; each step has a small chance of choosing a useless action; planning costs one extra call and sometimes produces a wrong plan, but makes off-track steps rarer and detectable.
+
+%%code
+def run_task(n, strategy, r):
+    calls, done, max_calls = 0, 0, 4 * n + 4
+    if strategy == "plan, then execute":
+        calls += 1
+        plan_ok = r.random() < 0.9
+        while done < n and calls < max_calls:
+            calls += 1; done += (r.random() < (0.93 if plan_ok else 0.6))
+            if not plan_ok and r.random() < 0.3: calls += 1; plan_ok = True           # a check reveals the bad plan → re-plan
+    else:
+        while done < n and calls < max_calls:
+            calls += 1; p_useful = 0.85 - 0.03 * done                                  # drifts as the history grows
+            done += r.random() < p_useful
+    return done >= n, calls
+r_ = random.Random(0)
+for n in [3, 6, 12]:
+    for s in ["step by step (ReAct)", "plan, then execute"]:
+        res = [run_task(n, s, r_) for _ in range(3000)]
+        print(f"{n:>2} sub-goals, {s:>21}: success {np.mean([a for a, _ in res]):.2f}, model calls {np.mean([c for _, c in res]):.1f}")
+
+%%md
+Both strategies finish when given enough steps; the difference is **cost**. On short tasks the plan is an extra call that buys little; on long tasks step-by-step drift accumulates (each step is a little more likely to wander as the history grows) and planning needs fewer calls. A plan is also a natural checkpoint for human review before anything is executed.
+
+### Memory: short-term, long-term, episodic
+The model itself remembers nothing between calls; **memory is managed by your code**:
+| Kind | What it holds | Implementation |
+|---|---|---|
+| **Short-term** (working) | this conversation | the context window itself, compacted when long |
+| **Long-term** (semantic) | durable facts about the user or domain ("prefers metric units") | a store queried by similarity or key, written by explicit "remember" steps |
+| **Episodic** | what happened in past runs, including **lessons from failures** | summaries of past episodes, retrieved when a similar task comes up |
+| **Procedural** | how to do recurring tasks | instructions/skills loaded on demand (section 5) |
+
+Episodic memory is what lets an agent stop repeating mistakes. Simulation: an agent faces a stream of tasks from 10 task types; each type has one trap it falls into 60% of the time unless a stored lesson for that type is retrieved into its context.
+
+%%code
+def run_with_memory(use_memory, n_tasks=400, r=None):
+    r = r or random.Random(1); lessons = {}; outcomes = []
+    for t in range(n_tasks):
+        kind = r.randrange(10)
+        trapped = r.random() < (0.05 if (use_memory and kind in lessons) else 0.6)
+        outcomes.append(not trapped)
+        if trapped and use_memory: lessons[kind] = f"lesson for type {kind}: check X before Y"   # write an episodic memory
+    return np.array(outcomes)
+for mem in (False, True):
+    o = run_with_memory(mem)
+    print(f"episodic memory {'on ' if mem else 'off'}: success first 50 tasks {o[:50].mean():.2f}, last 200 tasks {o[-200:].mean():.2f}")
+
+%%md
+The memory only helps if the lessons are **retrieved at the right time** and **correct** — a wrong lesson is repeated just as reliably. Memory also needs housekeeping: deduplication, expiry, and a way for users to see and delete what is stored about them.
+
+### Multi-agent systems
+Several specialised agents (researcher, coder, reviewer…) coordinated by a **supervisor** or a fixed graph. Benefits: each agent gets a **focused context** and can run **in parallel**. Costs: more tokens (each agent re-reads its own context), information lost at **hand-offs**, and errors that compound across the chain. The arithmetic of a sequential chain is unforgiving:
+
+%%code
+for p_handoff in [0.99, 0.95, 0.90]:
+    print(f"hand-off fidelity {p_handoff:.2f}: " + "  ".join(f"{n} agents → {p_handoff ** (n - 1):.2f}" for n in [2, 4, 6, 10]))
+# parallel fan-out with a supervisor: independent sub-tasks finish in max() time instead of sum()
+sub_times = rng.lognormal(3, 0.5, (2000, 5))
+print(f"\n5 independent sub-tasks: sequential {sub_times.sum(1).mean():.0f} s vs parallel sub-agents {sub_times.max(1).mean():.0f} s (+ the supervisor's own calls)")
+
+%%md
+Use multiple agents for **breadth** — independent sub-tasks that can run in parallel with isolated contexts (searching many sources, reviewing many files) — and keep **depth** (tightly coupled reasoning) in one agent. Multi-agent systems are much harder to debug: trace every hand-off (notebook 41).
+
+### Human-in-the-loop
+The agent pauses for a person's approval before **risky** actions: payments, deletions, external emails. Too few approvals and mistakes get through; too many and people approve without reading (**approval fatigue**). A risk-based policy asks only when it matters. Simulation: actions with a risk score; reviewers who catch 95% of bad actions when they get few requests, less as the request rate rises.
+
+%%code
+n_act = 5000; risk = rr.beta(1.2, 6, n_act); bad = rr.random(n_act) < risk * 0.5
+for thr in [0.0, 0.1, 0.2, 0.35, 1.01]:
+    ask = risk >= thr; share = ask.mean()
+    catch = 0.95 * (1 - 0.6 * share)                                                # attention falls as approvals become routine
+    harm = (bad & ~ask).sum() + (bad & ask & (rr.random(n_act) > catch)).sum()
+    print(f"ask when risk ≥ {thr:<4}: humans review {share:5.1%} of actions | bad actions executed {harm:>4} "
+          + ("(fully autonomous)" if thr > 1 else "(approve everything)" if thr == 0 else ""))
+
+%%md
+The best policy is neither extreme. In practice: put irreversible and high-impact actions behind approval, make approvals **specific** (show exactly what will happen), use permission scopes and deterministic gates for the rest (notebook 32), and log every decision.
+
+## 5. Loop engineering
+
+*Loop engineering* is a recent practitioner term for designing the **outer loop** around an agent so it can work toward a goal with little supervision: act, **check the result**, adjust, repeat until done. The components that have emerged:
+| Component | Role |
+|---|---|
+| **Trigger / schedule** | what starts the loop (a cron schedule, an event, a queue) |
+| **Verifier** | an objective check of progress: tests, a type checker, a schema, a separate reviewer agent |
+| **Hooks** | code that runs automatically before/after events (block a dangerous command; run the linter after every edit) |
+| **Progress file ("spine")** | durable state outside the context: what's done, what failed and why, what's next |
+| **Skills** | reusable task instructions the agent loads only when relevant (procedural memory) |
+| **Sub-agents** | delegate research or review to a fresh context; a separate **checker** agent avoids grading your own work |
+| **Isolation (worktrees)** | parallel agents work on separate copies, so they don't overwrite each other |
+| **Budgets and stop rules** | max iterations, max cost, and "stop and ask a human" conditions |
+
+We'll build a loop on a task with an objective verifier: a set of small functions, each with unit tests; a simulated "coder" proposes fixes and makes realistic mistakes. Then switch components on and off.
+
+%%code
+SPEC = {   # function name -> (reference implementation, test inputs)
+    "clamp": (lambda x: max(0, min(10, x)), [-5, 0, 3, 10, 12]),
+    "is_leap": (lambda y: y % 4 == 0 and (y % 100 != 0 or y % 400 == 0), [1900, 2000, 2024, 2023]),
+    "fizz": (lambda n: "FizzBuzz" if n % 15 == 0 else "Fizz" if n % 3 == 0 else "Buzz" if n % 5 == 0 else str(n), [3, 5, 15, 7]),
+    "median3": (lambda a: sorted(a)[1], [(1, 2, 3), (3, 1, 2), (2, 2, 1)]),
+    "sign": (lambda x: (x > 0) - (x < 0), [-3, 0, 4]),
+    "safe_div": (lambda ab: None if ab[1] == 0 else ab[0] / ab[1], [(1, 2), (3, 0), (0, 5)]),
+}
+BUGGY = {   # plausible wrong versions the simulated coder may produce
+    "clamp": [lambda x: max(0, min(9, x)), lambda x: min(0, max(10, x))],
+    "is_leap": [lambda y: y % 4 == 0, lambda y: y % 4 == 0 and y % 100 != 0],
+    "fizz": [lambda n: "Fizz" if n % 3 == 0 else "Buzz" if n % 5 == 0 else str(n)],
+    "median3": [lambda a: sorted(a)[0], lambda a: a[1]],
+    "sign": [lambda x: 1 if x > 0 else -1],
+    "safe_div": [lambda ab: ab[0] / ab[1] if ab[1] else 0],
+}
+def run_tests(name, impl):
+    ref, cases = SPEC[name]; fails = []
+    for c in cases:
+        try: ok = impl(c) == ref(c)
+        except Exception: ok = False
+        if not ok: fails.append(c)
+    return fails
+
+class SimCoder:
+    """Stand-in for an LLM coder: right 55% of the time per attempt, better if told which test failed,
+    and it won't repeat a bug it has been told about (if that information reaches its context)."""
+    def __init__(self, r): self.r = r
+    def attempt(self, name, feedback, tried):
+        p_right = 0.55 + (0.25 if feedback else 0.0)
+        options = [b for i, b in enumerate(BUGGY[name]) if i not in tried]
+        if self.r.random() < p_right or not options: return "correct", SPEC[name][0]
+        i = BUGGY[name].index(self.r.choice(options)); return i, BUGGY[name][i]
+    def claims_done(self): return self.r.random() < 0.9                            # it usually believes it succeeded
+
+def loop(config, r, max_iters=12):
+    """Return (all functions correct?, iterations used). config: verifier, progress_file, hooks."""
+    coder = SimCoder(r); state = {n: {"done": False, "pending": False, "tried": set(), "feedback": None, "last": None} for n in SPEC}
+    impls = {}
+    def run_suite():
+        for m in impls:
+            fails = run_tests(m, impls[m]); state[m]["done"] = not fails; state[m]["pending"] = False
+            if config["progress_file"] and fails:
+                state[m]["feedback"] = f"failed on {fails}"
+                if state[m]["last"] != "correct": state[m]["tried"].add(state[m]["last"])
+    for it in range(1, max_iters + 1):
+        todo = [n for n in SPEC if not state[n]["done"]]
+        if not todo: it -= 1; break
+        if config["verifier"] == "tests" and config["progress_file"] and not config["hooks"] and all(state[m]["pending"] for m in todo):
+            run_suite(); continue                                                    # nothing left to try: the agent spends this turn running the suite
+        if config["progress_file"]:                                                  # the spine says what's done and what awaits a test run
+            n = ([m for m in todo if not state[m]["pending"]] or todo)[0]
+        else: n = r.choice(list(SPEC))                                               # without a spine, it loses track of what's done
+        tried = state[n]["tried"] if config["progress_file"] else set()
+        label, impl = coder.attempt(n, state[n]["feedback"] if config["progress_file"] else None, tried)
+        impls[n] = impl; state[n]["last"] = label
+        if config["hooks"]:                                                          # post-edit hook: run that function's tests now
+            fails = run_tests(n, impl)
+            state[n]["feedback"] = f"failed on {fails}" if fails else None
+            if fails and label != "correct": state[n]["tried"].add(label)
+            state[n]["done"] = not fails
+        elif config["verifier"] == "tests":                                          # CI runs the test suite every 3rd iteration
+            state[n]["pending"] = True
+            if it % 3 == 0: run_suite()
+        else:                                                                        # self-report: trust the agent's claim
+            state[n]["done"] = coder.claims_done()
+    else:
+        it = max_iters
+    all_ok = all(n in impls and not run_tests(n, impls[n]) for n in SPEC)          # what the test suite reports at the end
+    return all_ok, it, impls
+
+configs = {
+    "agent judges its own work":            dict(verifier="self", progress_file=False, hooks=False),
+    "+ tests as verifier":                  dict(verifier="tests", progress_file=False, hooks=False),
+    "+ progress file (spine)":              dict(verifier="tests", progress_file=True, hooks=False),
+    "+ post-edit test hook (feedback now)": dict(verifier="tests", progress_file=True, hooks=True),
+}
+for name, cfg in configs.items():
+    res = [loop(cfg, random.Random(s)) for s in range(1000)]
+    ok = np.array([all(n in impls and not run_tests(n, impls[n]) for n in SPEC) for _, _, impls in res]); its = np.array([b for _, b, _ in res])
+    print(f"{name:>38}: all tests pass {ok.mean():.1%} | iterations used {its.mean():.1f} (budget 12)")
+
+%%md
+Each component addresses one failure:
+- **Self-assessment is unreliable**: the agent claims success it didn't achieve (as in notebook 32 §8). An **objective verifier** (tests) fixes the *measurement*.
+- Without a **progress file**, the agent loses track of what is done and what was tried, and spends its budget re-doing work and repeating known bugs.
+- A **post-edit hook** gives feedback at once, with the specific failing case, so the next attempt is better informed and fewer iterations are wasted.
+
+### A separate checker, and isolation for parallel agents
+Two more components, each with a small measurement.
+- **Separate checker.** When no automated test exists, a second agent reviews the work. A reviewer that shares the author's context tends to share its blind spots; a fresh-context reviewer catches more (we simulate correlated vs independent errors).
+- **Isolation.** Parallel agents editing the same files overwrite each other. Giving each its own copy (git **worktrees**) and merging at the end turns silent overwrites into visible, resolvable merge conflicts.
+
+%%code
+r = np.random.default_rng(5); n_items = 20000
+author_wrong = r.random(n_items) < 0.2
+shared_blind = r.random(n_items) < 0.7                                              # a same-context reviewer shares the author's blind spot 70% of the time
+same_ctx_catch = author_wrong & ~shared_blind & (r.random(n_items) < 0.8)
+fresh_catch = author_wrong & (r.random(n_items) < 0.8)
+print(f"errors caught — same-context self-review {same_ctx_catch.sum() / author_wrong.sum():.0%} | fresh-context checker agent {fresh_catch.sum() / author_wrong.sum():.0%}")
+
+def parallel_edits(n_agents, n_files, isolated, trials=2000, r=random.Random(7)):
+    lost = conflicts = 0
+    for _ in range(trials):
+        touched = [set(r.sample(range(n_files), 3)) for _ in range(n_agents)]
+        overlaps = sum(len(a & b) for i, a in enumerate(touched) for b in touched[i + 1:])
+        if isolated: conflicts += overlaps                                           # surfaced at merge time, resolved deliberately
+        else: lost += overlaps                                                       # last writer wins: someone's work silently disappears
+    return lost / trials, conflicts / trials
+for iso in (False, True):
+    lost, conf = parallel_edits(4, 30, iso)
+    print(f"4 agents, 30 files, {'separate worktrees' if iso else 'one shared checkout'}: silently lost edits per run {lost:.2f} | visible merge conflicts {conf:.2f}")
+
+%%md
+### Putting a loop together
+A minimal production loop, in outline (this is the shape behind autonomous coding agents and scheduled agent jobs):
+
+```text
+trigger (schedule / event / queue)
+  └─ load skills relevant to the task; read the progress file
+     repeat until done or budget exhausted:
+        plan the next small step  (write it to the progress file)
+        act through tools         (pre-tool hooks: permissions, dangerous-command blocks)
+        check                     (post-tool hooks: tests, linters, schema checks; a fresh-context reviewer for judgment calls)
+        record                    (what changed, what failed and why → progress file)
+     if stuck: stop and ask a human (with the progress file as the summary)
+  └─ open a pull request / write a report — never "done" without the verifier passing
+```
+
+What makes a loop trustworthy is the **verifier**: if success can't be checked objectively, the loop can't run unattended — keep a human in it.
+
+## Pitfalls
+- **Filling the window because you can.** Measure accuracy against context size; more documents can make answers worse.
+- **Volatile content at the top of the prompt** (timestamps, user names): it silently destroys cache hit rates.
+- **Routing without a quality metric** on the routed traffic: you'll save money and not notice the drop.
+- **Agents for fixed processes**: use a workflow when the steps are known.
+- **Multi-agent chains without tracing**: errors compound across hand-offs and become impossible to localise.
+- **Approval prompts for everything**: people stop reading them. Gate by risk.
+- **Loops that trust the agent's own "done"**: require an objective verifier, a budget and a stop-and-ask rule.
+
+## Exercises
+
+**1.** In the context simulation, at which $k$ does accuracy peak for the "as retrieved" ordering, and why does it fall afterwards even though retrieval recall keeps rising?
+
+**2.** Change the cache layout so the user's name comes before the tool definitions. What hit rate do you get, and why?
+
+**3.** In the loop simulation, what happens to the "tests as verifier" configuration if the test suite only covers half of the functions?
+
+%%code
+# Exercise 1
+accs = [simulate(k, "as retrieved (best first)") for k in ks]
+print(f"Ex 1: peak at k = {ks[int(np.argmax(accs))]} ({max(accs):.2f}); beyond it, each extra distractor costs more than the small recall gain")
+
+# Exercise 2
+def layout_user_early(user, t): return SYSTEM + [f"user{user}"] * 8 + TOOLS_DEF + EXAMPLES + [f"q{t}_{i}" for i in range(150)]
+cache, hit, tot = set(), 0, 0
+for t in range(300):
+    hs = block_hashes(layout_user_early(t % 20, t)); n = 0
+    for h in hs:
+        if h in cache: n += 1
+        else: break
+    cache.update(hs); hit += n * 64; tot += len(layout_user_early(t % 20, t))
+print(f"Ex 2: user name before the tools → {hit / tot:.0%} cached: everything after the first differing block is unique per user (20 copies)")
+
+# Exercise 3
+half = set(list(SPEC)[:3])
+_orig_run_tests = run_tests
+def run_tests(name, impl): return _orig_run_tests(name, impl) if name in half else []      # untested functions always "pass"
+res = [loop(configs["+ tests as verifier"], random.Random(s)) for s in range(1000)]
+run_tests = _orig_run_tests
+reported = np.mean([a for a, _, _ in res])
+truly_ok = np.mean([all(n in impls and not run_tests(n, impls[n]) for n in SPEC) for _, _, impls in res])
+print(f"Ex 3: with half the functions untested, the loop reports success in {reported:.0%} of runs but is actually right in {truly_ok:.0%} — "
+      "verifier coverage bounds what an unattended loop can be trusted with")
+
+%%md
+## Key takeaways
+- **Context engineering**: treat the window as a prioritised budget; order matters (edges > middle); there is an optimal amount of retrieved context; compact, isolate and fetch just-in-time.
+- **Prompt caching** reuses the KV cache of an identical prefix — big latency and cost savings — but only if stable content comes first.
+- **Routing** sends easy requests to cheap models; a **cascade** works when a reliable check exists.
+- **Workflows** when steps are known, **agents** when they aren't; **ReAct** is the base loop; **planning**, **memory** (short-term, long-term, episodic, procedural), **multi-agent** fan-out and **human approval** each solve one problem and add cost or risk.
+- **Loop engineering** = an objective **verifier**, **hooks**, a **progress file**, **skills**, fresh-context **checkers**, **isolation** for parallel work, and budgets with a stop-and-ask rule.
+
+**Interview track:** `GenAI_Engineering_Notes.md` Part 10 · next: notebook 40 (advanced RAG and its evaluation).

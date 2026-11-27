@@ -1,5 +1,26 @@
 # Changelog
 
+## 2026-11-27 — Part 8: applied LLM engineering (the "50 most-asked GenAI concepts")
+
+Prompted by a request to cover all current GenAI/LLM interview topics — including context engineering, loop engineering and agent harnesses, graphs and ontologies — checked against a list of 50 commonly asked concepts.
+
+### Added — notebooks
+- **38 · Prompting, decoding and structured outputs**: encoder vs decoder masks, the context window, temperature/top-k/top-p/min-p, streaming and TTFT, in-context learning measured against least squares (Garg et al.), chain-of-thought vs direct answers on the same model and budget, reasoning budgets, chat templates and the instruction hierarchy, JSON Schema validation, constrained decoding from scratch, tool-calling round trips.
+- **39 · Context engineering and agent patterns**: a budgeted context builder, a lost-in-the-middle simulation, prompt caching with real KV reuse and cache-friendly prompt layouts, model routing vs cascades, workflows vs agents, ReAct, plan-then-execute, episodic memory, multi-agent hand-off loss, human-in-the-loop thresholds, and **loop engineering** (verifiers, hooks, progress files, fresh-context checkers, worktree isolation) measured on a simulated coding agent.
+- **40 · Advanced RAG and evaluation**: chunking strategies, HNSW from scratch vs hnswlib vs FAISS (IVF and flat), BM25 + dense hybrid with RRF, a learned reranker, query rewriting (expansion, multi-query, HyDE), citation verification, agentic multi-hop RAG, and context precision/recall, faithfulness and answer relevancy.
+- **41 · LLMOps**: fine-tuning vs RAG on trained, new and updated facts, hallucination measured, LoRA with merging, QLoRA with NF4 from scratch, eval sets with paired tests and a regression gate, LLM-as-judge biases and Cohen's κ, tracing from scratch and with the OpenTelemetry SDK (GenAI conventions), PII redaction, an injection classifier tested on unseen attack styles, the OWASP Top 10 for LLM applications (2025).
+- **42 · Knowledge graphs and ontologies**: a triple store and pattern matching from scratch, RDF/SPARQL (rdflib), RDFS/OWL reasoning from scratch and with owlrl, inconsistency detection, SHACL validation (pyshacl), shortest paths, PageRank (checked against networkx), communities, TransE link prediction with filtered MRR/Hits@k, entity resolution, GraphRAG vs vector RAG on multi-hop and aggregate questions.
+
+### Added — notes and indexes
+- `GenAI_Engineering_Notes.md` Parts 9–12 (one per notebook topic) and **Part 13: the 50 most-asked GenAI interview concepts**, each with a one-line answer and pointers to the notebook section and notes.
+- `AI_Foundations_Notes.md` §6.7: knowledge representation, ontologies, description logics, OWL 2 profiles, open-world semantics.
+- Review-log entry for 2026-11-27 with primary links (OWASP 2025, OpenTelemetry GenAI conventions, Liu et al., Garg et al., ReAct, HNSW, RRF, HyDE, RAGAS, Zheng et al., QLoRA, GraphRAG, SHACL).
+- COVERAGE rows for every new topic; the knowledge-representation gap is closed.
+- Requirements: `jsonschema`, `hnswlib`, `faiss-cpu`, `opentelemetry-sdk`, `rdflib`, `owlrl`, `pyshacl` (versions in `requirements-lock.txt`).
+
+### Limits
+- No real LLM is available here (huggingface.co is blocked), so these notebooks use tiny transformers trained in the notebook or clearly labelled simulations (a long-context reader, an LLM judge, a coding agent). They demonstrate mechanisms and how to measure them; magnitudes will differ on real models.
+
 ## 2026-11-21 — Third review: R² scale bug, capstone rigour, notebook/source drift, review log
 
 ### Fixed

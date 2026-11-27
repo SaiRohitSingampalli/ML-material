@@ -94,7 +94,7 @@ Last reviewed: **2026-11-20**, against the tested environment in `requirements-l
 | Horn clauses, forward/backward chaining | 28 | AI_Foundations §6.4 | — | ✅ | ✅ | ✅ | ◐ | — | ✅ | D |
 | First-order logic, unification, Prolog | 28 | AI_Foundations §6.5 | — | ✅ | ◐ | ✅ | ◐ | ✅ | ✅ | I |
 | STRIPS planning and heuristics | 28 | AI_Foundations §6.6 | — | ✅ | ◐ | ✅ | ✅ | — | ✅ | D |
-| Knowledge representation (ontologies, description logics) | — | AI_Foundations §6.5 | — | ◐ | — | — | — | — | — | I |
+| Knowledge representation: RDF, SPARQL, RDFS/OWL ontologies, reasoning, SHACL | 42 | AI_Foundations §6.7, GenAI §11.7 | — | ✅ | ◐ | ✅ | ✅ | ✅ | ✅ | D |
 
 ## Deep learning
 
@@ -148,6 +148,23 @@ Last reviewed: **2026-11-20**, against the tested environment in `requirements-l
 | Context management and memory | 32 | GenAI §3.4 | — | ✅ | ◐ (cost model) | ✅ | ✅ | ✅ | ✅ | D |
 | Agent evaluation: state checks, pass^k, cost | 32 | GenAI §3.5 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
 | Agents with a real LLM | — | GenAI §3 | — | ◐ | — | ◐ (adapter sketch, not run) | — | — | — | I |
+| Sampling (temperature, top-k/p, min-p), streaming, encoder vs decoder | 38 | GenAI §9.1–9.3 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| In-context learning, chain-of-thought, reasoning budgets | 38 | GenAI §9.4–9.5 | — | ✅ | ◐ | ✅ (tiny trained models) | ✅ | ✅ | ✅ | D |
+| Chat templates, structured output, constrained decoding, tool calling | 38 | GenAI §9.6–9.8 | — | ✅ | ◐ | ✅ | ✅ | ✅ | ✅ | D |
+| Context engineering, lost-in-the-middle, prompt caching | 39 | GenAI §10.1–10.2 | — | ✅ | ◐ | ✅ (simulated reader; real KV reuse) | ✅ | ✅ | ✅ | D |
+| Model routing and cascades | 39 | GenAI §10.3 | — | ✅ | — | ✅ | ✅ | ✅ | ✅ | D |
+| Workflows vs agents, ReAct, planning, memory, multi-agent, HITL | 39 | GenAI §10.4–10.5 | — | ✅ | — | ✅ (simulated model) | ✅ | ✅ | ✅ | D |
+| Loop engineering: verifiers, hooks, progress files, sub-agents, worktrees | 39 | GenAI §10.6 | — | ✅ | — | ✅ (simulated coder) | ✅ | ✅ | ✅ | D |
+| Chunking, ANN (HNSW from scratch, hnswlib, FAISS IVF), hybrid search, RRF | 40 | GenAI §11.1–11.4 | — | ✅ | ◐ | ✅ | ✅ | ✅ | ✅ | D |
+| Reranking, query rewriting (multi-query, HyDE), citations, agentic RAG | 40 | GenAI §11.4–11.5 | — | ✅ | — | ✅ | ✅ | ✅ | ✅ | D |
+| RAG metrics: context precision/recall, faithfulness, answer relevancy | 40 | GenAI §11.6 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Knowledge-graph embeddings (TransE), entity resolution, graph analytics | 42 | GenAI §11.7 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| GraphRAG vs vector RAG | 42 | GenAI §11.8 | — | ✅ | — | ✅ | ✅ | ◐ | ✅ | D |
+| Fine-tuning vs RAG vs prompting; hallucination measured | 41 | GenAI §12.1–12.2 | — | ✅ | — | ✅ (tiny trained models) | ✅ | ✅ | ✅ | D |
+| LoRA (merge) and QLoRA (NF4, double quantisation) | 17, 41 | GenAI §12.3 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Eval sets, paired tests, regression gates, LLM-as-judge biases and κ | 41 | GenAI §12.4 | — | ✅ | ✅ | ✅ (simulated judge) | ✅ | ✅ | ✅ | D |
+| Observability: tracing, OpenTelemetry GenAI conventions | 41 | GenAI §12.5 | — | ✅ | — | ✅ | ◐ | — | ✅ | D |
+| Guardrails, PII redaction, injection detection, OWASP LLM Top 10 (2025) | 41 | GenAI §12.6 | — | ✅ | — | ✅ | ✅ | ◐ | ✅ | D |
 
 ## Production and systems
 
@@ -166,7 +183,8 @@ Last reviewed: **2026-11-20**, against the tested environment in `requirements-l
 - **Real-LLM experiments.** Everything runs offline on CPUs; agents use a simulated model and post-training uses a tiny GPT. Adapter code for real APIs is shown but not executed.
 - **Computer vision beyond classification** (detection, segmentation, tracking) and **audio/video generation** are introduced in the notes only.
 - **Graph neural networks** have a notebook but no interview-track notes yet.
-- **Knowledge representation** (ontologies, description logics) and **CRFs** are introduced, not implemented.
+- **CRFs** are introduced, not implemented. Description-logic reasoning beyond OWL 2 RL rules (tableau reasoners for full OWL DL) is described, not run.
+- **GenAI notebooks 38–42 use tiny trained models or clearly labelled simulations** (a judge, a reader, a coding agent) because no real LLM can be downloaded in the test environment; the mechanisms and measurements carry over, the magnitudes do not.
 - **Reasoning with chain-of-thought training** is described and set up as an exercise, not trained end to end.
 - Exercise solutions are in the notebooks themselves; there are no separate graded assessments.
 

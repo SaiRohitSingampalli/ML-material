@@ -9,7 +9,7 @@ Interview-track companion to notebooks 23–28. Dense on purpose: learn each top
 | 3 | Statistical learning theory | 25 |
 | 4 | Few labels, distribution shift, uncertainty | 26 |
 | 5 | Search and games | 27 |
-| 6 | Constraints, logic and planning | 28 |
+| 6 | Constraints, logic, planning and knowledge representation | 28, 42 |
 | 7 | Rapid-fire questions | — |
 
 <!-- toc -->
@@ -62,6 +62,7 @@ Interview-track companion to notebooks 23–28. Dense on purpose: learn each top
   - [6.4 Horn clauses](#64-horn-clauses)
   - [6.5 First-order logic](#65-first-order-logic)
   - [6.6 Planning](#66-planning)
+  - [6.7 Knowledge representation: semantic networks, ontologies and description logics](#67-knowledge-representation-semantic-networks-ontologies-and-description-logics)
 - [PART 7 — RAPID-FIRE QUESTIONS](#part-7--rapid-fire-questions)
 <!-- /toc -->
 
@@ -312,6 +313,9 @@ Objects, relations, quantifiers; **unification** (most general unifier; occurs c
 
 ## 6.6 Planning
 STRIPS/PDDL: preconditions, add and delete lists. Forward (progression) search with heuristics: **ignore-delete-lists** relaxation → $h_{max}$ (admissible), $h_{add}$ (not admissible, more informative), $h_{FF}$ (relaxed plan length). Blocks world, 6-block tower reversal: 807 → 14 expansions. Others: Graphplan, SATPlan, partial-order planning, **HTN** planning. LLM agents: let the model translate to PDDL/constraints, let a solver solve, then validate.
+
+## 6.7 Knowledge representation: semantic networks, ontologies and description logics
+Notebook 42 implements all of this. **Semantic networks / knowledge graphs** store facts as (subject, predicate, object) triples; **RDF** is the W3C data model (IRIs as global identifiers) and **SPARQL** its query language (triple patterns = joins). An **ontology** fixes a vocabulary of classes and properties with axioms: **RDFS** (`subClassOf`, `subPropertyOf`, `domain`, `range`) and **OWL** (transitive, symmetric, inverse and functional properties; disjoint and equivalent classes; cardinality and existential restrictions). OWL's semantics is a **description logic**: a decidable fragment of FOL with a **TBox** (terminology: class axioms) and an **ABox** (assertions about individuals); core reasoning tasks are subsumption, instance checking and consistency. Expressiveness costs tractability: $\mathcal{SROIQ}$ (OWL 2 DL) reasoning is N2EXPTIME-complete, so the **OWL 2 profiles** restrict it — **EL** (large class hierarchies, e.g. SNOMED CT; polynomial), **QL** (query rewriting to SQL), **RL** (forward-chaining rules, Datalog-like). OWL is **open-world** and has **no unique-name assumption**: missing facts are unknown, two names may denote the same individual, and `domain`/`range` infer types rather than reject data — closed-world validation is **SHACL**'s job. Older KR: frames (slots and defaults), production rules, and non-monotonic reasoning (defaults that can be retracted), which description logics deliberately avoid.
 
 ---
 

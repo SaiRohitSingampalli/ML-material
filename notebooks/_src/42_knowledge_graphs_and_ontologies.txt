@@ -1,0 +1,507 @@
+%%md
+# 42 · Knowledge Graphs and Ontologies — RDF, SPARQL, OWL Reasoning, SHACL, Embeddings and GraphRAG
+
+Vector search (notebook 40) finds text that *looks like* the question. A **knowledge graph** stores facts as explicit relationships — `(Alice, worksFor, Acme)` — so you can follow chains of relations, count, filter and reason exactly. An **ontology** says what kinds of things exist and how they may relate: "every Manager is an Employee", "worksFor links a Person to an Organisation". Together they power search engines' info boxes, drug-discovery graphs, fraud detection, enterprise data integration and, increasingly, **GraphRAG** for LLMs.
+
+| Section | Topic | Tools |
+|---|---|---|
+| 1 | Graphs as triples; a triple store and pattern matching from scratch | 🐍 |
+| 2 | RDF and SPARQL | 📦 rdflib |
+| 3 | Ontologies: RDFS/OWL classes, properties and **reasoning** | 🐍 rules → 📦 owlrl |
+| 4 | Validating data with **SHACL** shapes | 📦 pyshacl |
+| 5 | Graph analytics: paths, centrality, communities | 🔢 / 📦 networkx |
+| 6 | Knowledge-graph embeddings (**TransE**) and link prediction | 🔢 NumPy → PyTorch |
+| 7 | Entity resolution | 🐍 |
+| 8 | **GraphRAG** vs vector RAG on multi-hop and aggregate questions | 🐍 |
+
+Prerequisites: notebooks 20 (graph neural networks, optional), 40 (RAG).
+
+%%code
+import itertools, math, random, re, time
+from collections import Counter, defaultdict, deque
+import numpy as np
+import matplotlib.pyplot as plt
+plt.rcParams["figure.figsize"] = (5.5, 3.6)
+plt.rcParams["axes.grid"] = True; plt.rcParams["grid.alpha"] = 0.3
+random.seed(0); rng = np.random.default_rng(0)
+
+%%md
+## 1. A graph is a set of triples
+
+Every fact is a **triple** `(subject, predicate, object)`: an edge labelled *predicate* from node *subject* to node *object*. A **query** is a pattern of triples with variables, e.g. "`?p worksFor ?c . ?c locatedIn Lisbon`" — find every `?p`, `?c` that make both triples true. That's a join, done by matching one pattern at a time and carrying the variable bindings forward.
+
+We'll generate a small company world: people, companies, cities, countries, products and projects.
+
+%%code
+r = random.Random(1)
+FIRST = ["Ana", "Ben", "Chen", "Dara", "Eli", "Fay", "Gus", "Hana", "Ivo", "Jun", "Kai", "Lea", "Mo", "Nia", "Oto", "Pia", "Raj", "Sol", "Tia", "Uma"]
+LAST = ["Silva", "Okafor", "Kim", "Novak", "Haddad", "Berg", "Rossi", "Sato", "Costa", "Weber"]
+CITIES = {"Lisbon": "Portugal", "Porto": "Portugal", "Berlin": "Germany", "Munich": "Germany", "Osaka": "Japan", "Tokyo": "Japan", "Lagos": "Nigeria"}
+COMPANIES = ["Acme", "Globex", "Initech", "Umbrella", "Hooli", "Vandelay", "Stark", "Wayne", "Tyrell", "Cyberdyne"]
+PRODUCTS = [f"Product{i}" for i in range(20)]
+people = list(dict.fromkeys(f"{a}{b}" for a, b in itertools.product(FIRST, LAST)))
+r.shuffle(people); people = people[:120]
+
+triples = set()
+for city, country in CITIES.items(): triples |= {(city, "type", "City"), (city, "locatedIn", country), (country, "type", "Country")}
+company_city = {c: r.choice(list(CITIES)) for c in COMPANIES}
+for c in COMPANIES: triples |= {(c, "type", "Company"), (c, "locatedIn", company_city[c])}
+for i, p in enumerate(PRODUCTS): triples |= {(p, "type", "Product"), (p, "madeBy", COMPANIES[i % len(COMPANIES)])}
+employer = {}
+for p in people:
+    c = r.choice(COMPANIES); employer[p] = c
+    triples |= {(p, "type", "Person"), (p, "worksFor", c), (p, "livesIn", r.choice(list(CITIES)))}
+managers = {}
+for c in COMPANIES:
+    staff = [p for p in people if employer[p] == c]
+    boss = staff[0]; triples.add((boss, "type", "Manager"))
+    for s in staff[1:]: triples.add((s, "reportsTo", boss)); managers[s] = boss
+for p in r.sample(people, 60): triples.add((p, "knows", r.choice(people)))
+print(f"{len(triples):,} triples about {len({s for s, _, _ in triples}):,} entities with {len({p for _, p, _ in triples})} predicates")
+print(sorted(triples)[:5])
+
+%%code
+# 🐍 A tiny triple store: three indexes so any pattern with at least one fixed term is a dictionary lookup
+class TripleStore:
+    def __init__(self, triples=()):
+        self.spo, self.pos, self.osp = defaultdict(lambda: defaultdict(set)), defaultdict(lambda: defaultdict(set)), defaultdict(lambda: defaultdict(set))
+        self.n = 0
+        for t in triples: self.add(*t)
+    def add(self, s, p, o):
+        if o in self.spo[s][p]: return False
+        self.spo[s][p].add(o); self.pos[p][o].add(s); self.osp[o][s].add(p); self.n += 1; return True
+    def match(self, s=None, p=None, o=None):
+        if s is not None and p is not None: yield from ((s, p, x) for x in self.spo[s][p] if o is None or x == o)
+        elif p is not None and o is not None: yield from ((x, p, o) for x in self.pos[p][o])
+        elif s is not None: yield from ((s, pp, x) for pp, xs in self.spo[s].items() for x in xs if o is None or x == o)
+        elif o is not None: yield from ((x, pp, o) for x, ps in self.osp[o].items() for pp in ps)
+        elif p is not None: yield from ((x, p, y) for y, xs in self.pos[p].items() for x in xs)
+        else: yield from ((s, pp, x) for s, d in self.spo.items() for pp, xs in d.items() for x in xs)
+
+def query(store, patterns):
+    """Basic graph pattern matching: patterns are triples whose terms starting with '?' are variables."""
+    sols = [{}]
+    for pat in patterns:
+        new = []
+        for b in sols:
+            s, p, o = (b.get(t, t) if t.startswith("?") else t for t in pat)
+            for ts, tp, to in store.match(*(None if x.startswith("?") else x for x in (s, p, o))):
+                nb = dict(b)
+                if all(nb.setdefault(var, val) == val for var, val in zip((s, p, o), (ts, tp, to)) if var.startswith("?")): new.append(nb)
+        sols = new
+    return sols
+G = TripleStore(triples)
+q = [("?person", "worksFor", "?co"), ("?co", "locatedIn", "?city"), ("?city", "locatedIn", "Portugal"), ("?person", "livesIn", "Berlin")]
+res = query(G, q)
+print(f"people who work for a Portuguese company but live in Berlin: {len(res)}")
+for b in res[:4]: print("  ", b)
+
+%%md
+The order of patterns matters for speed: start with the most selective pattern (here `?city locatedIn Portugal` matches 2 triples) and the intermediate results stay small. Real query engines pick the order with cardinality estimates — the same join-ordering problem as SQL databases.
+
+## 2. RDF and SPARQL (📦 rdflib)
+
+**RDF** is the W3C standard for triples. Every name is an **IRI** (a globally unique identifier like `http://example.org/Acme`), so graphs from different sources can be merged without name clashes; values can be typed **literals** (`"42"^^xsd:integer`). **SPARQL** is its query language — the pattern matching above plus `FILTER`, `OPTIONAL`, aggregates, property paths and more. **Turtle** is the readable text format.
+
+%%code
+from rdflib import Graph, Namespace, Literal, RDF, RDFS, OWL, XSD
+EX = Namespace("http://example.org/")
+g = Graph(); g.bind("ex", EX)
+CLASS_OF = {"City": EX.City, "Country": EX.Country, "Company": EX.Company, "Product": EX.Product, "Person": EX.Person, "Manager": EX.Manager}
+for s, p, o in triples:
+    g.add((EX[s], RDF.type, CLASS_OF[o]) if p == "type" else (EX[s], EX[p], EX[o]))
+for p in people: g.add((EX[p], EX.age, Literal(r.randint(22, 64), datatype=XSD.integer)))
+print(f"{len(g):,} RDF triples. A few in Turtle:\n")
+mini = Graph(); mini.bind("ex", EX)
+for t in g.triples((EX[people[0]], None, None)): mini.add(t)
+print(mini.serialize(format="turtle"))
+
+%%code
+SPARQL = """
+PREFIX ex: <http://example.org/>
+SELECT ?country (COUNT(DISTINCT ?person) AS ?n) (AVG(?age) AS ?avg_age)
+WHERE {
+  ?person ex:worksFor ?co ; ex:age ?age .
+  ?co ex:locatedIn/ex:locatedIn ?country .          # property path: company → city → country
+  FILTER(?age >= 30)
+}
+GROUP BY ?country ORDER BY DESC(?n)
+"""
+for row in g.query(SPARQL): print(f"{row.country.split('/')[-1]:>9}: {int(row.n):>3} employees aged 30+, average age {float(row.avg_age):.1f}")
+
+chain = """
+PREFIX ex: <http://example.org/>
+SELECT ?boss WHERE { ex:%s ex:reportsTo+ ?boss }        # transitive closure with '+'
+""" % [p for p in people if p in managers][0]
+print("\nmanagement chain:", [str(b.boss).split("/")[-1] for b in g.query(chain)])
+
+%%md
+Same answers as hand-written joins, in a declarative language that works over any RDF data. Public knowledge graphs — Wikidata (~1.6 billion triples), DBpedia, UniProt for proteins — all answer SPARQL.
+
+**RDF vs property graphs.** The other popular model is the **labelled property graph** (Neo4j, queried with Cypher or the ISO standard **GQL**), where nodes and edges carry key–value properties directly. RDF is stronger at global identifiers, merging and formal semantics (ontologies, reasoning); property graphs are often more convenient for application data with edge properties (e.g. `since: 2021` on an employment edge, which RDF expresses with reification or RDF-star).
+
+## 3. Ontologies and reasoning
+
+An **ontology** is a formal vocabulary: classes, properties and axioms that constrain how they relate. The two W3C languages:
+- **RDFS**: `subClassOf`, `subPropertyOf`, `domain`, `range`.
+- **OWL**: adds `TransitiveProperty`, `inverseOf`, `SymmetricProperty`, `equivalentClass`, `disjointWith`, cardinalities, `sameAs` and more, with a formal logic (description logics) underneath.
+
+Axioms let a **reasoner** derive facts nobody stated. Our ontology:
+
+| Axiom | Meaning | Derives |
+|---|---|---|
+| `Manager subClassOf Employee`, `Employee subClassOf Person` | every manager is an employee and a person | class memberships |
+| `worksFor domain Employee`, `range Organisation` | whoever works for something is an employee; whatever is worked for is an organisation | types from usage |
+| `Company subClassOf Organisation` | | |
+| `locatedIn` is **transitive** | in Lisbon and Lisbon in Portugal ⇒ in Portugal | new edges |
+| `employs inverseOf worksFor` | | the reverse edges |
+| `reportsTo subPropertyOf worksWith`; `knows` is **symmetric** | | |
+
+### 🐍 Forward-chaining from scratch
+Apply each rule to all matching triples, add what it derives, repeat until nothing new appears (a **fixpoint**). That's how materialising reasoners (and Datalog engines) work.
+
+%%code
+ONTOLOGY = [("Manager", "subClassOf", "Employee"), ("Employee", "subClassOf", "Person"), ("Company", "subClassOf", "Organisation"),
+            ("worksFor", "domain", "Employee"), ("worksFor", "range", "Organisation"), ("locatedIn", "type", "TransitiveProperty"),
+            ("employs", "inverseOf", "worksFor"), ("reportsTo", "subPropertyOf", "worksWith"), ("knows", "type", "SymmetricProperty")]
+def reason(store, onto):
+    O = TripleStore(onto); rounds = 0; added_total = 0
+    while True:
+        rounds += 1; new = []
+        for a, _, b in O.match(p="subClassOf"): new += [(x, "type", b) for x, _, _ in store.match(p="type", o=a)]
+        for prop, _, c in O.match(p="domain"): new += [(x, "type", c) for x, _, _ in store.match(p=prop)]
+        for prop, _, c in O.match(p="range"): new += [(y, "type", c) for _, _, y in store.match(p=prop)]
+        for prop, _, sup in O.match(p="subPropertyOf"): new += [(x, sup, y) for x, _, y in store.match(p=prop)]
+        for prop, _, inv in O.match(p="inverseOf"): new += [(y, prop, x) for x, _, y in store.match(p=inv)]
+        for prop, _, _ in O.match(p="type", o="SymmetricProperty"): new += [(y, prop, x) for x, _, y in store.match(p=prop)]
+        for prop, _, _ in O.match(p="type", o="TransitiveProperty"):
+            new += [(x, prop, z) for x, _, y in list(store.match(p=prop)) for _, _, z in store.match(s=y, p=prop)]
+        added = sum(store.add(*t) for t in new); added_total += added
+        if not added: return rounds, added_total
+t0 = time.perf_counter(); rounds, n_new = reason(G, ONTOLOGY)
+print(f"derived {n_new:,} new triples in {rounds} rounds ({(time.perf_counter() - t0) * 1e3:.0f} ms); store now {G.n:,} triples")
+print("Employees:", len(list(G.match(p="type", o="Employee"))), "| Organisations:", sorted(x for x, _, _ in G.match(p="type", o="Organisation"))[:4], "…")
+print("Acme employs", len(list(G.match(s="Acme", p="employs"))), "people (no 'employs' triple was ever stated)")
+print("now answerable directly — people working in Portugal-located organisations, via the transitive edge:",
+      len(query(G, [("?p", "worksFor", "?c"), ("?c", "locatedIn", "Portugal")])))
+
+%%md
+### 📦 The same with owlrl (OWL 2 RL rules over rdflib)
+OWL 2 RL is the rule-based profile of OWL designed exactly for forward chaining over large data. `owlrl` implements it for rdflib graphs.
+
+%%code
+import owlrl
+onto = Graph(); onto.bind("ex", EX)
+onto.add((EX.Manager, RDFS.subClassOf, EX.Employee)); onto.add((EX.Employee, RDFS.subClassOf, EX.Person)); onto.add((EX.Company, RDFS.subClassOf, EX.Organisation))
+onto.add((EX.worksFor, RDFS.domain, EX.Employee)); onto.add((EX.worksFor, RDFS.range, EX.Organisation))
+onto.add((EX.locatedIn, RDF.type, OWL.TransitiveProperty)); onto.add((EX.employs, OWL.inverseOf, EX.worksFor))
+onto.add((EX.reportsTo, RDFS.subPropertyOf, EX.worksWith)); onto.add((EX.knows, RDF.type, OWL.SymmetricProperty))
+onto.add((EX.Person, OWL.disjointWith, EX.Organisation))
+kg = Graph(); kg.bind("ex", EX)
+for t in g: kg.add(t)
+for t in onto: kg.add(t)
+n0 = len(kg); t0 = time.perf_counter(); owlrl.DeductiveClosure(owlrl.OWLRL_Semantics).expand(kg)
+print(f"owlrl: {n0:,} → {len(kg):,} triples in {time.perf_counter() - t0:.1f} s (includes many generic OWL bookkeeping triples)")
+ask = lambda q: kg.query("PREFIX ex: <http://example.org/> PREFIX owl: <http://www.w3.org/2002/07/owl#> " + q)
+print("Acme employs:", len(list(ask("SELECT ?p WHERE { ex:Acme ex:employs ?p }"))),
+      "| employees:", len(list(ask("SELECT DISTINCT ?p WHERE { ?p a ex:Employee }"))),
+      "| matches our reasoner:", len(list(ask("SELECT ?p WHERE { ex:Acme ex:employs ?p }"))) == len(list(G.match(s="Acme", p="employs"))))
+
+bad = Graph(); [bad.add(t) for t in onto]
+bad.add((EX.Hooli2, EX.worksFor, EX.Bob)); bad.add((EX.Bob, RDF.type, EX.Person))         # a data error: Bob is a Person, but worksFor's range makes him an Organisation
+owlrl.DeductiveClosure(owlrl.OWLRL_Semantics).expand(bad)
+errors = [str(o) for s, p, o in bad if str(p).endswith("#error")]                        # owlrl records inconsistencies as error-message triples
+print("\ninconsistency detected:", bool(errors))
+for e in errors[:1]: print("  ", e[:140])
+
+%%md
+Reasoning **adds** knowledge (Acme `employs` 12 people although only `worksFor` was ever stated) and **checks** it: putting Bob in both `Person` and (via `range`) `Organisation`, which are declared disjoint, is flagged as an inconsistency. Note the **open-world assumption** of OWL: a missing fact is *unknown*, not false, and `domain`/`range` *infer* types rather than *reject* data — which surprises people coming from databases. For "this data must have X" checks you want SHACL.
+
+## 4. Validating data with SHACL
+
+**SHACL** (Shapes Constraint Language) describes what valid data looks like — required properties, cardinalities, datatypes, value ranges, allowed classes — and reports every violation (closed-world checks, like a database schema).
+
+%%code
+from pyshacl import validate
+SHAPES = """
+@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://example.org/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+ex:PersonShape a sh:NodeShape ; sh:targetClass ex:Person ;
+  sh:property [ sh:path ex:worksFor ; sh:minCount 1 ; sh:maxCount 1 ; sh:class ex:Company ] ;
+  sh:property [ sh:path ex:age ; sh:datatype xsd:integer ; sh:minInclusive 16 ; sh:maxInclusive 100 ] ;
+  sh:property [ sh:path ex:reportsTo ; sh:maxCount 1 ] .
+"""
+data = Graph()
+for t in g: data.add(t)
+data.add((EX.Zed, RDF.type, EX.Person))                                                  # no employer
+data.add((EX.Yara, RDF.type, EX.Person)); data.add((EX.Yara, EX.worksFor, EX.Lisbon)); data.add((EX.Yara, EX.age, Literal(230, datatype=XSD.integer)))
+data.add((EX[people[5]], EX.worksFor, EX.Globex)); data.add((EX[people[5]], EX.worksFor, EX.Acme))
+conforms, report, text = validate(data, shacl_graph=Graph().parse(data=SHAPES, format="turtle"))
+print("conforms:", conforms)
+for line in [l.strip() for l in text.splitlines() if l.strip().startswith(("Focus Node", "Message"))][:10]: print("  ", line.replace("http://example.org/", "ex:"))
+
+%%md
+SHACL found every planted error: a person with no employer, someone "working for" a city, an impossible age, and a person with more than one employer. In practice: **ontology (OWL/RDFS) for meaning and inference, SHACL for data quality** — run SHACL in the ingestion pipeline exactly like schema validation of JSON (notebook 38).
+
+## 5. Graph analytics
+
+Many questions are about **structure**: how are two entities connected? who is central? what are the clusters? Breadth-first search gives shortest paths; **PageRank** scores nodes by how much "importance" flows to them; **community detection** (Louvain, modularity maximisation) finds densely connected groups.
+
+%%code
+# 🐍 shortest path between two people, over any relation, with BFS
+adj = defaultdict(set)
+for s, p, o in triples:
+    if p != "type": adj[s].add((p, o)); adj[o].add((f"^{p}", s))                          # ^p = edge followed backwards
+def shortest_path(a, b):
+    prev = {a: None}; dq = deque([a])
+    while dq:
+        x = dq.popleft()
+        if x == b:
+            path = []
+            while prev[x]: px, rel = prev[x]; path.append(f"{px} -{rel}-> {x}"); x = px
+            return path[::-1]
+        for rel, y in adj[x]:
+            if y not in prev: prev[y] = (x, rel); dq.append(y)
+pa, pb = people[3], people[77]
+print(f"how is {pa} connected to {pb}?"); [print("  ", step) for step in shortest_path(pa, pb)]
+
+# 🔢 PageRank on the 'knows' + 'reportsTo' graph by power iteration
+nodes = people; ix = {p: i for i, p in enumerate(nodes)}; n = len(nodes)
+M = np.zeros((n, n))
+for s, p, o in triples:
+    if p in ("knows", "reportsTo") and s in ix and o in ix: M[ix[o], ix[s]] = 1
+out_deg = M.sum(0); M = np.where(out_deg > 0, M / np.maximum(out_deg, 1), 1 / n)          # dangling nodes spread evenly
+pr = np.full(n, 1 / n)
+for _ in range(100): pr = 0.15 / n + 0.85 * M @ pr
+import networkx as nx
+NX = nx.DiGraph([(s, o) for s, p, o in triples if p in ("knows", "reportsTo")]); NX.add_nodes_from(nodes)
+pr_nx = nx.pagerank(NX, alpha=0.85)
+top = np.argsort(-pr)[:10]
+print("\ntop-5 PageRank:", [(nodes[i], round(float(pr[i]), 4)) for i in top[:5]])
+print("matches networkx (to its 1e-6 convergence tolerance):", np.allclose([pr_nx[nodes[i]] for i in range(n)], pr, atol=1e-4),
+      f"| managers in the top 10: {sum((nodes[i], 'type', 'Manager') in triples for i in top)} of 10 (managers are {len(COMPANIES) / n:.0%} of people)")
+
+und = nx.Graph([(s, o) for s, p, o in triples if p in ("reportsTo", "knows")])
+comms = nx.community.louvain_communities(und, seed=0)
+purity = np.mean([Counter(employer[x] for x in c).most_common(1)[0][1] / len(c) for c in comms if len(c) > 3])
+shuffled = dict(zip(people, random.Random(5).sample([employer[p] for p in people], len(people))))
+chance = np.mean([Counter(shuffled[x] for x in c).most_common(1)[0][1] / len(c) for c in comms if len(c) > 3])
+print(f"\nLouvain found {len(comms)} communities; the majority company makes up {purity:.0%} of each on average (with company labels shuffled: {chance:.0%})")
+
+%%md
+Managers dominate the top of the ranking (their whole team points at them); the non-managers up there are people whom a manager "knows", so importance flows on to them — PageRank rewards being pointed at by important nodes, not just by many. Communities found from the reporting and acquaintance edges alone line up with companies far better than chance, blurred by the random cross-company "knows" edges. Graph neural networks (notebook 20) learn from this structure; graph analytics are the classic, interpretable baseline.
+
+## 6. Knowledge-graph embeddings: TransE and link prediction
+
+Real knowledge graphs are **incomplete**. **Link prediction** guesses missing facts: given `(Ana, worksFor, ?)`, rank all entities. **TransE** (Bordes et al., 2013) embeds every entity and relation as a vector so that for true triples **head + relation ≈ tail**:
+$$ \text{score}(h, r, t) = -\lVert \mathbf e_h + \mathbf r_r - \mathbf e_t \rVert, $$
+trained with a margin loss against **corrupted** triples (replace the head or tail with a random entity). Evaluated by **MRR** (mean reciprocal rank of the true answer) and **Hits@k**, in the *filtered* setting (other known true answers are not counted as errors).
+
+We hold out 15% of the `worksFor`, `livesIn` and `locatedIn` triples and try to predict them.
+
+%%code
+ents = sorted({s for s, _, _ in triples} | {o for _, p, o in triples if p != "type"}); E = {e: i for i, e in enumerate(ents)}
+rels = sorted({p for _, p, _ in triples if p != "type"}); R = {p: i for i, p in enumerate(rels)}
+facts = [(E[s], R[p], E[o]) for s, p, o in sorted(triples) if p != "type"]
+rr2 = random.Random(0); rr2.shuffle(facts)
+is_test = lambda f: rels[f[1]] in ("worksFor", "livesIn", "locatedIn") and rr2.random() < 0.15
+test = [f for f in facts if is_test(f)]; train_f = [f for f in facts if f not in set(test)]
+known = defaultdict(set)
+for h, rl, t in facts: known[(h, rl)].add(t)
+print(f"{len(ents)} entities, {len(rels)} relations, {len(train_f)} training and {len(test)} test triples")
+
+import torch
+def train_transe(dim=50, epochs=300, margin=1.0, lr=0.05, seed=0):
+    torch.manual_seed(seed)
+    ent = torch.nn.Embedding(len(ents), dim); rel = torch.nn.Embedding(len(rels), dim)
+    torch.nn.init.uniform_(ent.weight, -6 / dim ** 0.5, 6 / dim ** 0.5); torch.nn.init.uniform_(rel.weight, -6 / dim ** 0.5, 6 / dim ** 0.5)
+    opt = torch.optim.Adam(list(ent.parameters()) + list(rel.parameters()), lr)
+    T = torch.tensor(train_f)
+    for ep in range(epochs):
+        with torch.no_grad(): ent.weight.data = ent.weight.data / ent.weight.data.norm(dim=1, keepdim=True)     # TransE keeps entities on the unit sphere
+        h, rl, t = T.T; corrupt = torch.randint(0, len(ents), (len(T),)); head_side = torch.rand(len(T)) < 0.5
+        h2, t2 = torch.where(head_side, corrupt, h), torch.where(head_side, t, corrupt)
+        d_pos = (ent(h) + rel(rl) - ent(t)).norm(dim=1); d_neg = (ent(h2) + rel(rl) - ent(t2)).norm(dim=1)
+        loss = torch.relu(margin + d_pos - d_neg).mean(); opt.zero_grad(); loss.backward(); opt.step()
+    return ent.weight.detach().numpy(), rel.weight.detach().numpy()
+
+def evaluate_lp(score_fn):
+    ranks = []
+    for h, rl, t in test:
+        s = score_fn(h, rl).copy()
+        for other in known[(h, rl)] - {t}: s[other] = -np.inf                              # filtered setting
+        ranks.append(1 + int((s > s[t]).sum()))
+    ranks = np.array(ranks); return {"MRR": (1 / ranks).mean(), "Hits@1": (ranks <= 1).mean(), "Hits@10": (ranks <= 10).mean()}
+t0 = time.time(); ent_v, rel_v = train_transe(); print(f"trained TransE in {time.time() - t0:.1f} s")
+transe = lambda h, rl: -np.linalg.norm(ent_v[h] + rel_v[rl] - ent_v, axis=1)
+tail_freq = defaultdict(Counter)
+for _, rl, t in train_f: tail_freq[rl][t] += 1
+def popularity(h, rl):                                                                     # most frequent tail for that relation, ignoring h
+    s = np.zeros(len(ents)) + np.arange(len(ents)) * 1e-9
+    for t, c in tail_freq[rl].items(): s[t] += c
+    return s
+for name, fn in [("baseline: most frequent tail for the relation", popularity), ("TransE", transe)]:
+    m = evaluate_lp(fn); print(f"{name:>46}: MRR {m['MRR']:.3f} | Hits@1 {m['Hits@1']:.2f} | Hits@10 {m['Hits@10']:.2f}")
+per_rel = defaultdict(list)
+for f in test:
+    s = transe(f[0], f[1]).copy()
+    for o in known[(f[0], f[1])] - {f[2]}: s[o] = -np.inf
+    per_rel[rels[f[1]]].append(1 + int((s > s[f[2]]).sum()))
+print("TransE Hits@1 by relation:", {k: f"{np.mean(np.array(v) <= 1):.2f} (n={len(v)})" for k, v in per_rel.items()})
+
+%%md
+TransE predicts `worksFor` well, because structure gives the answer away: people who report to the same manager work for the same company, and the `reportsTo` edges are in the training graph. It does no better than chance (1 in 7 cities) on `livesIn` and on companies' `locatedIn`, which we generated **at random** — there is nothing to learn, and an honest link predictor should not invent it. (The frequency baseline's high Hits@10 just reflects that there are only 7 cities.) That's the key practical point: embeddings find *regularities*; predicted links are **candidates for review**, not facts.
+
+TransE can't model symmetric or one-to-many relations well (if $h + r ≈ t_1$ and $h + r ≈ t_2$, then $t_1 ≈ t_2$); successors such as DistMult, ComplEx and RotatE fix specific cases, and libraries like PyKEEN implement them all.
+
+## 7. Entity resolution
+
+Merging sources means deciding when two records are the **same real-world entity** ("Acme Corp." in one system, "ACME Corporation" in another). The pipeline: **normalise** names, **block** (only compare records sharing a cheap key, so you don't compare all pairs), **score** pairs with string similarity and attribute agreement, then **cluster** matches (transitive closure, or `owl:sameAs` links in RDF).
+
+%%code
+def norm(name): return re.sub(r"\b(inc|corp|corporation|ltd|llc|gmbh|sa|co|company|the)\b", "", re.sub(r"[^a-z0-9 ]", " ", name.lower())).split()
+def jaccard3(a, b):
+    g = lambda s: {s[i:i + 3] for i in range(len(s) - 2)}; A, B = g(" ".join(norm(a))), g(" ".join(norm(b)))
+    return len(A & B) / max(1, len(A | B))
+source_a = [("Acme Corp.", "Lisbon"), ("Globex Corporation", "Berlin"), ("Initech LLC", "Osaka"), ("Hooli Inc", "Tokyo"), ("Vandelay Industries", "Porto")]
+source_b = [("ACME Corporation", "Lisbon"), ("Globex", "Berlin"), ("Initech", "Osaka"), ("Hooli", "Munich"), ("Vandelay Ind.", "Porto"), ("Acne Ltd", "Lagos")]
+blocks = defaultdict(list)
+for src, recs in [("A", source_a), ("B", source_b)]:
+    for name, city in recs: blocks[norm(name)[0][:3]].append((src, name, city))
+pairs = [(x, y) for recs in blocks.values() for x in recs for y in recs if x[0] == "A" and y[0] == "B"]
+print(f"blocking: {len(pairs)} candidate pairs instead of {len(source_a) * len(source_b)}")
+for (_, na, ca), (_, nb, cb) in pairs:
+    s = 0.7 * jaccard3(na, nb) + 0.3 * (ca == cb)
+    print(f"  {na:>20} ~ {nb:<18} name sim {jaccard3(na, nb):.2f}, same city {ca == cb!s:<5} → score {s:.2f} {'MATCH' if s >= 0.8 else 'REVIEW' if s >= 0.5 else ''}")
+print("'Acne Ltd' was never compared: its blocking key 'acn' differs from 'acm'")
+
+%%md
+Blocking cut the comparisons from 30 to 5 — and kept "Acne Ltd" (a different company in Lagos) away from Acme without scoring it at all. The flip side: blocking on the first letters would also miss a real duplicate with a typo there, so real systems use several blocking keys. Hooli in Tokyo vs Munich, and "Vandelay Ind." with its abbreviated name, land in the **review** band — cases for a human or more attributes. At scale the scorer is a trained classifier on many such features, and the threshold trades false merges (dangerous: they corrupt the graph) against missed merges.
+
+## 8. GraphRAG: when retrieval should follow edges
+
+Vector RAG retrieves the top-k text chunks most similar to the question. That struggles with:
+- **multi-hop** questions ("In which country is the company that makes Product7 located?") — the answer is spread over chunks that don't mention each other's key words;
+- **aggregate** questions ("How many people work for Lisbon-based companies?") — the answer needs *all* relevant facts, not the top-k.
+
+**GraphRAG** builds a knowledge graph from the documents (with an LLM doing entity and relation extraction in real systems), then answers by **traversing** it (or generating a graph query) and passes the resulting facts to the LLM. Microsoft's GraphRAG (Edge et al., 2024) also summarises **communities** for global "what are the main themes?" questions.
+
+We compare the two retrieval strategies on the same corpus, with the generator held fixed (an extractive reader that can only use facts in its context), so differences come from retrieval alone.
+
+%%code
+TEMPL = {"worksFor": "{s} is employed at {o}.", "livesIn": "{s} has a home in {o}.", "locatedIn": "{s} is based in {o}.", "madeBy": "{s} is manufactured by {o}.",
+         "reportsTo": "{s} reports to {o}.", "knows": "{s} is acquainted with {o}."}
+docs = [TEMPL[p].format(s=s, o=o) for s, p, o in sorted(triples) if p in TEMPL]
+random.Random(3).shuffle(docs)                                                             # no accidental ordering for ties to exploit
+print(f"{len(docs)} one-fact documents, e.g. {docs[:2]}")
+from sklearn.feature_extraction.text import TfidfVectorizer
+vec = TfidfVectorizer(token_pattern=r"[A-Za-z0-9]+", stop_words="english").fit(docs); D = vec.transform(docs)
+def vector_retrieve(q, k=10):
+    sims = (D @ vec.transform([q]).T).toarray().ravel(); return [docs[i] for i in np.argsort(-sims)[:k]]
+def facts_from(texts):
+    out = set()
+    for t in texts:
+        for p, tpl in TEMPL.items():
+            m = re.fullmatch(tpl.replace("{s}", "(\\w+)").replace("{o}", "(\\w+)").replace(".", "\\."), t)
+            if m: out.add((m.group(1), p, m.group(2)))
+    return out
+
+def make_questions(n=60, seed=0):
+    rq = random.Random(seed); qs = []
+    for _ in range(n // 3):
+        pr_ = rq.choice(PRODUCTS); co = next(o for s, p, o in triples if s == pr_ and p == "madeBy")
+        qs.append(("multi-hop", f"Which country is the company that manufactures {pr_} in?", CITIES[company_city[co]], ("country_of_maker", pr_)))
+        city = rq.choice(list(CITIES))
+        qs.append(("aggregate", f"How many people are employed at companies based in {city}?", str(sum(company_city[employer[p]] == city for p in people)), ("count_city", city)))
+        pp = rq.choice([p for p in people if p in managers])
+        qs.append(("single-hop", f"Where is {pp} employed?", employer[pp], ("employer", pp)))
+    return qs
+QS = make_questions()
+
+def answer_from(facts, task):
+    kind, arg = task; F_ = facts
+    if kind == "employer": return next((o for s, p, o in F_ if s == arg and p == "worksFor"), None)
+    if kind == "country_of_maker":
+        co = next((o for s, p, o in F_ if s == arg and p == "madeBy"), None); city = next((o for s, p, o in F_ if s == co and p == "locatedIn"), None)
+        return CITIES.get(city) if city else None
+    if kind == "count_city":
+        cos = {s for s, p, o in F_ if p == "locatedIn" and o == arg}; return str(len({s for s, p, o in F_ if p == "worksFor" and o in cos}))
+
+def graph_retrieve(task):
+    """Entity linking + traversal: start from the entity in the question and follow the edges the question type needs."""
+    kind, arg = task; out = set()
+    if kind == "employer": out |= {(arg, "worksFor", o) for _, _, o in G.match(s=arg, p="worksFor") if o in COMPANIES}
+    if kind == "country_of_maker":
+        for _, _, co in G.match(s=arg, p="madeBy"): out.add((arg, "madeBy", co)); out |= {(co, "locatedIn", c) for _, _, c in G.match(s=co, p="locatedIn") if c in CITIES}
+    if kind == "count_city":
+        for co, _, _ in G.match(p="locatedIn", o=arg):
+            if co in COMPANIES: out.add((co, "locatedIn", arg)); out |= {(x, "worksFor", co) for x, _, _ in G.match(p="worksFor", o=co) if x in employer}
+    return out
+
+def iterative_vector(q, task, k=10):
+    """Vector RAG with one follow-up hop: also retrieve for the entities found in the first round."""
+    first = vector_retrieve(q, k); q_words = set(re.findall(r"\w+", q))
+    ents_found = list(dict.fromkeys(w for t in first for w in re.findall(r"[A-Z]\w+", t) if w not in q_words))   # new entities, in rank order
+    second = [d for e in ents_found[:3] for d in vector_retrieve(f"Where is {e} based?", 3)]   # the follow-up question an LLM would write
+    return facts_from(first + second)
+
+results = defaultdict(lambda: defaultdict(list)); ctx_size = defaultdict(list)
+for kind, q, gold, task in QS:
+    for name, facts in [("vector RAG (top-10)", facts_from(vector_retrieve(q))), ("vector RAG + follow-up hop", iterative_vector(q, task)),
+                        ("GraphRAG (traversal)", graph_retrieve(task))]:
+        results[name][kind].append(answer_from(facts, task) == gold); ctx_size[name].append(len(facts))
+print(f"{'retrieval':>28} | " + " | ".join(f"{k:>10}" for k in ["single-hop", "multi-hop", "aggregate"]) + " | facts in context (median)")
+for name in results:
+    print(f"{name:>28} | " + " | ".join(f"{np.mean(results[name][k]):>10.2f}" for k in ["single-hop", "multi-hop", "aggregate"]) + f" | {np.median(ctx_size[name]):>6.0f}")
+
+%%md
+All three handle single-hop lookups. Plain vector retrieval fails every multi-hop question (the product's chunk names the maker, but the maker's location chunk shares no words with the question) and gets only the small aggregates right (the answer needs every employee, often more than the top 10); adding a follow-up retrieval hop (a second query about the entity found in the first round) rescues the multi-hop case (this is what agentic RAG in notebook 40 does) but not aggregation. Graph traversal answers all three exactly, with a context that contains just the needed facts — at the price of building and maintaining the graph.
+
+**Where the graph comes from in real systems:** an LLM extracts entities and relations from each chunk (with a schema, i.e. an ontology, to keep relation names consistent), entity resolution (section 7) merges duplicates, and SHACL (section 4) checks quality. Extraction errors propagate, so GraphRAG pays off mainly when questions really are relational or global; for "find the paragraph that explains X", vector or hybrid search is simpler and as good. Many production systems combine them: vector search to find entry entities, graph traversal to expand.
+
+## Pitfalls
+- **Treating OWL `domain`/`range` as constraints**: they infer types; use SHACL to reject bad data.
+- **Forgetting the open-world assumption**: "no triple" means unknown, not false.
+- **Unbounded reasoning**: full OWL DL reasoning can be very expensive; use a profile (OWL 2 RL/EL/QL) that fits the data size.
+- **Trusting predicted links as facts**: embedding predictions are candidates — note how TransE did no better than chance on random relations.
+- **Over-merging in entity resolution**: a false merge silently corrupts every downstream query.
+- **GraphRAG everywhere**: building and maintaining the graph is real work; use it where questions are multi-hop or aggregate.
+
+## Exercises
+
+**1.** Add the axiom "`reportsTo` is transitive" to the from-scratch reasoner. How many new triples does it derive?
+
+**2.** Write a SPARQL query listing every company with the number of products it makes and its country, sorted by product count.
+
+**3.** Train TransE with dimension 10 and 100. How does MRR change on `worksFor`?
+
+%%code
+# Exercise 1
+G1 = TripleStore(triples); n_before = reason(G1, ONTOLOGY)[1]
+G2 = TripleStore(triples); n_after = reason(G2, ONTOLOGY + [("reportsTo", "type", "TransitiveProperty")])[1]
+print(f"Ex 1: transitive reportsTo derives {n_after - n_before} extra triples — the hierarchy here has a single level, so there is nothing to chain; add team leads to see it work")
+
+# Exercise 2
+q2 = """PREFIX ex: <http://example.org/>
+SELECT ?co (COUNT(?prod) AS ?n) ?country WHERE { ?prod ex:madeBy ?co . ?co ex:locatedIn/ex:locatedIn ?country } GROUP BY ?co ?country ORDER BY DESC(?n) ?co"""
+print("Ex 2:", [(str(rw.co).split("/")[-1], int(rw.n), str(rw.country).split("/")[-1]) for rw in g.query(q2)][:5])
+
+# Exercise 3
+for dim in [10, 100]:
+    ev, rv = train_transe(dim=dim); fn = lambda h, rl: -np.linalg.norm(ev[h] + rv[rl] - ev, axis=1)
+    rk = []
+    for h, rl, t in [f for f in test if rels[f[1]] == "worksFor"]:
+        s = fn(h, rl).copy()
+        for o in known[(h, rl)] - {t}: s[o] = -np.inf
+        rk.append(1 + int((s > s[t]).sum()))
+    print(f"Ex 3: dim {dim:>3}: worksFor MRR {np.mean(1 / np.array(rk)):.3f}")
+
+%%md
+## Key takeaways
+- A **knowledge graph** is a set of `(subject, predicate, object)` triples; queries are patterns of triples (joins). **RDF** + **SPARQL** is the W3C standard; **property graphs** (Cypher/GQL) are the main alternative.
+- An **ontology** (RDFS/OWL) defines classes, properties and axioms; a **reasoner** derives implied facts (subclasses, inverses, transitivity) and detects contradictions. OWL is **open-world**.
+- **SHACL** validates data against shapes (closed-world checks) — the knowledge-graph equivalent of a schema.
+- Graph analytics (paths, **PageRank**, **communities**) answer structural questions; **TransE**-style embeddings predict missing links, which are candidates, not facts.
+- **Entity resolution** (normalise → block → score → cluster) is required whenever sources are merged.
+- **GraphRAG** wins on multi-hop and aggregate questions; vector/hybrid RAG is simpler for passage lookup; combining them is common.
+
+**Interview track:** `GenAI_Engineering_Notes.md` Part 11 · `AI_Foundations_Notes.md` §6.7 (knowledge representation).

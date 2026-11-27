@@ -1,6 +1,6 @@
 # GENERATIVE AI ENGINEERING — GENERATIVE MODELS, POST-TRAINING, AGENTS, SERVING, MULTIMODAL AND SCALE
 
-Interview-track companion to notebooks 29–35. Dense on purpose: learn each topic in its notebook, then revise here. Equations use GitHub-rendered LaTeX. Numbers quoted from the notebooks come from tiny CPU-scale experiments; they illustrate mechanisms, not production magnitudes.
+Interview-track companion to notebooks 29–35 and 38–42. Dense on purpose: learn each topic in its notebook, then revise here. Equations use GitHub-rendered LaTeX. Numbers quoted from the notebooks come from tiny CPU-scale experiments; they illustrate mechanisms, not production magnitudes.
 
 | Part | Topic | Notebook |
 |---|---|---|
@@ -12,6 +12,11 @@ Interview-track companion to notebooks 29–35. Dense on purpose: learn each top
 | 6 | Distributed training | 35 |
 | 7 | Rapid-fire questions | — |
 | 8 | Dated review log (fast-moving topics) | — |
+| 9 | Prompting, decoding and structured outputs | 38 |
+| 10 | Context engineering, agent patterns and loop engineering | 39 |
+| 11 | Advanced RAG, RAG evaluation, knowledge graphs and GraphRAG | 40, 42 |
+| 12 | LLMOps: tuning choices, evaluation, judges, observability, guardrails | 41 |
+| 13 | The 50 most-asked GenAI interview concepts: crisp answers and pointers | — |
 
 <!-- toc -->
 **Contents**
@@ -67,6 +72,40 @@ Interview-track companion to notebooks 29–35. Dense on purpose: learn each top
   - [6.7 Memory and reliability](#67-memory-and-reliability)
 - [PART 7 — RAPID-FIRE QUESTIONS](#part-7--rapid-fire-questions)
 - [PART 8 — DATED REVIEW LOG (FAST-MOVING TOPICS)](#part-8--dated-review-log-fast-moving-topics)
+- [PART 9 — PROMPTING, DECODING AND STRUCTURED OUTPUTS](#part-9--prompting-decoding-and-structured-outputs)
+  - [9.1 Next-token prediction and the context window](#91-next-token-prediction-and-the-context-window)
+  - [9.2 Sampling controls](#92-sampling-controls)
+  - [9.3 Streaming](#93-streaming)
+  - [9.4 Zero-shot, few-shot, in-context learning](#94-zero-shot-few-shot-in-context-learning)
+  - [9.5 Chain-of-thought and reasoning models](#95-chain-of-thought-and-reasoning-models)
+  - [9.6 System prompts, chat templates, instruction hierarchy](#96-system-prompts-chat-templates-instruction-hierarchy)
+  - [9.7 Structured output](#97-structured-output)
+  - [9.8 Function / tool calling](#98-function--tool-calling)
+- [PART 10 — CONTEXT ENGINEERING, AGENT PATTERNS AND LOOP ENGINEERING](#part-10--context-engineering-agent-patterns-and-loop-engineering)
+  - [10.1 Context engineering](#101-context-engineering)
+  - [10.2 Prompt caching](#102-prompt-caching)
+  - [10.3 Model routing and cascades](#103-model-routing-and-cascades)
+  - [10.4 Workflows vs agents](#104-workflows-vs-agents)
+  - [10.5 Agent patterns](#105-agent-patterns)
+  - [10.6 Loop engineering (agent harnesses)](#106-loop-engineering-agent-harnesses)
+- [PART 11 — ADVANCED RAG, RAG EVALUATION, KNOWLEDGE GRAPHS AND GRAPHRAG](#part-11--advanced-rag-rag-evaluation-knowledge-graphs-and-graphrag)
+  - [11.1 Chunking](#111-chunking)
+  - [11.2 Embeddings, cosine similarity and vector databases](#112-embeddings-cosine-similarity-and-vector-databases)
+  - [11.3 ANN search](#113-ann-search)
+  - [11.4 Hybrid search, reranking and query rewriting](#114-hybrid-search-reranking-and-query-rewriting)
+  - [11.5 Grounding, citations and agentic RAG](#115-grounding-citations-and-agentic-rag)
+  - [11.6 Evaluating RAG](#116-evaluating-rag)
+  - [11.7 Knowledge graphs and ontologies](#117-knowledge-graphs-and-ontologies)
+  - [11.8 GraphRAG](#118-graphrag)
+- [PART 12 — LLMOPS: TUNING CHOICES, EVALUATION, JUDGES, OBSERVABILITY AND GUARDRAILS](#part-12--llmops-tuning-choices-evaluation-judges-observability-and-guardrails)
+  - [12.1 Prompting vs RAG vs fine-tuning](#121-prompting-vs-rag-vs-fine-tuning)
+  - [12.2 Hallucination](#122-hallucination)
+  - [12.3 LoRA and QLoRA](#123-lora-and-qlora)
+  - [12.4 Eval sets and LLM-as-judge](#124-eval-sets-and-llm-as-judge)
+  - [12.5 Observability and tracing](#125-observability-and-tracing)
+  - [12.6 Guardrails, prompt injection and the OWASP Top 10 for LLM applications (2025)](#126-guardrails-prompt-injection-and-the-owasp-top-10-for-llm-applications-2025)
+  - [12.7 Quantisation, TTFT and throughput](#127-quantisation-ttft-and-throughput)
+- [PART 13 — THE 50 MOST-ASKED GENAI INTERVIEW CONCEPTS: CRISP ANSWERS AND WHERE THEY ARE TAUGHT](#part-13--the-50-most-asked-genai-interview-concepts-crisp-answers-and-where-they-are-taught)
 <!-- /toc -->
 
 ---
@@ -371,6 +410,26 @@ The stable lessons above change slowly; the state of the art changes monthly. Th
 
 **How to read an entry.** *Checked* lists exactly what was verified at that review (a document read, a version number looked up). *Changed* lists edits made to these notes or the notebooks as a result. Library versions are the latest releases on PyPI on the review date, looked up with `pip index versions`; they were **not** installed or tested here unless the entry says so. The versions the notebooks were actually tested with are in `requirements-lock.txt`.
 
+## Review of 2026-11-27
+
+Added for Parts 9–13 and notebooks 38–42. Library versions in this entry were **installed and run** (they are in `requirements-lock.txt`).
+
+| Topic | Primary sources | Checked | Changed |
+|---|---|---|---|
+| **OWASP Top 10 for LLM applications** | [OWASP Top 10 for LLM Applications 2025](https://genai.owasp.org/resource/owasp-top-10-for-llm-applications-2025/) · [project page](https://owasp.org/www-project-top-10-for-Large-Language-Model-Applications/) | The 2025 list and its order: LLM01 Prompt Injection … LLM10 Unbounded Consumption (System Prompt Leakage and Vector and Embedding Weaknesses are new in 2025). | §12.6 and the table in notebook 41 §7. |
+| **OpenTelemetry GenAI semantic conventions** | [open-telemetry/semantic-conventions-genai](https://github.com/open-telemetry/semantic-conventions-genai) (repository read at its 2026-11-25 commit) | Attribute and span names used in notebook 41: `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`/`output_tokens`, `gen_ai.response.finish_reasons`, `gen_ai.tool.name`, `gen_ai.tool.call.id`, span names `chat {model}`, `execute_tool {tool}`, `invoke_agent {agent}`, `retrieval`. Status of all of these: **Development** (names may change). `opentelemetry-sdk` 1.45.2. | §12.5; notebook 41 §6 uses these names with the real SDK. |
+| **Long-context position effects** | Liu et al. 2023, "Lost in the Middle", [arXiv:2307.03172](https://arxiv.org/abs/2307.03172) (TACL 2024) | Paper identity and the U-shaped accuracy-vs-position finding that notebook 39 simulates (the notebook's reader is simulated, not a real LLM). | §10.1. |
+| **In-context learning** | Garg et al. 2022, [arXiv:2208.01066](https://arxiv.org/abs/2208.01066) | Paper identity: transformers trained on prompts of linear functions learn in-context regression close to least squares; reproduced at small scale in notebook 38. | §9.4. |
+| **Agents** | Yao et al. 2022, ReAct, [arXiv:2210.03629](https://arxiv.org/abs/2210.03629) | Paper identity and the thought–action–observation loop. | §10.5. |
+| **Retrieval** | Malkov & Yashunin, HNSW, [arXiv:1603.09320](https://arxiv.org/abs/1603.09320) · Cormack et al. 2009, [RRF (SIGIR)](https://doi.org/10.1145/1571941.1572114) · Gao et al. 2022, HyDE, [arXiv:2212.10496](https://arxiv.org/abs/2212.10496) | Paper identities; RRF's $1/(k+\text{rank})$ with $k=60$. `hnswlib` 0.8.0, `faiss-cpu` 1.16.0. | §11.3–11.4; notebook 40. |
+| **RAG evaluation** | Es et al. 2023, RAGAS, [arXiv:2309.15217](https://arxiv.org/abs/2309.15217) | Paper identity and the metric family (faithfulness, answer relevance, context relevance); context precision/recall as defined in the RAGAS library. Notebook 40 implements simplified, deterministic versions, not the library's LLM-judged ones. | §11.6. |
+| **LLM-as-judge** | Zheng et al. 2023, [arXiv:2306.05685](https://arxiv.org/abs/2306.05685) | Paper identity; position, verbosity and self-enhancement biases. Notebook 41's judge is a simulation with these biases built in. | §12.4. |
+| **QLoRA, LoRA forgetting** | Dettmers et al. 2023, [arXiv:2305.14314](https://arxiv.org/abs/2305.14314) · Biderman et al. 2024, "LoRA Learns Less and Forgets Less", [arXiv:2405.09673](https://arxiv.org/abs/2405.09673) | NF4, double quantisation, paged optimisers; block size 64. The NF4 level table in notebook 41 is the one used by the `bitsandbytes` library (checked against normal quantiles in the notebook). Biderman et al.: paper identity and its title claim, cited in notebook 41 as a large-model observation that the tiny experiment there does *not* reproduce (both methods forget without replay). | §12.3. |
+| **GraphRAG** | Edge et al. 2024, [arXiv:2404.16130](https://arxiv.org/abs/2404.16130) | Paper identity; graph built by LLM extraction, community summaries for global questions. Notebook 42 compares traversal with vector retrieval on a synthetic corpus (no LLM extraction). | §11.8. |
+| **Semantic-web standards** | [SHACL (W3C Recommendation, 2017)](https://www.w3.org/TR/shacl/) · [SHACL 1.2 drafts, e.g. Profiling WD 2026-07-02](https://www.w3.org/TR/shacl12-profiling/) | SHACL 1.0 is the Recommendation in force; SHACL 1.2 is in Working Draft. Notebook 42 uses SHACL Core via `pyshacl` 0.40.2, RDF/SPARQL via `rdflib` 7.6.0, OWL 2 RL via `owlrl` 7.6.2. | §11.7; AI_Foundations §6.7. |
+
+**Not checked at this review:** current prompt-caching prices and minimum cacheable lengths of specific providers (§10.2 states only the mechanism), the latest names for provider reasoning-effort controls (§9.5), and ISO GQL adoption by specific databases (§11.7).
+
 ## Review of 2026-11-21
 
 | Topic | Primary sources | Checked | Changed |
@@ -390,3 +449,227 @@ The stable lessons above change slowly; the state of the art changes monthly. Th
 First version of this log: topics and sources named without links or version numbers. Superseded by the review above.
 
 Changes to these notes are logged in `CHANGELOG.md`.
+
+---
+
+# PART 9 — PROMPTING, DECODING AND STRUCTURED OUTPUTS
+
+Notebook 38. Fundamentals of the model itself (tokenisation, embeddings, attention, KV cache) are in `NLP_LLM_Interview_Notes.md` Parts 2–3 and 8; this part is about *using* the model.
+
+## 9.1 Next-token prediction and the context window
+A decoder-only LLM computes $p(x_t \mid x_{<t})$ and generates by repeatedly sampling a token and appending it. **Causal masking** means position $t$ never sees later tokens (notebook 38 verifies: editing the last token changes nothing at position 0 in a decoder; it does in an encoder). Encoder-only models (BERT) see both directions and suit classification/embedding; encoder–decoder (T5) suit input→output mappings; decoder-only dominates generation because one objective scales to everything. The **context window** is the maximum tokens per call (prompt + output); anything outside it is invisible, so chat apps truncate or summarise.
+
+## 9.2 Sampling controls
+- **Temperature** $T$: logits $/T$. $T\to0$ = greedy; $T>1$ flattens (more diverse, more errors).
+- **Top-k**: keep the $k$ most likely tokens. Fixed size regardless of confidence.
+- **Top-p (nucleus)**: keep the smallest set with cumulative probability $\ge p$ — adapts to the distribution's shape (few tokens when confident, many when not).
+- **Min-p**: keep tokens with $p \ge p_{\min}\cdot p_{\max}$; scales with the top token's confidence.
+Typical: $T\approx0$–0.3 for extraction/code, 0.7–1 for creative text; tune one of top-p/temperature, not both blindly.
+
+## 9.3 Streaming
+Tokens are sent as generated (server-sent events or websockets). **TTFT** (time to first token) is what users perceive; total latency is unchanged. Streaming complicates validation (you can't validate JSON until it ends), moderation (you may have shown text you'd block) and tool calls (arguments arrive in fragments).
+
+## 9.4 Zero-shot, few-shot, in-context learning
+Few-shot examples specify the task *by demonstration* with no weight update. Garg et al. 2022 showed a transformer trained on random linear-regression prompts learns an in-context procedure close to least squares; notebook 38 reproduces it: error falls with each added example and rises several-fold when inputs leave the training range. Lessons: examples should look like real inputs; vary them (models copy label order and length); more examples cost tokens on every call (cache them, or fine-tune).
+
+## 9.5 Chain-of-thought and reasoning models
+A transformer does bounded computation per token; writing intermediate steps lets later tokens read them, turning a multi-step problem into a sequence of one-step ones. Notebook 38: same model and training budget, adding three 2-digit numbers — direct answer 85.8%, written-out steps 100%, at about 6× the output tokens; cutting the reasoning budget below what the problem needs collapses accuracy. **Reasoning models** are trained (RL with verifiable rewards, Part 2.6) to spend thinking tokens adaptively; APIs expose effort/budget controls. Use high effort for maths, code and planning; low for lookups and formatting. CoT text is not guaranteed to be a faithful account of the computation.
+
+## 9.6 System prompts, chat templates, instruction hierarchy
+Messages are rendered into one token sequence by the model's **chat template** (role markers and special tokens); the wrong template silently degrades quality. The **system prompt** carries persistent instructions: role, task, constraints, output format, what to do when unsure, examples. Models are trained to rank system > user > tool/document content; content from tools and retrieval is **data, not instructions** — the boundary prompt injection attacks.
+
+## 9.7 Structured output
+Three levels: (1) instruct + validate (JSON Schema) + retry; (2) provider "structured outputs"/JSON mode; (3) **constrained decoding**, which implements (2): at each step mask every token that can't extend a valid prefix of the grammar. Guarantees syntax and schema, **not semantics** — values can still be wrong. Pitfalls: masking can force a confident wrong value when the model "wanted" to go off-schema (give it an `unknown` option or a free-text field first); masks must operate on real multi-character tokens (Outlines, XGrammar, llguidance compile grammars to token-level automata).
+
+## 9.8 Function / tool calling
+You declare tools (name, description, JSON Schema for arguments); the model emits a call; **your code** validates arguments, executes, and returns the result (or an error message the model can act on) as a message; repeat until a text answer. Parallel calls are matched by ID. Good tool design: few, well-named tools with precise descriptions and examples; errors that say how to fix the call; idempotent or confirmed side effects. MCP (Part 3.2) standardises how tools are discovered and called across applications.
+
+---
+
+# PART 10 — CONTEXT ENGINEERING, AGENT PATTERNS AND LOOP ENGINEERING
+
+Notebook 39 (and 32 for the agent harness and evaluation).
+
+## 10.1 Context engineering
+"Prompt engineering" is wording one instruction; **context engineering** is deciding *everything* the model sees on each call: system prompt, tools, retrieved documents, memory, conversation history, tool results, scratch state — within a token budget. Principles:
+- **Budget and prioritise**: required items (instructions, the question) first; compress or drop low-value items (old turns → summaries; long tool outputs → excerpts with a handle to fetch more).
+- **Position matters**: models use the start and end of long contexts better than the middle (Liu et al. 2023, "Lost in the middle") — put the key evidence first or last.
+- **More is not better**: irrelevant or contradictory content degrades answers ("context rot"); retrieval precision matters as much as recall.
+- **Isolate**: give sub-tasks to sub-agents with fresh, focused contexts and return only their conclusions.
+
+## 10.2 Prompt caching
+Providers cache the KV state of a **prompt prefix**; a later request with the identical prefix skips that prefill. Effects: lower TTFT and much cheaper input tokens for the cached part (cache reads are priced well below normal input; writes may cost a premium — check your provider's current prices). Layout rule: **stable content first** (system prompt, tool definitions, few-shot examples, long documents), variable content last; anything that changes early (a timestamp in the system prompt, reordered tool lists) invalidates everything after it. Notebook 39 measures real KV reuse on a small model and simulates cache hit rates for good and bad layouts.
+
+## 10.3 Model routing and cascades
+Send easy requests to a small, cheap model and hard ones to a large model. **Router**: a classifier predicts difficulty/success up front. **Cascade**: try the small model, escalate when a confidence/verifier check fails (pays for both on escalations). Evaluate on quality vs cost curves against "always large" and an oracle; the router's threshold sets the trade-off.
+
+## 10.4 Workflows vs agents
+**Workflows** follow predefined code paths (prompt chaining, routing, parallelisation, orchestrator–workers, evaluator–optimiser); **agents** let the model choose the next step in a loop with tools. Prefer workflows when the steps are known — cheaper, predictable, testable; use agents when the path can't be specified in advance. Start simple and add autonomy only where it measurably helps.
+
+## 10.5 Agent patterns
+- **ReAct** (Yao et al. 2022): interleave Thought → Action (tool call) → Observation; reasoning grounded by tool feedback.
+- **Plan-then-execute**: write a plan, execute steps, re-plan on failure; fewer model calls, but brittle if the plan is wrong.
+- **Reflection / evaluator–optimiser**: critique and revise; works when a verifier gives real signal (tests, a schema, a checker), much less when the model grades itself.
+- **Memory**: *short-term* (the context window), *long-term* (facts/preferences in a store, retrieved by relevance), *episodic* (records of past attempts and outcomes, reused for similar tasks). Memory needs write policies (what is worth saving), retrieval, expiry and privacy controls.
+- **Multi-agent**: specialised agents (planner, researcher, coder, reviewer) with hand-offs. Gains come from context isolation and parallelism; costs are more tokens and information lost at each hand-off — pass structured artefacts, not summaries of summaries.
+- **Human-in-the-loop**: approval gates for irreversible or high-risk actions; set the risk threshold so humans review few enough actions that they don't rubber-stamp (approval fatigue).
+
+## 10.6 Loop engineering (agent harnesses)
+For long-running agents (coding agents especially) the harness around the model decides success more than the prompt:
+- **Verification in the loop**: tests, linters, type checkers, schema validators — external signal beats self-assessment. A separate checker with a fresh context catches more than the same context grading itself.
+- **Hooks**: deterministic code that runs on events (after each edit run the tests; before a commit run the linter; block dangerous commands).
+- **Progress files / task lists**: durable state outside the context window (what's done, what failed, what's next) so the agent survives context resets and doesn't retry failed approaches.
+- **Context resets and compaction**: summarise or restart with the progress file when the context fills.
+- **Skills**: packaged instructions and scripts loaded only when relevant (progressive disclosure).
+- **Sub-agents**: isolated contexts for research or review, returning short results.
+- **Isolation**: separate working copies (git worktrees, containers) so parallel agents don't overwrite each other; least-privilege permissions.
+- **Budgets and stop conditions**: max steps, tokens, wall-clock and cost; stop on repeated identical failures.
+Measure the harness like any system: task success on a fixed suite, cost, steps, and the gap between *reported* and *verified* success.
+
+---
+
+# PART 11 — ADVANCED RAG, RAG EVALUATION, KNOWLEDGE GRAPHS AND GRAPHRAG
+
+Notebooks 40 and 42; the RAG basics are in `NLP_LLM_Interview_Notes.md` Part 9.
+
+## 11.1 Chunking
+Fixed-size (simple, cuts mid-sentence), with overlap (fewer cut facts, more index), sentence/paragraph-based, **structure-aware** (split on headings, keep the heading path as context), semantic (split where embedding similarity drops). Add metadata (source, section, date, permissions) for filtering and citation. Chunk size trades precision (small) against context completeness (large); evaluate retrieval with your real questions.
+
+## 11.2 Embeddings, cosine similarity and vector databases
+Cosine similarity $\frac{u\cdot v}{\lVert u\rVert\lVert v\rVert}$ compares direction; with unit-normalised vectors it equals the dot product and ranks like Euclidean distance. A **vector database** stores embeddings + metadata and answers approximate nearest-neighbour queries with filtering, updates and access control (FAISS is a library; Milvus, Qdrant, Weaviate, pgvector, etc. are databases).
+
+## 11.3 ANN search
+Exact search is $O(Nd)$ per query. **HNSW** (Malkov & Yashunin 2016): a multi-layer proximity graph; greedy search from a sparse top layer down to the dense bottom layer; parameters `M` (links per node), `efConstruction`, `efSearch` (the recall/latency knob). **IVF**: cluster vectors (k-means), search only the `nprobe` nearest clusters. **PQ**: compress vectors into codes for memory. Always report **recall@k vs exact search** alongside latency.
+
+## 11.4 Hybrid search, reranking and query rewriting
+- **Hybrid**: BM25 (exact terms, identifiers, rare words) + dense (paraphrases); fuse rankings with **reciprocal rank fusion** $\sum_r 1/(k + \text{rank}_r)$, $k\approx60$ (Cormack et al. 2009) — no score calibration needed. Fusion is a robust default, not a guaranteed win: a ranker that is confidently wrong on one query type drags the fused top-1 down (notebook 40: BM25 ranks short glossary pages repeating "mean" above the chunk with the error code). Evaluate each retriever per query type; weight or route.
+- **Reranking**: retrieve ~50–100 candidates cheaply, then score each (query, passage) pair with a **cross-encoder** that reads both together; better precision, cost grows with candidates.
+- **Query rewriting**: expansion with synonyms, **multi-query** (several paraphrases, merge results), **HyDE** (embed a hypothetical answer instead of the question, Gao et al. 2022), decomposition of multi-part questions.
+
+## 11.5 Grounding, citations and agentic RAG
+Ask for answers **only from the provided sources, with citations**, and an explicit "not in the sources" option; then **verify** each cited claim against its passage (string/entailment check) and drop or flag unsupported ones. **Agentic RAG**: the model decides whether to retrieve, what to search for next (using entities found in earlier results), and when it has enough — needed for multi-hop questions where the second search depends on the first answer.
+
+## 11.6 Evaluating RAG
+Evaluate retrieval and generation separately (RAGAS-style definitions, Es et al. 2023):
+- **Context precision**: are the retrieved chunks relevant (and ranked high)?
+- **Context recall**: does the retrieved context contain everything needed for the reference answer?
+- **Faithfulness**: is every claim in the answer supported by the retrieved context? (hallucination check)
+- **Answer relevancy**: does the answer address the question?
+Low recall → fix chunking/retrieval/query rewriting; good recall but low faithfulness → fix the generator prompt/model; low precision → add reranking or filtering. Metrics computed by LLM judges inherit judge biases (Part 12.4) — calibrate on a labelled sample.
+
+## 11.7 Knowledge graphs and ontologies
+- A **knowledge graph** stores facts as (subject, predicate, object) triples. **RDF** is the W3C model (IRIs as global names, typed literals); **SPARQL** queries it with triple patterns, filters, aggregates and property paths (`p+` for transitive closure). **Labelled property graphs** (Neo4j; Cypher; ISO **GQL**) put key–value properties on nodes and edges.
+- An **ontology** defines classes, properties and axioms. **RDFS**: `subClassOf`, `subPropertyOf`, `domain`, `range`. **OWL**: transitive/symmetric/inverse properties, disjointness, equivalence, cardinality; grounded in **description logics** (decidable fragments of first-order logic). Profiles (OWL 2 EL/QL/RL) trade expressiveness for tractable reasoning; OWL 2 RL is implementable as forward-chaining rules.
+- **Reasoning** derives implied triples (materialisation) and detects inconsistencies (an individual in two disjoint classes). OWL is **open-world**: absent facts are unknown, and `domain`/`range` *infer* types rather than reject data.
+- **SHACL** validates data against shapes (required properties, cardinalities, datatypes, classes) — closed-world quality checks, run in ingestion pipelines.
+- **KG embeddings** (TransE: $\mathbf h + \mathbf r \approx \mathbf t$; DistMult, ComplEx, RotatE) predict missing links, evaluated by filtered MRR and Hits@k; predictions are candidates for review, not facts.
+- **Entity resolution**: normalise → block → score pairs → cluster; false merges are worse than missed ones.
+
+## 11.8 GraphRAG
+Build a graph from documents (LLM entity/relation extraction with a fixed schema, entity resolution, validation), then answer by **traversal** or generated graph queries, passing the resulting facts to the LLM; Microsoft's GraphRAG (Edge et al. 2024) adds community summaries for global questions. Wins on **multi-hop** and **aggregate** questions (notebook 42: top-k vector retrieval fails every multi-hop question and most aggregates; traversal answers all exactly with a tiny context). Costs: building and maintaining the graph, extraction errors that propagate. Hybrid designs use vector search to find entry entities and the graph to expand.
+
+---
+
+# PART 12 — LLMOPS: TUNING CHOICES, EVALUATION, JUDGES, OBSERVABILITY AND GUARDRAILS
+
+Notebook 41 (with 17 for LoRA/quantisation, 31 for post-training, 33 for serving).
+
+## 12.1 Prompting vs RAG vs fine-tuning
+**Prompt first** (cheap, instant iteration). **RAG for knowledge**: facts that change, are too many to memorise, are private, or must be cited. **Fine-tune for behaviour**: format, tone, a narrow skill, a smaller/faster model matching a big one, or shorter prompts at high volume. Notebook 41: a model fine-tuned on facts answers those but cannot answer about new entities, repeats stale facts after an update, and **hallucinates** fluent wrong answers for unknowns; the retrieval-reading model handles all three because updates are edits to the document store. Combine: fine-tune for behaviour, retrieve for knowledge.
+
+## 12.2 Hallucination
+Fluent, confident output not supported by facts — a consequence of training to produce likely continuations without a built-in "I don't know". Types: factual errors, unfaithfulness to provided context, fabricated citations. Mitigations: grounding with citations and verification, abstention training/prompting, lower temperature for factual tasks, self-consistency checks, measuring abstention and faithfulness, not just accuracy.
+
+## 12.3 LoRA and QLoRA
+LoRA: $W = W_0 + \frac{\alpha}{r}BA$, $B$ initialised to zero, only $A,B$ trained (≈0.1–3% of parameters), merge after training for zero inference overhead; one base, many adapters. QLoRA (Dettmers et al. 2023): frozen base in **NF4** (16 levels at normal-distribution quantiles, block size 64 with absmax scaling), **double quantisation** of the scales, **paged optimisers**; weights dequantised on the fly to bf16 for matmuls; gradients only into adapters. Memory for weights + optimiser: full fine-tuning ≈16 bytes/param; LoRA ≈2 bytes/param + adapters; QLoRA ≈0.5 bytes/param + adapters (activations extra). **Forgetting**: fine-tuning on new data alone can overwrite old behaviour with either method (notebook 41: both lose nearly all old facts); LoRA often forgets less on large models but also learns less (Biderman et al. 2024). Mix in **replay** data and evaluate the old behaviour too.
+
+## 12.4 Eval sets and LLM-as-judge
+- **Eval sets**: real, versioned inputs with references or rubrics, run on every prompt/model/retrieval change; include hard, adversarial and past-failure cases; slice results; keep must-pass cases. Use **paired** statistics (McNemar, paired bootstrap): with tens of items, a few-point change is noise.
+- **LLM-as-judge** (Zheng et al. 2023): pairwise or rubric grading at scale. Biases: **position**, **verbosity**, **self-preference**. Mitigate by swapping order and requiring consistent verdicts, explicit rubrics that exclude length, a judge from a different model family, justification before verdict; **calibrate** against a few hundred human labels (agreement and Cohen's κ) and re-check when the judge changes.
+
+## 12.5 Observability and tracing
+Record each request as a trace of **spans**: model calls, retrieval, tool calls, agent steps, with tokens, latency, cost, errors and (where privacy allows) inputs/outputs. OpenTelemetry's **GenAI semantic conventions** (status: Development) standardise names: `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.usage.input_tokens` / `output_tokens`, `gen_ai.response.finish_reasons`; span names such as `chat {model}`, `execute_tool {tool}`, `invoke_agent {agent}`. Use traces to find latency hot spots, cost per request, failing tools; attach user feedback and turn failures into eval cases.
+
+## 12.6 Guardrails, prompt injection and the OWASP Top 10 for LLM applications (2025)
+- **Guardrails** are layered checks: input (injection/jailbreak detection, PII, topic, length), output (schema, PII/secret redaction, groundedness, safety), actions (permissions, human approval). Measure false-positive rate and latency as well as catch rate.
+- **Prompt injection** (LLM01): *direct* (from the user) or *indirect* (hidden in documents, web pages, emails, tool results). Classifiers catch known patterns and miss new ones (notebook 41); robust defences are architectural — treat tool/document content as data, least privilege, deterministic gates, human approval for irreversible actions, validated output handling.
+- **OWASP Top 10 for LLM Applications 2025**: LLM01 Prompt Injection · LLM02 Sensitive Information Disclosure · LLM03 Supply Chain · LLM04 Data and Model Poisoning · LLM05 Improper Output Handling · LLM06 Excessive Agency · LLM07 System Prompt Leakage · LLM08 Vector and Embedding Weaknesses · LLM09 Misinformation · LLM10 Unbounded Consumption.
+
+## 12.7 Quantisation, TTFT and throughput
+See Part 4. int8 weights are near-lossless; 4-bit needs grouping (and NF4/GPTQ/AWQ-style methods); decode is memory-bandwidth-bound, so fewer bytes per weight means faster tokens. **TTFT** = queueing + prefill (what users feel); **throughput** = tokens/s across all users (what you pay for); continuous batching raises throughput at some cost to per-user latency. Report p50/p95/p99 under realistic load.
+
+---
+
+# PART 13 — THE 50 MOST-ASKED GENAI INTERVIEW CONCEPTS: CRISP ANSWERS AND WHERE THEY ARE TAUGHT
+
+One-line answers to revise from; follow the pointer for depth. NB = notebook; "NLP" = `NLP_LLM_Interview_Notes.md`.
+
+**LLM fundamentals**
+| # | Concept | Crisp answer | Where |
+|---|---|---|---|
+| 1 | Transformer | Stacked blocks of self-attention + MLP with residuals and layer norm; parallel over positions, so it trains efficiently at scale. | NB 16, NLP Part 3 |
+| 2 | Self-attention | Each token's output is a weighted average of value vectors, weights = softmax$(QK^\top/\sqrt{d})$; multi-head runs several in parallel. | NB 16, NLP Part 3 |
+| 3 | Tokenization | Text → subword IDs (BPE, WordPiece, Unigram); sets cost, context use and multilingual fairness. | NB 17, NLP Part 2 |
+| 4 | Embeddings | Learned vectors per token (input) or per text (retrieval); similar meaning → nearby vectors. | NB 17, 40; NLP Part 5 |
+| 5 | Context window | Max tokens per call (prompt + output); longer costs quadratic attention compute and KV memory; content outside is invisible. | NB 38 §1, §10.1 |
+| 6 | Next-token prediction | Train to maximise $\log p(x_t\mid x_{<t})$; generate by repeated sampling. | NB 17, 38; §9.1 |
+| 7 | Temperature & top-p | Temperature rescales logits; top-p keeps the smallest set with cumulative mass $p$. | NB 38 §2, §9.2 |
+| 8 | KV cache | Store past keys/values so each new token costs one step, not a full recompute; memory grows with length × layers × heads. | NB 33, 39; Part 4.2 |
+| 9 | Hallucination | Fluent unsupported output; mitigate with grounding, citations, verification, abstention. | NB 41 §1, §12.2 |
+| 10 | Encoder vs decoder | Encoders see both directions (understanding, embeddings); decoders are causal (generation). | NB 38 §1, §9.1 |
+
+**Prompts and outputs**
+| # | Concept | Crisp answer | Where |
+|---|---|---|---|
+| 11 | Zero-shot vs few-shot | Instructions only vs instructions + examples; examples specify the task by demonstration (in-context learning). | NB 38 §4, §9.4 |
+| 12 | Chain-of-thought | Write intermediate steps; each step becomes easy and readable by later tokens; costs more tokens. | NB 38 §5, §9.5 |
+| 13 | System prompt | Persistent top-priority instructions rendered by the chat template; role, rules, format. | NB 38 §6, §9.6 |
+| 14 | Structured output | Schema-valid output via validation + retry, provider structured outputs, or constrained decoding; semantics still need checks. | NB 38 §7, §9.7 |
+| 15 | Function / tool calling | Model emits a call against a schema; your code validates, executes and returns the result. | NB 32, 38 §8; §9.8 |
+| 16 | Context engineering | Deciding everything the model sees per call, within a budget, ordered and compressed. | NB 39 §1, §10.1 |
+| 17 | Prompt caching | Reuse the KV state of an identical prompt prefix; stable content first. | NB 39 §2, §10.2 |
+| 18 | Streaming | Send tokens as generated; improves TTFT, complicates validation and moderation. | NB 38 §3, §9.3 |
+| 19 | Model routing | Send each request to the cheapest model likely to succeed (router or cascade). | NB 39 §3, §10.3 |
+| 20 | Reasoning models | Trained to spend adaptive thinking tokens; effort/budget is a cost–quality knob. | NB 31, 38 §5; §2.6–2.7, §9.5 |
+
+**RAG and retrieval**
+| # | Concept | Crisp answer | Where |
+|---|---|---|---|
+| 21 | RAG | Retrieve relevant passages and generate from them; adds fresh, private, citable knowledge. | NB 17, 40; NLP Part 9 |
+| 22 | Chunking strategy | Split documents for retrieval (fixed, overlap, sentence, structure-aware, semantic) with metadata. | NB 40, §11.1 |
+| 23 | Vector database | Stores embeddings + metadata; ANN search with filters, updates and access control. | NB 40, §11.2 |
+| 24 | Cosine similarity | Angle-based similarity; equals dot product on unit vectors. | NB 40, §11.2 |
+| 25 | ANN search (HNSW) | Layered proximity graph with greedy search; `efSearch` trades recall for speed. | NB 40, §11.3 |
+| 26 | Hybrid search | BM25 + dense, fused with reciprocal rank fusion. | NB 40, §11.4 |
+| 27 | Reranking | Cross-encoder rescoring of top candidates for precision. | NB 40, §11.4 |
+| 28 | Query rewriting | Expansion, multi-query, HyDE, decomposition. | NB 40, §11.4 |
+| 29 | Grounding & citations | Answer only from sources, cite them, verify each cited claim. | NB 40, §11.5 |
+| 30 | Agentic RAG | The model decides when and what to retrieve next; handles multi-hop questions. | NB 40, 42; §11.5, §11.8 |
+
+**Agents and safety**
+| # | Concept | Crisp answer | Where |
+|---|---|---|---|
+| 31 | AI agent | An LLM in a loop choosing tool calls toward a goal, with state and stop conditions. | NB 32, 39; Part 3 |
+| 32 | ReAct | Interleave reasoning, actions and observations. | NB 39 §4, §10.5 |
+| 33 | Agent memory | Short-term (context), long-term (retrieved store), episodic (past attempts). | NB 39, §10.5 |
+| 34 | Task planning | Decompose into steps up front, execute, re-plan on failure; or plan with a solver. | NB 28, 39; §10.5 |
+| 35 | Multi-agent systems | Specialised agents with hand-offs; context isolation vs hand-off loss and cost. | NB 39, §10.5 |
+| 36 | MCP | Open protocol for exposing tools, resources and prompts to LLM apps (JSON-RPC; 2026-07-28 revision is stateless). | NB 32, §3.2 |
+| 37 | Human-in-the-loop | Approval gates for risky actions, with thresholds that avoid approval fatigue. | NB 32, 39; §10.5 |
+| 38 | Guardrails | Layered input/output/action checks, measured for catch rate, false positives and latency. | NB 41 §7, §12.6 |
+| 39 | Prompt injection (OWASP LLM01) | Untrusted text hijacks instructions; contain with least privilege, gates and approval. | NB 32, 41; §12.6 |
+| 40 | Workflows vs agents | Predefined code paths vs model-chosen steps; prefer workflows when steps are known. | NB 39, §10.4 |
+
+**Tuning, evals and production**
+| # | Concept | Crisp answer | Where |
+|---|---|---|---|
+| 41 | Fine-tuning vs RAG vs prompting | Prompt first; RAG for knowledge; fine-tune for behaviour. | NB 41 §1, §12.1 |
+| 42 | LoRA | Train a low-rank update $BA$ on frozen weights; merge after. | NB 17, 41; §12.3 |
+| 43 | QLoRA | LoRA on an NF4 4-bit base with double quantisation and paged optimisers. | NB 41 §2, §12.3 |
+| 44 | RLHF & DPO | Reward model + RL with KL penalty vs direct preference loss on pairs. | NB 31, Part 2 |
+| 45 | Eval sets | Versioned real cases run on every change; paired statistics; slices; must-pass cases. | NB 32, 41; §12.4 |
+| 46 | LLM-as-judge | Scalable grading with position/verbosity/self biases; calibrate against humans (κ). | NB 41 §5, §12.4 |
+| 47 | RAG metrics | Context precision/recall (retrieval), faithfulness/answer relevancy (generation). | NB 40, §11.6 |
+| 48 | Observability & tracing | Spans for each step with tokens, latency, cost; OpenTelemetry GenAI conventions. | NB 41 §6, §12.5 |
+| 49 | Quantization | Fewer bits per weight (int8, 4-bit, NF4); faster memory-bound decode, small quality loss. | NB 17, 33, 41; Part 4.5 |
+| 50 | TTFT & throughput | Time to first token (prefill + queue) vs tokens/s across users (batching). | NB 33, §12.7 |

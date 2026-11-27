@@ -1,5 +1,5 @@
 # Exact versions every notebook, script and test was last run and verified with
-# (Python 3.13.18, Linux, CPU only — 2026-11-20).
+# (Python 3.13.18, Linux, CPU only — 2026-11-20; Part 8 packages added 2026-11-27).
 # Use this file to reproduce the saved outputs exactly:
 #     pip install -r requirements-lock.txt
 # notebooks/requirements.txt has the looser minimum versions.
@@ -22,6 +22,16 @@ networkx==3.7
 fastapi==0.162.0
 httpx==0.28.1
 pydantic==2.13.5
+# Part 8 (notebooks 38–42)
+jsonschema==4.26.0
+hnswlib==0.8.0
+faiss-cpu==1.16.0
+opentelemetry-api==1.45.2
+opentelemetry-sdk==1.45.2
+opentelemetry-semantic-conventions==0.66b2
+rdflib==7.6.0
+owlrl==7.6.2
+pyshacl==0.40.2
 # notebook execution and tests
 nbformat==5.11.1
 nbclient==0.11.0

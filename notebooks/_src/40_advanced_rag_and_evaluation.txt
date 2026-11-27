@@ -1,0 +1,527 @@
+%%md
+# 40 · Advanced RAG and RAG Evaluation
+
+Notebook 17 built a basic retrieval-augmented generation (RAG) pipeline. Production RAG systems fail in more specific ways: the answer was split across two chunks, the user typed an error code that embeddings blur, the right passage was retrieved at rank 14, the question needed two lookups, or the model answered from memory instead of the documents. This notebook builds each improvement, and the **metrics that tell you which part is failing**.
+
+| # | Concept | Section |
+|---|---|---|
+| 21 | RAG | 1 (the pipeline and a test set) |
+| 22 | Chunking strategy | 2 |
+| 23–25 | Embeddings, cosine similarity, vector databases, ANN search (**HNSW** from scratch vs `hnswlib` / FAISS) | 3 |
+| 26 | Hybrid search (BM25 + vectors, reciprocal rank fusion) | 4 |
+| 27 | Reranking | 5 |
+| 28 | Query rewriting (expansion, multi-query, HyDE) | 6 |
+| 29 | Grounding and citations | 7 |
+| 30 | Agentic RAG (iterative, multi-hop retrieval) | 8 |
+| 47 | RAG metrics: context precision/recall, faithfulness, answer relevancy | 9 |
+
+**Data.** A synthetic documentation site for a fictional cloud company, generated so that every question has a known answer and a known supporting passage — which is what makes retrieval and faithfulness *measurable*. It deliberately includes the things that break real RAG: synonyms ("object" vs "file"), exact identifiers (error codes), long documents, near-duplicate passages, and questions that need two hops. **Embeddings** are learned from the corpus with LSA (TF-IDF + SVD) because no pretrained embedding model is available offline; with a real embedding model, the code is unchanged and the numbers improve.
+
+Prerequisites: notebook 17 (TF-IDF, BM25, basic RAG).
+
+%%code
+import math, random, re, time
+from collections import Counter, defaultdict
+import numpy as np
+import matplotlib.pyplot as plt
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.decomposition import TruncatedSVD
+from sklearn.linear_model import LogisticRegression
+plt.rcParams["figure.figsize"] = (5.5, 3.6)
+plt.rcParams["axes.grid"] = True; plt.rcParams["grid.alpha"] = 0.3
+random.seed(0); rng = np.random.default_rng(0)
+
+%%md
+## 1. The corpus, the test set and the pipeline
+
+Each **product page** has sections (overview, limits, pricing, regions, errors) with facts embedded among filler text. **Glossary** pages relate synonyms, as real documentation does. Each test question records its **answer** and the **fact sentence** that supports it. Question types:
+- **paraphrase**: worded differently from the documents ("how big can a file be" vs "maximum object size");
+- **identifier**: an exact code ("what does ERR-4107 mean");
+- **multi-hop**: needs two facts from two pages.
+
+%%code
+PRODUCTS = ["Nimbus Storage", "Quasar DB", "Pulsar Queue", "Vega Functions", "Orion CDN", "Lyra Search", "Atlas Compute", "Draco Cache",
+            "Cygnus Analytics", "Hydra Backup", "Phoenix Mail", "Sirius Auth"]
+REGIONS = ["eu-north", "eu-west", "us-east", "us-west", "ap-south", "ap-east", "sa-east", "af-south"]
+FILLER = ["This section is maintained by the platform team.", "Contact your account manager for enterprise terms.",
+          "See the changelog for recent updates.", "All values apply to the standard tier unless noted otherwise.",
+          "Customers on legacy plans should review the migration guide.", "Monitoring dashboards show these values in real time.",
+          "Limits are enforced per project.", "Billing is calculated hourly and rounded to the nearest cent.",
+          "Some features are in preview and subject to change.", "Service health is reported on the status page."]
+SYN = {"object": "file", "egress": "outbound data transfer", "throughput": "requests per second", "retention": "how long data is kept"}
+
+def make_corpus(seed=0):
+    r = random.Random(seed); docs, facts, error_codes = [], {}, {}
+    region_price = {reg: round(r.uniform(0.02, 0.12), 3) for reg in REGIONS}
+    docs.append(("Regions and pricing", "## Regional egress pricing\n" + " ".join(
+        f"In {reg}, egress costs ${p} per GB." + (" " + r.choice(FILLER) if r.random() < 0.5 else "") for reg, p in region_price.items())))
+    for reg, p in region_price.items(): facts[("egress", reg)] = (f"In {reg}, egress costs ${p} per GB.", f"${p}")
+    for prod in PRODUCTS:
+        size = r.choice([5, 10, 50, 100, 500]); tput = r.choice([1000, 2500, 5000, 10000]); ret = r.choice([7, 14, 30, 90, 365])
+        home = r.choice(REGIONS); price = round(r.uniform(0.01, 0.5), 3); code = f"ERR-{r.randint(1000, 9999)}"
+        meaning = r.choice(["the request quota was exceeded", "the authentication token expired", "the payload was malformed",
+                            "the resource is locked by another operation", "the region is temporarily unavailable"])
+        sec = {
+            "Overview": f"{prod} is a managed service. " + " ".join(r.sample(FILLER, 3)),
+            "Limits": f"The maximum object size in {prod} is {size} GB. " + " ".join(r.sample(FILLER, 2)) +
+                      f" {prod} supports up to {tput} requests per second per project. " + r.choice(FILLER),
+            "Data retention": " ".join(r.sample(FILLER, 2)) + f" Backups of {prod} are stored in {home}. Retention for {prod} is {ret} days.",
+            "Pricing": f"{prod} costs ${price} per hour per instance. " + " ".join(r.sample(FILLER, 3)),
+            "Errors": " ".join(r.sample(FILLER, 2)) + f" Error {code} in {prod} means {meaning}. " + r.choice(FILLER),
+        }
+        docs.append((prod, "\n".join(f"## {h}\n{t}" for h, t in sec.items())))
+        facts[("size", prod)] = (f"The maximum object size in {prod} is {size} GB.", f"{size} GB")
+        facts[("tput", prod)] = (f"{prod} supports up to {tput} requests per second per project.", f"{tput}")
+        facts[("ret", prod)] = (f"Retention for {prod} is {ret} days.", f"{ret} days")
+        facts[("home", prod)] = (f"Backups of {prod} are stored in {home}.", home)
+        facts[("price", prod)] = (f"{prod} costs ${price} per hour per instance.", f"${price}")
+        facts[("err", code)] = (f"Error {code} in {prod} means {meaning}.", meaning)
+        error_codes[code] = prod
+    for a, b in SYN.items():
+        docs.append((f"Glossary: {a}", f"## Glossary\nIn our documentation, {a} and {b} mean the same thing. When we say {a} we mean {b}. " + r.choice(FILLER)))
+    return docs, facts, region_price
+
+DOCS, FACTS, REGION_PRICE = make_corpus()
+QUESTION_TEMPLATES = {
+    "size": ("How big can a single file be in {x}?", "paraphrase"), "tput": ("How many requests per second can {x} handle?", "paraphrase"),
+    "ret": ("How long is data kept for {x}?", "paraphrase"), "price": ("What is the hourly price of {x}?", "paraphrase"),
+    "home": ("Where are backups of {x} stored?", "paraphrase"), "err": ("What does {x} mean?", "identifier"),
+}
+QUESTIONS = []
+for (kind, key), (sentence, answer) in FACTS.items():
+    if kind in QUESTION_TEMPLATES:
+        tpl, qtype = QUESTION_TEMPLATES[kind]; QUESTIONS.append({"q": tpl.format(x=key), "answer": answer, "support": [sentence], "type": qtype})
+for prod in PRODUCTS:                                                                   # multi-hop: product → home region → regional price
+    home = FACTS[("home", prod)][1]
+    QUESTIONS.append({"q": f"What does egress cost in the region where {prod} backups are stored?", "answer": FACTS[("egress", home)][1],
+                      "support": [FACTS[("home", prod)][0], FACTS[("egress", home)][0]], "type": "multi-hop", "product": prod})
+print(f"{len(DOCS)} documents, {sum(len(t) for _, t in DOCS):,} characters, {len(QUESTIONS)} questions: {dict(Counter(q['type'] for q in QUESTIONS))}")
+print(QUESTIONS[0]); print(QUESTIONS[-1]["q"], "→", QUESTIONS[-1]["answer"])
+
+%%md
+## 2. Chunking strategy (concept 22)
+
+Documents are split into **chunks** before embedding, because a whole document makes a blurry vector and wastes context. How you split decides whether the sentence that answers a question survives intact in one chunk. Four strategies:
+- **fixed-size** characters, no overlap (simple; cuts sentences in half);
+- **fixed-size with overlap** (each boundary region appears in two chunks);
+- **sentence windows** (groups of whole sentences);
+- **structure-aware**: split on the document's own headings, then by sentences if a section is too long.
+
+A chunk "contains the answer" if it contains the entire supporting sentence.
+
+%%code
+def chunk_fixed(text, size=200, overlap=0):
+    step = size - overlap; return [text[i:i + size] for i in range(0, max(1, len(text) - overlap), step)]
+def sentences(text): return [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n", text) if s.strip()]
+def chunk_sentences(text, max_chars=220):
+    out, cur = [], ""
+    for s in sentences(text):
+        if cur and len(cur) + len(s) > max_chars: out.append(cur.strip()); cur = ""
+        cur += " " + s
+    return out + ([cur.strip()] if cur.strip() else [])
+def chunk_structure(text, max_chars=260):
+    out = []
+    for sec in re.split(r"\n(?=## )", text):
+        title = sec.split("\n")[0].lstrip("# ").strip()
+        out += [f"[{title}] {c}" for c in chunk_sentences(sec.split("\n", 1)[-1], max_chars)]
+    return out
+STRATEGIES = {"fixed 200 chars": lambda t: chunk_fixed(t, 200), "fixed 200, overlap 50": lambda t: chunk_fixed(t, 200, 50),
+              "sentence windows": chunk_sentences, "structure-aware": chunk_structure}
+
+def build_chunks(strategy):
+    chunks = []
+    for title, text in DOCS:
+        for c in STRATEGIES[strategy](text): chunks.append({"doc": title, "text": f"{title}: {c}"})
+    return chunks
+for name in STRATEGIES:
+    ch = build_chunks(name)
+    intact = np.mean([any(s in c["text"] for c in ch) for q in QUESTIONS for s in q["support"]])
+    print(f"{name:>22}: {len(ch):>4} chunks, mean {np.mean([len(c['text']) for c in ch]):.0f} chars | supporting sentences kept intact in some chunk: {intact:.0%}")
+
+%%md
+Fixed-size chunking cuts a large share of the facts in half; no retriever can return a sentence that no longer exists in one piece. Overlap repairs many cuts (at the cost of more, redundant chunks); sentence and structure-aware chunking keep every fact whole. Prefixing each chunk with its document title and section heading ("contextual chunk headers") also helps retrieval: a chunk that just says "Retention is 30 days" doesn't say *what* is retained. We use structure-aware chunks from here on, and measure retrieval for each strategy in section 4.
+
+## 3. Embeddings, cosine similarity and vector search (concepts 23–25)
+
+An **embedding** maps text to a vector so that similar meanings are close. **Cosine similarity** $\frac{a\cdot b}{\lVert a\rVert\lVert b\rVert}$ measures the angle between vectors and ignores their length; with unit-normalised vectors it's just the dot product, which is why vector databases normalise. Our embedding is **LSA**: TF-IDF followed by a truncated SVD to 64 dimensions, fitted on the corpus. Because the glossary pages put synonyms in the same documents, LSA learns that "file" and "object" are related — a crude version of what neural embedding models learn from huge corpora.
+
+%%code
+CHUNKS = build_chunks("structure-aware"); TEXTS = [c["text"] for c in CHUNKS]
+tfidf = TfidfVectorizer(lowercase=True, token_pattern=r"[A-Za-z0-9\-\$\.]+", sublinear_tf=True).fit(TEXTS + [d[1] for d in DOCS])
+svd = TruncatedSVD(64, random_state=0).fit(tfidf.transform(TEXTS + [d[1] for d in DOCS]))
+def embed(texts):
+    v = svd.transform(tfidf.transform(texts)); return v / (np.linalg.norm(v, axis=1, keepdims=True) + 1e-9)
+E = embed(TEXTS)
+
+# 🐍 cosine similarity in pure Python, checked against the vectorised version
+def cosine(a, b): return sum(x * y for x, y in zip(a, b)) / (math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b)))
+qv = embed(["How big can a single file be in Nimbus Storage?"])[0]
+best = int(np.argmax(E @ qv))
+print(f"pure-Python cosine {cosine(qv.tolist(), E[best].tolist()):.4f} = NumPy dot product of unit vectors {float(E[best] @ qv):.4f}")
+print("best chunk:", TEXTS[best])
+
+%%md
+### Vector databases and approximate nearest-neighbour search
+Exact search compares the query with every vector: $O(N)$ per query, fine for thousands of chunks, too slow for hundreds of millions. **Approximate nearest-neighbour** (ANN) indexes trade a little recall for orders-of-magnitude speed. The most widely used is **HNSW** (hierarchical navigable small world graphs, Malkov & Yashunin, 2016):
+- every vector is a node linked to about $M$ near neighbours; a few nodes are also on sparser upper layers (like an express lane);
+- search starts at the top layer, greedily walks towards the query, drops a layer, and repeats; on the bottom layer it keeps a candidate list of size **ef** — larger ef = higher recall, slower.
+
+Vector databases (pgvector, Qdrant, Pinecone, Chroma, Weaviate, Milvus…) wrap such indexes with storage, **metadata filtering** (e.g. only this customer's documents), updates and replication. Below: HNSW from scratch, compared with exact search, `hnswlib` and FAISS on 20,000 vectors.
+
+%%code
+import heapq
+class TinyHNSW:
+    """A compact HNSW: multi-layer proximity graph with greedy descent and beam search (inner-product on unit vectors)."""
+    def __init__(self, M=12, ef_construction=64, seed=0):
+        self.M, self.efc, self.r = M, ef_construction, random.Random(seed)
+        self.vecs, self.graph, self.levels, self.entry, self.top = [], [], [], None, -1
+    def _search_layer(self, q, entry_points, ef, layer):
+        visited = set(entry_points)
+        cand = [(-float(self.vecs[e] @ q), e) for e in entry_points]; heapq.heapify(cand)
+        best = [(float(self.vecs[e] @ q), e) for e in entry_points]; heapq.heapify(best)          # min-heap of the ef best
+        while cand:
+            negs, c = heapq.heappop(cand)
+            if -negs < best[0][0] and len(best) >= ef: break
+            for nb in self.graph[c][layer]:
+                if nb in visited: continue
+                visited.add(nb); s = float(self.vecs[nb] @ q)
+                if len(best) < ef or s > best[0][0]:
+                    heapq.heappush(cand, (-s, nb)); heapq.heappush(best, (s, nb))
+                    if len(best) > ef: heapq.heappop(best)
+        return sorted(best, reverse=True)
+    def add(self, v):
+        i = len(self.vecs); self.vecs.append(v); lvl = int(-math.log(1 - self.r.random()) / math.log(self.M))
+        self.levels.append(lvl); self.graph.append([[] for _ in range(lvl + 1)])
+        if self.entry is None: self.entry, self.top = i, lvl; return
+        ep = [self.entry]
+        for layer in range(self.top, lvl, -1): ep = [self._search_layer(v, ep, 1, layer)[0][1]]
+        for layer in range(min(lvl, self.top), -1, -1):
+            found = self._search_layer(v, ep, self.efc, layer); neigh = [n for _, n in found[: self.M]]
+            self.graph[i][layer] = neigh
+            for n in neigh:                                                                     # link back, and prune to the M closest
+                self.graph[n][layer].append(i)
+                if len(self.graph[n][layer]) > 2 * self.M:
+                    self.graph[n][layer] = sorted(self.graph[n][layer], key=lambda m: -float(self.vecs[m] @ self.vecs[n]))[: 2 * self.M]
+            ep = [n for _, n in found]
+        if lvl > self.top: self.entry, self.top = i, lvl
+    def search(self, q, k=10, ef=50):
+        ep = [self.entry]
+        for layer in range(self.top, 0, -1): ep = [self._search_layer(q, ep, 1, layer)[0][1]]
+        return [n for _, n in self._search_layer(q, ep, max(ef, k), 0)[:k]]
+
+N_vec, dim = 20_000, 64
+centres = rng.normal(size=(200, dim)); X_vec = centres[rng.integers(0, 200, N_vec)] + 0.6 * rng.normal(size=(N_vec, dim))
+X_vec = (X_vec / np.linalg.norm(X_vec, axis=1, keepdims=True)).astype(np.float32)
+Q_vec = X_vec[rng.choice(N_vec, 200, replace=False)] + 0.05 * rng.normal(size=(200, dim)).astype(np.float32)
+Q_vec /= np.linalg.norm(Q_vec, axis=1, keepdims=True)
+t0 = time.perf_counter(); truth = np.argsort(-(Q_vec @ X_vec.T), axis=1)[:, :10]; t_exact = (time.perf_counter() - t0) / len(Q_vec)
+def recall_at_10(found): return np.mean([len(set(f) & set(t)) / 10 for f, t in zip(found, truth)])
+
+t0 = time.perf_counter(); mine = TinyHNSW()
+for v in X_vec[:5000]: mine.add(v)                                                              # pure Python: build on a 5k subset to keep it quick
+t_build = time.perf_counter() - t0
+truth5k = np.argsort(-(Q_vec @ X_vec[:5000].T), axis=1)[:, :10]
+for ef in [10, 50]:
+    t0 = time.perf_counter(); found = [mine.search(q, 10, ef) for q in Q_vec]; dt = (time.perf_counter() - t0) / len(Q_vec)
+    print(f"our HNSW (5k vectors, built in {t_build:.0f} s), ef={ef:>3}: recall@10 {np.mean([len(set(f) & set(t)) / 10 for f, t in zip(found, truth5k)]):.3f}, {dt * 1e3:.2f} ms/query (pure Python)")
+
+import hnswlib, faiss
+idx = hnswlib.Index(space="ip", dim=dim); idx.init_index(max_elements=N_vec, ef_construction=100, M=16); idx.add_items(X_vec)
+for ef in [10, 50, 200]:
+    idx.set_ef(ef); t0 = time.perf_counter(); labels, _ = idx.knn_query(Q_vec, k=10); dt = (time.perf_counter() - t0) / len(Q_vec)
+    print(f"hnswlib (20k vectors), ef={ef:>3}: recall@10 {recall_at_10(labels):.3f}, {dt * 1e3:.3f} ms/query")
+flat = faiss.IndexFlatIP(dim); flat.add(X_vec); t0 = time.perf_counter(); _, I = flat.search(Q_vec, 10); dt_flat = (time.perf_counter() - t0) / len(Q_vec)
+ivf = faiss.IndexIVFFlat(faiss.IndexFlatIP(dim), dim, 128, faiss.METRIC_INNER_PRODUCT); ivf.train(X_vec); ivf.add(X_vec)
+for nprobe in [1, 8]:
+    ivf.nprobe = nprobe; t0 = time.perf_counter(); _, I2 = ivf.search(Q_vec, 10); dt = (time.perf_counter() - t0) / len(Q_vec)
+    print(f"FAISS IVF (128 lists), nprobe={nprobe}: recall@10 {recall_at_10(I2):.3f}, {dt * 1e3:.3f} ms/query")
+print(f"FAISS exact (flat): recall@10 {recall_at_10(I):.3f}, {dt_flat * 1e3:.3f} ms/query | NumPy exact: {t_exact * 1e3:.3f} ms/query")
+
+%%md
+The pattern to remember: ANN indexes expose a **recall–speed knob** (HNSW's `ef`, IVF's `nprobe`). At 20,000 vectors exact search is still fast — use it; ANN pays off at millions. Measure recall@k of your index against exact search before trusting it: a retriever can't return what the index skipped.
+
+## 4. Hybrid search (concept 26)
+
+Dense embeddings capture meaning but blur exact strings (an error code is just a rare token). **BM25** (notebook 17) matches exact terms but misses paraphrases. **Hybrid search** runs both and fuses the rankings. **Reciprocal rank fusion** (RRF, Cormack et al., 2009) needs no score calibration:
+$$ \text{RRF}(d) = \sum_{\text{rankers } r} \frac{1}{k + \text{rank}_r(d)}, \quad k \approx 60. $$
+
+%%code
+class BM25:
+    def __init__(self, texts, k1=1.5, b=0.75):
+        self.toks = [re.findall(r"[a-z0-9\-\$\.]+", t.lower()) for t in texts]; self.k1, self.b = k1, b
+        self.avg = np.mean([len(t) for t in self.toks]); self.df = Counter(w for t in self.toks for w in set(t)); self.N = len(texts)
+        self.tf = [Counter(t) for t in self.toks]
+    def scores(self, query):
+        q = re.findall(r"[a-z0-9\-\$\.]+", query.lower()); out = np.zeros(self.N)
+        for w in q:
+            if w not in self.df: continue
+            idf = math.log(1 + (self.N - self.df[w] + 0.5) / (self.df[w] + 0.5))
+            for i, tf in enumerate(self.tf):
+                f = tf.get(w, 0)
+                if f: out[i] += idf * f * (self.k1 + 1) / (f + self.k1 * (1 - self.b + self.b * len(self.toks[i]) / self.avg))
+        return out
+
+def rrf(rankings, k=60):
+    s = defaultdict(float)
+    for rank_list in rankings:
+        for r_, d in enumerate(rank_list): s[d] += 1 / (k + r_ + 1)
+    return sorted(s, key=lambda d: -s[d])
+
+def make_retrievers(chunks):
+    texts = [c["text"] for c in chunks]; emb = embed(texts); bm = BM25(texts)
+    dense = lambda q, n=50: list(np.argsort(-(emb @ embed([q])[0]))[:n])
+    sparse = lambda q, n=50: list(np.argsort(-bm.scores(q))[:n])
+    hybrid = lambda q, n=50: rrf([dense(q, n), sparse(q, n)])[:n]
+    return {"dense (LSA)": dense, "BM25": sparse, "hybrid (RRF)": hybrid}, texts
+
+def hit(texts, ids, support, k): return all(any(s in texts[i] for i in ids[:k]) for s in support)
+RETRIEVERS, TEXTS = make_retrievers(CHUNKS)
+single = [q for q in QUESTIONS if q["type"] != "multi-hop"]
+print(f"{'retriever':>14} | paraphrase recall@1 / @5 | identifier recall@1 / @5")
+for name, ret in RETRIEVERS.items():
+    row = [np.mean([hit(TEXTS, ret(q["q"]), q["support"], k) for q in single if q["type"] == t]) for t in ["paraphrase", "identifier"] for k in (1, 5)]
+    print(f"{name:>14} | {row[0]:>12.2f} / {row[1]:.2f} | {row[2]:>12.2f} / {row[3]:.2f}")
+q_id = next(q for q in single if q["type"] == "identifier")
+print(f"\nBM25's top hit for '{q_id['q']}': {TEXTS[RETRIEVERS['BM25'](q_id['q'])[0]][:90]}…")
+
+print("\nrecall@5 (hybrid) by chunking strategy:")
+for strat in STRATEGIES:
+    rets, txt = make_retrievers(build_chunks(strat))
+    print(f"  {strat:>22}: {np.mean([hit(txt, rets['hybrid (RRF)'](q['q']), q['support'], 5) for q in single]):.2f}")
+
+%%md
+The result is not the textbook one, and it's worth understanding why:
+- **BM25 fails the identifier questions at the top of the list.** "What does ERR-6409 mean?" contains the rare code *and* the word "mean" — and the short glossary pages say "mean" twice. BM25's length normalisation rewards a frequent term in a short document, so the glossary pages outrank the chunk with the code. That's a classic BM25 failure; query-side fixes are stop-word/boilerplate removal or boosting rare terms.
+- **Dense retrieval handles the codes** here because our LSA embedding is fitted on this very corpus, so every code is in its vocabulary. A pretrained embedding model usually splits `ERR-6409` into sub-word pieces and blurs it with every other code — in real systems *that* is the blind spot BM25 covers.
+- **Fusion isn't free.** RRF gives each ranker equal say, so a ranker that is confidently wrong on a query type drags the fused top-1 down. Hybrid is a robust *default*, not a guaranteed win: evaluate each retriever per query type, and weight or route accordingly.
+
+And chunking matters as much as the retriever: with fixed-size chunks, many facts no longer exist intact anywhere, and recall is capped regardless of the search method.
+
+## 5. Reranking (concept 27)
+
+First-stage retrieval must be fast, so it scores the query and each chunk **separately** (a bi-encoder: two embeddings and a dot product). A **reranker** looks at the query and a candidate **together** and rescores the top 20–100: a **cross-encoder** (a transformer reading "[query] [SEP] [chunk]") is the standard choice — far more accurate, far too slow to run on the whole corpus.
+
+We have no pretrained cross-encoder offline, so we build its simplest relative: a **learned reranker** over features computed from the (query, chunk) pair jointly — dense score, BM25 score, term overlap, whether every entity in the query appears in the chunk, and the section heading. It's trained on half of the questions (pointwise learning-to-rank) and evaluated on the other half.
+
+%%code
+def pair_features(q, text, dense_s, bm_s):
+    qt = set(re.findall(r"[a-z0-9\-]+", q.lower())); tt = set(re.findall(r"[a-z0-9\-]+", text.lower()))
+    ents = [p for p in PRODUCTS if p.lower() in q.lower()] + re.findall(r"ERR-\d+", q)
+    return [dense_s, bm_s, len(qt & tt) / (len(qt) + 1), float(all(e.lower() in text.lower() for e in ents)) if ents else 0.5,
+            float("[Limits]" in text), float("[Errors]" in text), float("[Data retention]" in text), float("[Pricing]" in text)]
+emb_chunks = embed(TEXTS); bm_all = BM25(TEXTS)
+def candidates(q, n=30):
+    ids = RETRIEVERS["hybrid (RRF)"](q, n); d = emb_chunks @ embed([q])[0]; b = bm_all.scores(q)
+    return ids, np.array([pair_features(q, TEXTS[i], d[i], b[i] / (b.max() + 1e-9)) for i in ids])
+r_split = random.Random(1); idx_q = list(range(len(single))); r_split.shuffle(idx_q)
+train_q, test_q = [single[i] for i in idx_q[: len(idx_q) // 2]], [single[i] for i in idx_q[len(idx_q) // 2:]]
+Xr, yr = [], []
+for q in train_q:
+    ids, F_ = candidates(q["q"]); Xr += F_.tolist(); yr += [int(any(s in TEXTS[i] for s in q["support"])) for i in ids]
+reranker = LogisticRegression(max_iter=2000, class_weight="balanced").fit(Xr, yr)
+def rerank(q, n=30):
+    ids, F_ = candidates(q, n); return [ids[i] for i in np.argsort(-reranker.predict_proba(F_)[:, 1])]
+def mrr(ranked, q):
+    for r_, i in enumerate(ranked):
+        if any(s in TEXTS[i] for s in q["support"]): return 1 / (r_ + 1)
+    return 0.0
+for name, fn in [("hybrid only", lambda q: RETRIEVERS["hybrid (RRF)"](q, 30)), ("hybrid + reranker", rerank)]:
+    print(f"{name:>18} on held-out questions: recall@1 {np.mean([hit(TEXTS, fn(q['q']), q['support'], 1) for q in test_q]):.2f} | "
+          f"recall@3 {np.mean([hit(TEXTS, fn(q['q']), q['support'], 3) for q in test_q]):.2f} | MRR {np.mean([mrr(fn(q['q']), q) for q in test_q]):.3f}")
+
+%%md
+Reranking mostly improves the **top** of the list (recall@1, MRR), which is what matters when only a few chunks fit in the prompt. It can't recover a passage the first stage didn't retrieve, so first-stage recall@30–100 is still the ceiling.
+
+## 6. Query rewriting (concept 28)
+
+Users write questions differently from how documents are written. Rewriting the query before searching closes the gap:
+- **Expansion**: add synonyms or related terms (from a glossary, or generated by an LLM).
+- **Multi-query**: generate several phrasings, retrieve for each, fuse the results with RRF.
+- **HyDE** (hypothetical document embeddings, Gao et al., 2022): ask the LLM to write a *hypothetical answer passage*, and search with its embedding — answers look more like documents than questions do.
+
+Without an LLM, we implement the rewrites with templates; the retrieval side is identical to the real thing.
+
+%%code
+REWRITE_SYNONYMS = {"file": "object", "big": "maximum size", "how long is data kept": "retention", "requests per second": "throughput",
+                    "hourly price": "costs per hour", "where are backups": "backups are stored in"}
+def expand(q): return q + " " + " ".join(v for k, v in REWRITE_SYNONYMS.items() if k in q.lower())
+def multi_query(q): return [q, expand(q), re.sub(r"^(how|what|where)\b.*? (in|of|for) ", "", q, flags=re.I)]
+def hyde(q):                                                                                  # a templated "hypothetical answer"
+    prod = next((p for p in PRODUCTS if p in q), "the service")
+    if "big" in q: return f"The maximum object size in {prod} is N GB."
+    if "requests per second" in q: return f"{prod} supports up to N requests per second per project."
+    if "kept" in q: return f"Retention for {prod} is N days."
+    if "price" in q: return f"{prod} costs $N per hour per instance."
+    if "backups" in q: return f"Backups of {prod} are stored in a region."
+    return q
+dense = RETRIEVERS["dense (LSA)"]
+variants = {"original question": lambda q: dense(q), "expanded": lambda q: dense(expand(q)),
+            "multi-query + RRF": lambda q: rrf([dense(v) for v in multi_query(q)]), "HyDE (hypothetical answer)": lambda q: dense(hyde(q))}
+para = [q for q in single if q["type"] == "paraphrase"]
+for name, fn in variants.items():
+    print(f"{name:>27}: dense recall@1 {np.mean([hit(TEXTS, fn(q['q']), q['support'], 1) for q in para]):.2f}, "
+          f"recall@5 {np.mean([hit(TEXTS, fn(q['q']), q['support'], 5) for q in para]):.2f}")
+
+%%md
+Rewriting helps most where the query's wording and the documents' wording diverge. Each rewrite costs an LLM call (latency) and can **drift** from the user's intent, so evaluate it on your own questions and keep the original query in the mix (as multi-query does).
+
+## 7. Grounding and citations (concept 29)
+
+A grounded answer uses **only** the retrieved text and **cites** the chunk each claim comes from, so every claim can be checked. Two parts:
+1. **Generation with citations.** The prompt numbers the chunks and asks for `[n]` after each claim. Our stand-in generator is *extractive*: it picks the sentence that best matches the question from the top chunks and cites its chunk — a lower bound on what an LLM does, with the same output format.
+2. **Citation verification.** Check, in code, that each cited chunk actually contains the claim. Unsupported claims are flagged or removed before the user sees them.
+
+%%code
+def generate_answer(q, ranked, k=3, hallucinate=False):
+    best = (0, None, None)
+    for i in ranked[:k]:
+        for s in sentences(TEXTS[i].split(": ", 1)[-1]):
+            score = len(set(re.findall(r"[a-z0-9\-]+", s.lower())) & set(re.findall(r"[a-z0-9\-]+", expand(q).lower())))
+            if score > best[0]: best = (score, s, i)
+    if best[1] is None: return {"answer": "I don't know.", "citations": []}
+    claim, cited = best[1], best[2]
+    if hallucinate: claim = re.sub(r"\d+", lambda m: str(int(m.group()) + 7), claim)          # a fluent, wrong number
+    return {"answer": f"{claim} [{cited}]", "claim": claim, "citations": [cited]}
+
+def verify_citations(ans):
+    return [ans["claim"].rstrip(".") in TEXTS[c] for c in ans["citations"]] if ans["citations"] else [False]
+
+ranked = rerank(test_q[0]["q"])
+good, bad = generate_answer(test_q[0]["q"], ranked), generate_answer(test_q[0]["q"], ranked, hallucinate=True)
+print("Q:", test_q[0]["q"]); print("grounded answer:", good["answer"], "| citation supported:", verify_citations(good))
+print("hallucinated   :", bad["answer"], "| citation supported:", verify_citations(bad))
+print("cited chunk:", TEXTS[good["citations"][0]])
+
+%%md
+The fabricated number cites a real chunk — **a citation is not evidence until it's checked**. Verification at the claim level (does the cited passage entail this sentence?) is usually done with an NLI model or an LLM judge in production; exact or numeric matching, as here, is a cheap first line.
+
+## 8. Agentic RAG (concept 30)
+
+Plain RAG retrieves **once**, with the user's question. **Agentic RAG** lets the model decide **whether** to retrieve, **what** to search for, and **when to search again** — essential for multi-hop questions, where the second search depends on the first answer: "what does egress cost in the region where Quasar DB backups are stored?" needs (1) the region, then (2) that region's price.
+
+%%code
+def single_shot(q):
+    ranked = RETRIEVERS["hybrid (RRF)"](q["q"], 30); ctx = " ".join(TEXTS[i] for i in ranked[:5])
+    m = re.search(r"In ([a-z]+-[a-z]+), egress costs (\$[\d\.]+)", ctx)          # the first price it sees
+    return (m.group(2) if m else None), 1, ranked[:5]
+
+def agentic(q, max_steps=3):
+    """Retrieve → read → decide the next query (a scripted policy standing in for the LLM's decisions)."""
+    steps, ctx_ids, region = 0, [], None
+    query = f"Where are backups of {q['product']} stored?"                             # step 1: decompose — find the region first
+    while steps < max_steps:
+        steps += 1; ranked = RETRIEVERS["hybrid (RRF)"](query, 30)[:3]; ctx_ids += ranked
+        ctx = " ".join(TEXTS[i] for i in ranked)
+        if region is None:
+            m = re.search(rf"Backups of {re.escape(q['product'])} are stored in ([a-z]+-[a-z]+)", ctx)
+            if m: region = m.group(1); query = f"egress cost in {region}"; continue    # step 2: new query built from the first answer
+        else:
+            m = re.search(rf"In {region}, egress costs (\$[\d\.]+)", ctx)
+            if m: return m.group(1), steps, ctx_ids
+    return None, steps, ctx_ids
+
+mh = [q for q in QUESTIONS if q["type"] == "multi-hop"]
+for name, fn in [("single-shot RAG", single_shot), ("agentic RAG", agentic)]:
+    res = [fn(q) for q in mh]
+    print(f"{name:>16}: correct {np.mean([a == q['answer'] for (a, _, _), q in zip(res, mh)]):.2f} | retrieval calls per question {np.mean([s for _, s, _ in res]):.1f}")
+
+%%md
+Single-shot retrieval rarely gets both facts into one context, and when it guesses, it guesses from the wrong region. The agentic loop answers correctly at the cost of more retrieval (and, with a real LLM, more model calls and latency). Use it when questions need several hops or when the first retrieval is often insufficient; keep a step budget, as in notebook 32.
+
+## 9. Evaluating RAG: score retrieval and generation separately (concept 47)
+
+When a RAG answer is wrong, the cause is either **retrieval** (the right context wasn't found) or **generation** (the model didn't use it, or made something up). The widely used RAGAS-style metrics (Es et al., 2023) separate the two:
+
+| Metric | Question it answers | Needs |
+|---|---|---|
+| **Context precision** | are the relevant chunks ranked near the top? | relevance label per retrieved chunk |
+| **Context recall** | does the retrieved context contain everything needed for the reference answer? | reference answer / supporting facts |
+| **Faithfulness** | is every claim in the answer supported by the retrieved context? | answer + context |
+| **Answer relevancy** | does the answer address the question? | question + answer |
+
+In production these are computed with an LLM judge (extract claims, check support). Here we compute them exactly, using the known supporting facts — then check that each metric moves when we break the part of the pipeline it's supposed to watch.
+
+%%code
+def context_precision(ranked, q, k=5):
+    rel = [any(s in TEXTS[i] for s in q["support"]) for i in ranked[:k]]
+    if not any(rel): return 0.0
+    return sum(sum(rel[: j + 1]) / (j + 1) for j in range(k) if rel[j]) / sum(rel)     # mean precision@j at relevant positions
+def context_recall(ranked, q, k=5): return np.mean([any(s in TEXTS[i] for i in ranked[:k]) for s in q["support"]])
+def faithfulness(ans, ranked, k=3):
+    if not ans["citations"]: return 1.0                                                  # "I don't know" makes no claims
+    claims = [c.strip() for c in re.split(r"(?<=\.)\s", ans["claim"]) if c.strip()]
+    ctx = " ".join(TEXTS[i] for i in ranked[:k]); return np.mean([c.rstrip(".") in ctx for c in claims])
+def answer_relevancy(ans, q):
+    if not ans["citations"]: return 0.0
+    return float(embed([ans["claim"]])[0] @ embed([q["q"]])[0])
+def correct(ans, q): return q["answer"].lower() in ans["answer"].lower()
+
+def evaluate(pipeline_name, retrieve, hallucinate=False, qs=test_q):
+    rows = []
+    for q in qs:
+        ranked = retrieve(q["q"]); ans = generate_answer(q["q"], ranked, hallucinate=hallucinate)
+        rows.append([context_precision(ranked, q), context_recall(ranked, q), faithfulness(ans, ranked), answer_relevancy(ans, q), correct(ans, q)])
+    m = np.mean(rows, 0)
+    print(f"{pipeline_name:>34}: ctx precision {m[0]:.2f} | ctx recall {m[1]:.2f} | faithfulness {m[2]:.2f} | relevancy {m[3]:.2f} | answer correct {m[4]:.2f}")
+evaluate("full pipeline (hybrid + reranker)", rerank)
+evaluate("broken retrieval (BM25 only)", lambda q: RETRIEVERS["BM25"](q, 30))
+evaluate("broken generation (hallucinates)", rerank, hallucinate=True)
+evaluate("random chunks", lambda q: list(rng.permutation(len(TEXTS))[:30]))
+
+%%md
+Each failure shows up where it should: weaker retrieval lowers **context precision** (the right chunk is still retrieved, but ranked below distractors, and the answer suffers); a hallucinating generator keeps the retrieval scores and drops **faithfulness**; random context drops precision, recall and relevancy. (Faithfulness stays at 1.00 for random context: the generator faithfully copies a sentence from the irrelevant chunks — supported by the context, and still wrong. Faithfulness alone can't tell you an answer is useful; that's why relevancy and correctness are measured too.) That separation is the point — it tells you which half of the pipeline to fix.
+
+Practical notes:
+- Build a **test set** of real questions with reference answers and supporting passages (start with 50–200; grow it from production failures). Re-run it on every change to chunking, embeddings, prompts or models (notebook 41).
+- LLM-judged versions of these metrics are noisy and biased (notebook 41 §4); spot-check them against human labels.
+- Also track **latency and cost per query**, and the **"I don't know" rate** — a system that never abstains will hallucinate when retrieval fails.
+
+## Pitfalls
+- **Fixed-size chunks with no overlap**: facts are cut in half and become unretrievable.
+- **Dense-only retrieval** with a pretrained embedding model for queries with identifiers, codes, names or numbers: add BM25 (hybrid) — and check each retriever per query type, since fusion with a weak ranker can hurt.
+- **Trusting an ANN index** without measuring its recall against exact search.
+- **Putting 50 chunks in the prompt** instead of reranking and keeping the best few (notebook 39 §1).
+- **Treating a citation as proof**: verify that the cited text supports the claim.
+- **Evaluating only end-to-end accuracy**: you won't know whether to fix retrieval or generation.
+- **Single-shot retrieval for multi-hop questions**.
+
+## Exercises
+
+**1.** Repeat the chunking comparison with fixed-size chunks of 400 characters. Does a bigger chunk fix the "cut in half" problem? What does it cost?
+
+**2.** Change the RRF constant $k$ from 60 to 1 and to 1000. How do hybrid recall@1 and recall@5 change, and why?
+
+**3.** Add a metadata filter to dense retrieval so that questions naming a product only search that product's chunks. What happens to recall@1?
+
+%%code
+# Exercise 1
+STRATEGIES["fixed 400 chars"] = lambda t: chunk_fixed(t, 400)
+ch400 = build_chunks("fixed 400 chars"); rets400, txt400 = make_retrievers(ch400)
+intact400 = np.mean([any(s in c["text"] for c in ch400) for q in QUESTIONS for s in q["support"]])
+print(f"Ex 1: 400-char chunks keep {intact400:.0%} of facts intact (200: fewer), recall@5 {np.mean([hit(txt400, rets400['hybrid (RRF)'](q['q']), q['support'], 5) for q in single]):.2f}; "
+      f"cost: each chunk is twice as long, so 5 chunks use twice the context")
+
+# Exercise 2
+for k_rrf in [1, 60, 1000]:
+    fn = lambda q, k_rrf=k_rrf: rrf([RETRIEVERS["dense (LSA)"](q), RETRIEVERS["BM25"](q)], k=k_rrf)
+    print(f"Ex 2: RRF k = {k_rrf:>4}: recall@1 {np.mean([hit(TEXTS, fn(q['q']), q['support'], 1) for q in single]):.2f}, "
+          f"recall@5 {np.mean([hit(TEXTS, fn(q['q']), q['support'], 5) for q in single]):.2f}")
+
+# Exercise 3
+def dense_filtered(q, n=50):
+    prod = next((p for p in PRODUCTS if p in q), None); scores = emb_chunks @ embed([q])[0]
+    if prod: scores = np.where([CHUNKS[i]["doc"] == prod for i in range(len(CHUNKS))], scores, -1)
+    return list(np.argsort(-scores)[:n])
+print(f"Ex 3: dense recall@1 — unfiltered {np.mean([hit(TEXTS, dense(q['q']), q['support'], 1) for q in para]):.2f}, "
+      f"with a product metadata filter {np.mean([hit(TEXTS, dense_filtered(q['q']), q['support'], 1) for q in para]):.2f}")
+
+%%md
+## Key takeaways
+- **Chunking** decides whether facts survive intact; use structure-aware or overlapping chunks with contextual headers.
+- **Embeddings + cosine** find meaning; **BM25** finds exact terms; **hybrid** (RRF) gets both.
+- **ANN indexes** (HNSW, IVF) trade recall for speed through one knob; measure their recall.
+- **Rerankers** fix the top of the list; **query rewriting** bridges wording gaps; **agentic RAG** handles multi-hop questions.
+- **Citations must be verified**, not just present.
+- Evaluate **retrieval** (context precision/recall) and **generation** (faithfulness, relevancy) separately, on a fixed test set, on every change.
+
+**Interview track:** `GenAI_Engineering_Notes.md` Part 11 · `NLP_LLM_Interview_Notes.md` Part 9 (RAG) · next: notebook 41 (LLMOps: tuning, evals, guardrails, observability).

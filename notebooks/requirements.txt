@@ -23,3 +23,11 @@ fastapi>=0.110
 httpx>=0.27
 pydantic>=2.0
 # Parts 6–7 and the labs (notebooks 23–37) need nothing beyond the packages above
+# Part 8 (notebooks 38–42)
+jsonschema>=4.20
+hnswlib>=0.8
+faiss-cpu>=1.8
+opentelemetry-sdk>=1.30
+rdflib>=7.0
+owlrl>=7.0
+pyshacl>=0.30
