@@ -1,0 +1,503 @@
+%%md
+# 54 · Modern Attention and Long Context — GQA, MLA, Sliding Windows, Learned Sparse Attention, Linear Attention, Mamba-2, Gated DeltaNet and RoPE Scaling
+
+Recent open LLMs differ less in their overall shape than in **how each layer looks back at earlier tokens**. A typical model card now reads "GQA + sliding window (1:5)", "MLA + sparse attention" or "Gated DeltaNet + gated attention". Every one of these choices trades three things against each other:
+- **memory** per generated token (the KV cache, or a fixed recurrent state);
+- **compute** over long sequences ($O(N^2)$ attention vs $O(N)$ recurrences);
+- **recall**: can the model still find one exact fact from far back in the context?
+
+This notebook builds each mechanism small enough to inspect, checks the key identities numerically, and trains the variants on the same recall task, so the trade-offs show up as numbers rather than slogans.
+
+| Section | Idea | Used in (examples) |
+|---|---|---|
+| 1 | The **KV cache** is the bill; **MQA/GQA** share keys and values across heads | most open models |
+| 2 | **Multi-head latent attention (MLA)**: cache one small latent per token | DeepSeek-V2/V3, Kimi K2 |
+| 3 | A recall test bench; **sliding-window attention** and **hybrids** of local and global layers | Gemma, Mistral, many 2025 models |
+| 4 | **Learned sparse attention**: a cheap indexer picks which past tokens to read | DeepSeek Sparse Attention (DSA) |
+| 5 | **Linear attention** → **Mamba-2** (scalar decay) → **DeltaNet** → **Gated DeltaNet** → **Kimi Delta Attention** | Qwen3-Next, Kimi Linear, Nemotron-H |
+| 6 | Fixed-size memory vs recall, and why hybrids keep some attention | |
+| 7 | **Gated attention**, **hyper-connections** and **mHC** (Sinkhorn-constrained residual mixing), looped transformers | Qwen3-Next, DeepSeek |
+| 8 | **Long context**: RoPE extrapolation, position interpolation, NTK scaling, **YaRN** | most long-context models |
+
+Model names in the table are examples of where each idea appeared up to mid-2026; architectures change quickly, so check model cards for current details. Everything here runs on a CPU with small models trained from scratch — the mechanisms are real, the scale is not.
+
+Prerequisites: notebooks 16 (attention, transformers), 33 (KV cache, serving), 51 (FlashAttention, MoE, state-space models).
+
+%%code
+import copy, math, time
+import numpy as np
+import matplotlib.pyplot as plt
+import torch
+from torch import nn
+import torch.nn.functional as F
+plt.rcParams["figure.figsize"] = (6, 3.4); plt.rcParams["axes.grid"] = True; plt.rcParams["grid.alpha"] = 0.3
+torch.set_num_threads(2); torch.manual_seed(0)
+
+%%md
+## 1. The KV cache is the bill — and MQA/GQA
+
+During generation each layer stores the keys and values of every previous token, so the next token can attend to them. Per token, a layer with $H$ heads of size $d_h$ stores $2Hd_h$ numbers. That **KV cache** grows linearly with context length and batch size and, at long contexts, uses more GPU memory than the weights (notebook 33).
+- **Multi-query attention** (MQA) keeps one key/value head shared by all query heads; **grouped-query attention** (GQA) keeps $g$ of them, each shared by a group of query heads. The cache shrinks by $H/g$ with little quality loss.
+- The sections below reduce it further: by compressing (MLA), by looking at fewer tokens (sliding windows, sparse attention), or by replacing the cache with a fixed-size state (linear attention, DeltaNet).
+
+%%code
+# 🐍 cache size per token, for an 8B-class configuration (32 layers, 32 query heads of size 128, bf16 = 2 bytes)
+L, H, dh, BYTES = 32, 32, 128, 2
+def per_token(kind, g=8, d_c=512, d_rope=64):
+    if kind == "MHA": return 2 * H * dh
+    if kind == "GQA": return 2 * g * dh
+    if kind == "MQA": return 2 * dh
+    if kind == "MLA": return d_c + d_rope
+    raise ValueError(kind)
+for kind in ["MHA", "GQA", "MQA", "MLA"]:
+    b = per_token(kind) * L * BYTES
+    print(f"{kind:>4}: {per_token(kind):>5} numbers per layer per token → {b / 1024:>4.0f} KB per token → {b * 128_000 / 2**30:5.1f} GB for a 128k-token context")
+
+# 🔢 a GQA layer: 32 query heads share 8 key/value heads (each KV head serves a group of 4)
+B, T, Hq, Hkv = 1, 10, 32, 8
+q = torch.randn(B, Hq, T, dh); k = torch.randn(B, Hkv, T, dh); v = torch.randn(B, Hkv, T, dh)
+out_expand = F.scaled_dot_product_attention(q, k.repeat_interleave(Hq // Hkv, 1), v.repeat_interleave(Hq // Hkv, 1), is_causal=True)
+# 📦 PyTorch's SDPA can do the grouping itself (no copies of K and V)
+out_gqa = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+print("GQA by repeating KV heads == SDPA with enable_gqa:", torch.allclose(out_expand, out_gqa, atol=1e-5))
+
+%%md
+(The MLA row uses DeepSeek-V2's sizes — a 512-number latent plus a 64-number positional key per token per layer — on the same 32-layer model, for comparison; section 2 explains them.)
+
+## 2. Multi-head latent attention (MLA)
+
+MLA (DeepSeek-V2, 2024) caches, per token, one **latent vector** $c_t = W_{DKV}\,x_t$ of size $d_c$ (much smaller than $2Hd_h$), and reconstructs every head's keys and values from it: $k_t^{(h)} = W_{UK}^{(h)} c_t$, $v_t^{(h)} = W_{UV}^{(h)} c_t$.
+
+Rebuilding all keys at every step would be slow. The trick is **absorption**: the score $q^{(h)\top} k_t^{(h)} = q^{(h)\top} W_{UK}^{(h)} c_t = (W_{UK}^{(h)\top} q^{(h)})^\top c_t$, so we project the *query* into latent space once and attend over the cached latents directly; $W_{UV}$ is likewise folded into the output projection. Keys and values are never materialised.
+
+**The RoPE problem.** Rotary position embeddings rotate keys by a position-dependent matrix *between* $W_{UK}$ and the dot product, so $W_{UK}$ can no longer be absorbed. MLA's fix is **decoupled RoPE**: a small extra key part (64 numbers, shared by all heads) carries the position and is cached alongside the latent; the latent part carries no position.
+
+%%code
+# 🔢 MLA: naive (materialise K and V from the latent) vs absorbed (attend in latent space), same weights
+torch.manual_seed(0)
+d, H_, dh_, d_c, T_ = 256, 8, 32, 64, 50
+W_dkv = torch.randn(d, d_c) / d ** 0.5                                     # down-projection: this is what gets cached
+W_uk, W_uv = torch.randn(d_c, H_, dh_) / d_c ** 0.5, torch.randn(d_c, H_, dh_) / d_c ** 0.5
+W_q = torch.randn(d, H_, dh_) / d ** 0.5
+x = torch.randn(1, T_, d); causal = torch.ones(T_, T_, dtype=torch.bool).tril()
+
+c = x @ W_dkv                                                              # (1, T, d_c) — the whole cache
+q = torch.einsum("btd,dhe->bhte", x, W_q)
+K = torch.einsum("btc,che->bhte", c, W_uk); V_ = torch.einsum("btc,che->bhte", c, W_uv)
+att = (q @ K.transpose(-1, -2) / dh_ ** 0.5).masked_fill(~causal, float("-inf")).softmax(-1)
+out_naive = att @ V_
+
+q_latent = torch.einsum("bhte,che->bhtc", q, W_uk)                         # absorb W_uk into the query
+att2 = (q_latent @ c.transpose(-1, -2)[:, None] / dh_ ** 0.5).masked_fill(~causal, float("-inf")).softmax(-1)
+out_absorbed = torch.einsum("bhts,bsc,che->bhte", att2, c, W_uv)            # values reconstructed only inside the weighted sum
+print("absorbed MLA == naive MLA:", torch.allclose(out_naive, out_absorbed, atol=1e-5))
+print(f"cache per token: MLA latent {d_c} numbers vs {2 * H_ * dh_} for the equivalent multi-head keys and values ({2 * H_ * dh_ / d_c:.0f}× smaller)")
+
+# what breaks with RoPE: rotating keys AFTER W_uk makes the score depend on position inside the product
+def rotate(x_, pos):
+    ang = pos * 1.0 / 10000 ** (torch.arange(0, x_.shape[-1], 2) / x_.shape[-1]); cos, sin = ang.cos(), ang.sin()
+    a, b = x_[..., ::2], x_[..., 1::2]; return torch.stack([a * cos - b * sin, a * sin + b * cos], -1).flatten(-2)
+k_t = c[0, 3] @ W_uk[:, 0]; q_t = q[0, 0, 7]
+print(f"score with RoPE: {rotate(q_t, 7) @ rotate(k_t, 3):.4f} | absorbed query against the unrotated latent: {(q_t @ W_uk[:, 0].T) @ c[0, 3]:.4f} — not equal, hence decoupled RoPE")
+
+%%md
+MLA's latent is 8× smaller than the equivalent multi-head cache here (in DeepSeek-V3: 576 numbers per token per layer, similar to GQA with about two KV heads, while keeping the quality of full multi-head attention according to the DeepSeek-V2 paper). The costs: extra projections, and the decoupled positional key. Kimi K2 and several 2025–26 models adopted MLA.
+
+## 3. A recall test bench: full, sliding-window and hybrid attention
+
+To compare mechanisms fairly we need a task where **looking back precisely** matters. **Multi-query associative recall** (MQAR; Arora et al., 2023 — the "Zoology" benchmark) is the standard probe: the context lists key–value pairs (`k₁ v₁ k₂ v₂ …`), then asks for several keys; the model must output each key's value. It isolates the ability that separates attention from recurrent models, and it correlates with in-context learning in real language models.
+
+Every model below has 2 layers, width 64 and a short causal convolution before each mixer (as real Mamba/DeltaNet layers do), and is trained from scratch on 32 pairs (sequence length 96). We test on new sequences of the same length, and with **filler tokens** inserted between the pairs and the questions (length 128 and 256), so each answer is further back than anything seen in training.
+
+**Sliding-window attention** (SWA) lets each token attend only to the last $W$ tokens: the cache is capped at $W$, compute is $O(NW)$. Hybrids interleave many SWA layers with a few **global** (full-attention) layers — Gemma uses 5 local : 1 global.
+
+%%code
+NK, NV = 64, 64; VOCAB = NK + NV + 1; FILL = VOCAB - 1
+def mqar(B, n_pairs=32, n_q=32, gen=None, T=None):
+    """Key–value pairs, then queries. Targets only at query positions (-100 elsewhere). T > natural length inserts filler."""
+    keys = torch.stack([torch.randperm(NK, generator=gen)[:n_pairs] for _ in range(B)])
+    vals = torch.randint(NK, NK + NV, (B, n_pairs), generator=gen)
+    ctx = torch.stack([keys, vals], 2).reshape(B, -1)
+    qi = torch.randint(0, n_pairs, (B, n_q), generator=gen)
+    qk, qv = torch.gather(keys, 1, qi), torch.gather(vals, 1, qi)
+    pad = torch.full((B, max(0, (T or 0) - 3 * n_pairs)), FILL)
+    x = torch.cat([ctx, pad, qk], 1)
+    y = torch.cat([torch.full((B, ctx.shape[1] + pad.shape[1]), -100), qv], 1)
+    return x, y
+x_, y_ = mqar(1, n_pairs=4, n_q=3, gen=torch.Generator().manual_seed(0))
+print("example (4 pairs, 3 queries):", x_.tolist()[0], "→ answers", [v for v in y_.tolist()[0] if v != -100])
+
+ROPE = {"mode": "none", "s": 1.0, "L": 96}                                   # section 8 changes this
+def rope(x, base=10000.0):
+    T, D = x.shape[-2], x.shape[-1]; inv = 1.0 / base ** (torch.arange(0, D, 2) / D); pos = torch.arange(T).float(); s = ROPE["s"]
+    if ROPE["mode"] == "pi": pos = pos / s                                                      # position interpolation
+    elif ROPE["mode"] == "ntk": inv = 1.0 / (base * s ** (D / (D - 2))) ** (torch.arange(0, D, 2) / D)   # NTK-aware base change
+    elif ROPE["mode"] == "yarn":                                                                # interpolate only low frequencies
+        r = ROPE["L"] / (2 * math.pi / inv); gamma = ((r - 1) / (32 - 1)).clamp(0, 1)
+        inv = (1 - gamma) * inv / s + gamma * inv
+    ang = pos[:, None] * inv[None]; cos, sin = ang.cos(), ang.sin()
+    a, b = x[..., ::2], x[..., 1::2]
+    out = torch.stack([a * cos - b * sin, a * sin + b * cos], -1).flatten(-2)
+    return out * (0.1 * math.log(s) + 1) if ROPE["mode"] == "yarn" else out                    # YaRN's attention temperature
+
+class Mixer(nn.Module):
+    """One sequence-mixing layer. kind: attn | swa | linear (Mamba-2-style scalar decay) | delta | gdn (gated delta) | kda (per-channel gate)."""
+    def __init__(self, d, kind, H=2, window=16):
+        super().__init__(); self.kind, self.H, self.dh, self.window = kind, H, d // H, window
+        self.qkv = nn.Linear(d, 3 * d, bias=False); self.o = nn.Linear(d, d, bias=False)
+        self.conv = nn.Conv1d(3 * d, 3 * d, 4, groups=3 * d, padding=3)          # short causal convolution
+        self.ab = nn.Linear(d, 2 * H)                                           # per-head decay α_t and write strength β_t
+        self.ch = nn.Linear(d, d)                                               # per-channel decay (KDA)
+        self.sparse = None                                                      # section 4 plugs a token selector in here
+    def qkv_heads(self, x):
+        B, T, D = x.shape
+        qkv = self.conv(self.qkv(x).transpose(1, 2))[..., :T].transpose(1, 2)
+        return qkv.view(B, T, 3, self.H, self.dh).permute(2, 0, 3, 1, 4)        # each (B, H, T, dh)
+    def forward(self, x):
+        B, T, D = x.shape; q, k, v = self.qkv_heads(x)
+        if self.kind in ("attn", "swa"):
+            q, k = rope(q), rope(k); mask = torch.ones(T, T, dtype=torch.bool).tril()
+            if self.kind == "swa": mask &= ~torch.ones(T, T, dtype=torch.bool).tril(-self.window)
+            if self.sparse is not None: mask = mask & self.sparse(self, x, q, k)
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        else:
+            q, k = F.normalize(F.silu(q), dim=-1), F.normalize(F.silu(k), dim=-1)
+            a, b = self.ab(x).view(B, T, 2, self.H).permute(2, 0, 3, 1)
+            alpha, beta = torch.sigmoid(a + 4), torch.sigmoid(b)               # α starts near 1 (slow forgetting)
+            if self.kind == "linear":                                           # parallel form: (decay mask ⊙ QKᵀ) V — section 5
+                cum = torch.cumsum(torch.log(alpha), -1)
+                Lmask = torch.exp((cum[..., :, None] - cum[..., None, :]).clamp(max=0)).tril()
+                y = (Lmask * (q @ k.transpose(-1, -2))) @ v
+            else:                                                               # recurrent form of the delta rule
+                alpha_c = torch.sigmoid(self.ch(x) + 4).view(B, T, self.H, self.dh).transpose(1, 2)
+                S = x.new_zeros(B, self.H, self.dh, self.dh); ys = []
+                for t in range(T):
+                    kt, vt, qt = k[:, :, t], v[:, :, t], q[:, :, t]
+                    if self.kind == "gdn": S = alpha[:, :, t, None, None] * S
+                    if self.kind == "kda": S = S * alpha_c[:, :, t, None, :]
+                    err = vt - (S @ kt[..., None]).squeeze(-1)                  # what the memory currently gets wrong for this key
+                    S = S + (beta[:, :, t, None] * err)[..., None] * kt[:, :, None, :]
+                    ys.append((S @ qt[..., None]).squeeze(-1))
+                y = torch.stack(ys, 2)
+        return self.o(y.transpose(1, 2).reshape(B, T, D))
+
+class Net(nn.Module):
+    def __init__(self, kinds, d=64):
+        super().__init__(); self.emb = nn.Embedding(VOCAB, d)
+        self.mix = nn.ModuleList([Mixer(d, k) for k in kinds])
+        self.mlp = nn.ModuleList([nn.Sequential(nn.Linear(d, 2 * d), nn.GELU(), nn.Linear(2 * d, d)) for _ in kinds])
+        self.n1 = nn.ModuleList([nn.LayerNorm(d) for _ in kinds]); self.n2 = nn.ModuleList([nn.LayerNorm(d) for _ in kinds])
+        self.out = nn.Linear(d, VOCAB)
+    def forward(self, x):
+        h = self.emb(x)
+        for m, f, a, b in zip(self.mix, self.mlp, self.n1, self.n2): h = h + m(a(h)); h = h + f(b(h))
+        return self.out(h)
+
+def recall(model, T=None, B=500, seed=123):
+    x, y = mqar(B, gen=torch.Generator().manual_seed(seed), T=T)
+    with torch.no_grad(): p = model(x).argmax(-1)
+    m = y != -100; return (p[m] == y[m]).float().mean().item()
+def train(kinds, d=64, steps=1000, seed=0):
+    torch.manual_seed(seed); model = Net(kinds, d); g = torch.Generator().manual_seed(seed)
+    opt = torch.optim.AdamW(model.parameters(), 3e-3, weight_decay=0.01)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, 3e-3, total_steps=steps, pct_start=0.1); t0 = time.time()
+    for _ in range(steps):
+        x, y = mqar(64, gen=g); loss = F.cross_entropy(model(x).flatten(0, 1), y.flatten(), ignore_index=-100)
+        opt.zero_grad(); loss.backward(); nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step(); sched.step()
+    return model, time.time() - t0
+RESULTS = {}
+def report(name, model, secs):
+    RESULTS[name] = [recall(model), recall(model, T=128), recall(model, T=256)]
+    print(f"{name:>34} ({secs:3.0f} s): recall at length 96 {RESULTS[name][0]:.3f} | 128 {RESULTS[name][1]:.3f} | 256 {RESULTS[name][2]:.3f}")
+
+MODELS = {}
+for name, kinds in [("full attention ×2", ["attn", "attn"]), ("sliding window (16) ×2", ["swa", "swa"]),
+                    ("hybrid: sliding window + full", ["swa", "attn"])]:
+    MODELS[name], secs = train(kinds); report(name, MODELS[name], secs)
+
+%%md
+Full attention solves the task and still works at length 128, but at 256 recall falls to about half (0.49) — the answers are now further back than any distance seen in training; section 8 explains why and fixes it. Sliding-window attention with a 16-token window can't do the task at all (0.11 at the trained length; chance is 1/64): most pairs are 30–90 tokens behind the questions. A **hybrid** of one sliding-window layer and one full-attention layer recalls perfectly, and here it also held up better at length 256 (0.805). Production hybrids use the same idea at scale — e.g. five local layers per global one cuts the KV cache several-fold while every sixth layer can still see everything.
+
+## 4. Learned sparse attention: read only the tokens that matter
+
+Sliding windows choose tokens by **position**. Learned sparse attention chooses them by **content**: a cheap scorer looks at all previous tokens and picks the top-$k$; full-precision attention then runs over those $k$ only. **DeepSeek Sparse Attention** (DSA, introduced in DeepSeek-V3.2-Exp, 2025) uses a **lightning indexer**: a few small ReLU heads in low precision,
+$$ I_{t,s} = \sum_j w_{t,j}\,\mathrm{ReLU}(q_{t,j}^{I} \cdot k_s^{I}), $$
+selects the top 2,048 tokens per query, and is trained (with the main model first frozen, then jointly) to match the dense attention distribution with a KL loss. The indexer is still $O(N^2)$ but tiny; the expensive attention becomes $O(Nk)$. Other variants compress blocks of tokens first and select blocks (e.g. native sparse attention, NSA).
+
+We add an indexer to the trained full-attention model, train only the indexer to imitate the model's own attention, and then let the model read only the indexer's top-$k$ tokens. Baselines: the $k$ **most recent** tokens (a sliding window) and $k$ **random** tokens.
+
+%%code
+class Indexer(nn.Module):
+    """Lightning-indexer-style scorer: a few small ReLU heads, weighted per query token. Optionally with a short causal
+    convolution, so it sees the same local context (previous tokens) as the attention layer it serves."""
+    def __init__(self, d, heads=4, dim=16, context=True):
+        super().__init__(); self.q, self.k, self.w, self.h, self.dim = nn.Linear(d, heads * dim), nn.Linear(d, dim), nn.Linear(d, heads), heads, dim
+        self.conv = nn.Conv1d(d, d, 4, groups=d, padding=3) if context else None
+    def forward(self, x):                                                         # scores (B, T, T)
+        B, T, _ = x.shape
+        if self.conv is not None: x = x + self.conv(x.transpose(1, 2))[..., :T].transpose(1, 2)
+        q = self.q(x).view(B, T, self.h, self.dim)
+        return torch.einsum("bths,bth->bts", F.relu(torch.einsum("bthd,bsd->bths", q, self.k(x))), self.w(x))
+
+dense = MODELS["full attention ×2"]
+def dense_attention(mix, x):                                                      # the model's own attention, averaged over heads
+    q, k, _ = mix.qkv_heads(x); q, k = rope(q), rope(k); T = x.shape[1]
+    return (q @ k.transpose(-1, -2) / math.sqrt(mix.dh)).masked_fill(~torch.ones(T, T, dtype=torch.bool).tril(), float("-inf")).softmax(-1).mean(1)
+def train_indexers(model, context, steps=1000):
+    for mix in model.mix: mix.indexer = Indexer(64, context=context)
+    captured = []
+    hooks = [mix.register_forward_pre_hook(lambda m, inp: captured.append((m, inp[0].detach()))) for mix in model.mix]
+    opt = torch.optim.AdamW([p for mix in model.mix for p in mix.indexer.parameters()], 3e-3); g = torch.Generator().manual_seed(9)
+    for step in range(steps):
+        captured.clear(); x, _ = mqar(32, gen=g)
+        with torch.no_grad(): model(x)                                            # main model frozen: only the indexers learn
+        loss = 0
+        for mix, h in captured:
+            T = h.shape[1]; target = dense_attention(mix, h).detach()
+            logp = mix.indexer(h).masked_fill(~torch.ones(T, T, dtype=torch.bool).tril(), -1e9).log_softmax(-1)
+            loss = loss + F.kl_div(logp, target, reduction="batchmean") / T      # KL per query token
+        opt.zero_grad(); loss.backward(); opt.step()
+    for h_ in hooks: h_.remove()
+    return loss.item()
+
+def selector(how, k):
+    def select(mix, x, q, key):
+        B, T, _ = x.shape; causal = torch.ones(T, T, dtype=torch.bool).tril()
+        if how.startswith("indexer"): sc = mix.indexer(x)
+        elif how == "most recent": sc = torch.arange(T).float().expand(B, T, T).clone()
+        else: sc = torch.rand(B, T, T, generator=torch.Generator().manual_seed(1))
+        sc = sc.masked_fill(~causal, float("-inf"))
+        keep = torch.zeros(B, T, T, dtype=torch.bool).scatter_(-1, sc.topk(min(k, T), -1).indices, True)
+        return (keep & causal)[:, None]                                          # the same tokens for every head
+    return select
+def sparse_recall(how, k):
+    for mix in dense.mix: mix.sparse = selector(how, k)
+    r = recall(dense)
+    for mix in dense.mix: mix.sparse = None
+    return r
+
+print(f"dense attention (each query sees up to 96 tokens): recall {recall(dense):.3f}")
+rows = {}
+for context in [False, True]:
+    t0 = time.time(); kl = train_indexers(dense, context)
+    name = "indexer + short conv" if context else "indexer (token only)"
+    print(f"{name}: trained in {time.time() - t0:.0f} s, final KL per query {kl:.3f}")
+    rows[name] = {k: sparse_recall("indexer", k) for k in [1, 2, 4, 8]}
+for how in ["most recent", "random"]: rows[how] = {k: sparse_recall(how, k) for k in [1, 2, 4, 8]}
+for how, r in rows.items(): print(f"{how:>21}: " + " | ".join(f"top-{k} {v:.3f}" for k, v in r.items()))
+
+%%md
+Reading a **single** token per query, chosen by the trained indexer, recovers almost all of dense attention's accuracy (0.990), and two tokens recover all of it — the exact key–value pair. The same budget spent on the most recent tokens or random tokens is useless. That is the promise of learned sparse attention: attention cost proportional to $k$, not to the context length, with little accuracy loss when attention really is concentrated.
+
+The first indexer failed (KL 1.86, top-8 recall 0.264), and the reason is instructive. The attention layer it imitates reads features that already include the previous token (through the short convolution), so the value token "knows" which key it belongs to. An indexer that sees each token in isolation can't tell which position the attention wants. **The selector must see what the attention sees** — in DSA the indexer reads the same hidden state as the attention layer. In real models attention is spread over many tokens, so $k$ is in the thousands (DeepSeek-V3.2 keeps 2,048), and the gain is largest at long contexts.
+
+## 5. Linear attention, Mamba-2, DeltaNet and Gated DeltaNet
+
+Drop the softmax and attention becomes associative: $o_t = \sum_{s\le t} (q_t^\top k_s)\, v_s = \big(\sum_{s\le t} v_s k_s^\top\big) q_t = S_t\, q_t$. The $d_v\times d_k$ matrix $S_t$ is a **fixed-size memory** updated once per token — an RNN with $O(1)$ cost per generated token and no KV cache. The variants differ only in the update rule:
+
+| Model | State update $S_t = \dots$ | Idea |
+|---|---|---|
+| Linear attention | $S_{t-1} + v_t k_t^\top$ | add every pair; never forget |
+| Mamba-2 / gated linear attention | $\alpha_t S_{t-1} + v_t k_t^\top$ | scalar, input-dependent **decay** $\alpha_t$ |
+| DeltaNet | $S_{t-1} + \beta_t (v_t - S_{t-1}k_t) k_t^\top$ | **delta rule**: write only the error for this key |
+| Gated DeltaNet | $\alpha_t S_{t-1} + \beta_t (v_t - \alpha_t S_{t-1}k_t) k_t^\top$ | decay + delta rule |
+| Kimi Delta Attention (KDA) | as Gated DeltaNet with a **per-channel** decay $\mathrm{Diag}(\alpha_t)$ | finer-grained forgetting |
+
+**Mamba-2's state-space duality.** With a scalar decay, unrolling the recurrence gives $o_t = \sum_{s\le t} \big(\prod_{r=s+1}^{t}\alpha_r\big)(q_t^\top k_s) v_s$ — masked attention with a decay matrix $L_{ts}$. So the same layer can be **trained in parallel** like attention (matrix multiplies, GPU-friendly) and **run as an RNN** at inference. Let's check that identity, then look at how the update rules behave as memories.
+
+%%code
+# 🔢 Mamba-2 / SSD: the recurrence equals masked attention with a cumulative-decay matrix
+torch.manual_seed(0); T_, dk, dv = 40, 8, 6
+Q, K_, V__ = torch.randn(T_, dk), torch.randn(T_, dk), torch.randn(T_, dv); a_ = torch.rand(T_) * 0.5 + 0.5
+S = torch.zeros(dv, dk); ys = []
+for t in range(T_): S = a_[t] * S + V__[t][:, None] * K_[t][None]; ys.append(S @ Q[t])
+cum = torch.cumsum(torch.log(a_), 0); Ldecay = torch.exp(cum[:, None] - cum[None, :]).tril()
+print("recurrent form == parallel (masked-attention) form:", torch.allclose(torch.stack(ys), (Ldecay * (Q @ K_.T)) @ V__, atol=1e-4))
+
+# 🐍 the state as an associative memory: write n key → value pairs, then read each key back
+def write(keys, vals, rule, alpha=1.0):
+    S = torch.zeros(vals.shape[1], keys.shape[1])
+    for k_, v_ in zip(keys, vals):
+        S = alpha * S
+        S = S + v_[:, None] * k_[None] if rule == "additive" else S + (v_ - S @ k_)[:, None] * k_[None]
+    return S
+g = torch.Generator().manual_seed(0); dk = 32
+print(f"\nrelative read-out error, random unit keys in {dk} dimensions (last 8 written | first 8 written):")
+for n in [8, 32, 128]:
+    keys = F.normalize(torch.randn(n, dk, generator=g), dim=1); vals = torch.randn(n, 16, generator=g)
+    row = []
+    for rule in ["additive", "delta"]:
+        err = ((keys @ write(keys, vals, rule).T - vals).norm(dim=1) / vals.norm(dim=1))
+        row.append(f"{rule} {err[-8:].mean():.2f} | {err[:8].mean():.2f}")
+    print(f"  n = {n:>3} pairs:   " + "   ".join(row))
+k1 = F.normalize(torch.randn(1, dk, generator=g), dim=1); old, new = torch.ones(1, 4), -torch.ones(1, 4)
+for rule in ["additive", "delta"]:
+    print(f"update a key's value (+1 → −1), {rule:>8}: reads back {(write(torch.cat([k1, k1]), torch.cat([old, new]), rule) @ k1[0]).tolist()}")
+
+%%md
+The scalar-decay recurrence equals the masked-attention form — Mamba-2's "state-space duality": train with matrix multiplies, generate with a recurrence.
+
+As memories, the two update rules differ in character:
+- **Additive** (linear attention): every read returns the right value plus crosstalk from every other stored pair, so the error grows with the number of pairs (0.50 → 1.90) and is the same for old and new pairs.
+- **Delta rule**: the most recently written keys read back much better (≈0.3), while older ones degrade as later writes overlap them — it behaves like a memory that keeps recent associations sharp. Even with 8 pairs the error isn't zero: random keys in 32 dimensions aren't orthogonal, so every write disturbs earlier ones a little.
+- **Updating a key**: the additive rule averages the old and new values (reads back 0); the delta rule overwrites (reads −1).
+
+Gates ($\alpha_t < 1$) fade everything a little at each step — a way to clear out finished context, at the cost of old facts.
+
+## 6. Fixed-size memory vs recall — and why hybrids keep some attention
+
+Now the trained comparison: the same test bench, with recurrent mixers. Each recurrent layer's state is $H \times d_h \times d_h$ numbers **regardless of context length**: $2\times32\times32 = 2{,}048$ at width 64. We then halve the width to 32 (state $2\times16\times16 = 512$ numbers) while still asking for 32 pairs, so the memory is too small to hold them all, and compare with a hybrid that keeps one full-attention layer.
+
+(The delta-rule layers run as a Python loop over time steps here, so they train several times slower than attention. Real implementations use a chunk-parallel form — the WY representation for DeltaNet — and custom GPU kernels.)
+
+%%code
+for name, kinds, d in [("Mamba-2-style (scalar decay) ×2", ["linear", "linear"], 64), ("Gated DeltaNet ×2", ["gdn", "gdn"], 64)]:
+    MODELS[name], secs = train(kinds, d); report(name, MODELS[name], secs)
+
+%%code
+for name, kinds in [("width 32: full attention ×2", ["attn", "attn"]), ("width 32: Mamba-2-style ×2", ["linear", "linear"]),
+                    ("width 32: Gated DeltaNet ×2", ["gdn", "gdn"]), ("width 32: hybrid Gated DeltaNet + full", ["gdn", "attn"])]:
+    MODELS[name], secs = train(kinds, 32); report(name, MODELS[name], secs)
+
+%%code
+# memory needed to generate the next token at context length N (per sequence, both layers, float numbers)
+def memory(kinds, d, N, H=2, window=16):
+    per = {"attn": 2 * d * N, "swa": 2 * d * min(N, window), "linear": H * (d // H) ** 2, "gdn": H * (d // H) ** 2}
+    return sum(per[k] for k in kinds)
+print(f"{'model':>34} | numbers to keep at N = 96 | N = 100,000")
+for name, kinds, d in [("full attention ×2", ["attn", "attn"], 64), ("sliding window (16) ×2", ["swa", "swa"], 64),
+                       ("hybrid: sliding window + full", ["swa", "attn"], 64), ("Gated DeltaNet ×2", ["gdn", "gdn"], 64),
+                       ("width 32: Gated DeltaNet ×2", ["gdn", "gdn"], 32), ("width 32: hybrid Gated DeltaNet + full", ["gdn", "attn"], 32)]:
+    print(f"{name:>34} | {memory(kinds, d, 96):>25,} | {memory(kinds, d, 100_000):>11,}")
+fig, ax = plt.subplots(figsize=(9, 3.6)); names = list(RESULTS); xs = np.arange(len(names))
+for j, (lab, off) in enumerate([("length 96", -0.27), ("128", 0), ("256 (filler)", 0.27)]):
+    ax.bar(xs + off, [RESULTS[n][j] for n in names], 0.27, label=lab)
+ax.set_xticks(xs); ax.set_xticklabels(names, rotation=30, ha="right", fontsize=7); ax.set_ylabel("recall accuracy"); ax.legend(fontsize=8)
+ax.set_title("associative recall by mixer"); plt.tight_layout(); plt.show()
+
+%%md
+What the comparison shows:
+- **Mamba-2-style scalar decay** (width 64) solves the task at the trained length but forgets across filler: 0.58 at 128, 0.02 at 256. It learned to decay at a rate that suits sequences of length 96.
+- **Gated DeltaNet** (width 64) recalls at every length, even better than full attention at 256: its state update has no position dependence to extrapolate. Its memory doesn't grow with the context.
+- **With the width halved** (512 state numbers per layer for 32 pairs), every recurrent model fails — Mamba-2-style 0.60, Gated DeltaNet 0.32 — while full attention at the same width stays perfect, and a hybrid with **one** full-attention layer is perfect too. Exact recall of many items needs memory that grows with them.
+- That Gated DeltaNet did *worse* than plain decay at width 32 was unexpected. With one seed and 1,000 steps we can't tell whether that's capacity or optimisation; delta-rule layers can be harder to train, and real ones add output gates, normalisation and chunked kernels.
+
+This is why recent linear-attention models are hybrids — e.g. Qwen3-Next and Kimi Linear use about three linear-attention layers per full-attention layer, Nemotron-H mixes Mamba-2 layers with a few attention layers: most of the memory saving, most of the recall. The memory table shows the trade: the hybrid still needs a full cache for its attention layer, but half of what full attention needs.
+
+## 7. Gates everywhere, and the residual stream: gated attention, hyper-connections, mHC
+
+**Gated attention.** Multiply each head's output by a sigmoid gate computed from the token itself: $o_t \leftarrow o_t \odot \sigma(W_g x_t)$. A Qwen study (Qiu et al., 2025) found this one change, applied after scaled dot-product attention, improved training stability and long-context results and removed **attention sinks** — the habit of dumping attention on the first token. The reason: softmax weights must sum to 1, so a head that has nothing useful to read has to put its attention *somewhere*; a gate lets it output (near) zero instead. Gated DeltaNet's $\alpha_t$ and Kimi's per-channel gates are the recurrent counterparts: "how much to remember" as well as "where to look".
+
+**Hyper-connections** (Zhu et al., 2024) widen the residual stream into $n$ parallel streams and learn how each layer reads from, writes to and **mixes** them. Unconstrained mixing matrices multiply across layers, so their product can grow or shrink exponentially with depth — the same instability that residual connections were invented to avoid. **Manifold-constrained hyper-connections** (mHC; DeepSeek, 2025) project each mixing matrix onto the **doubly stochastic** matrices (non-negative, rows and columns summing to 1) with the **Sinkhorn–Knopp** algorithm: alternately normalise rows and columns. Products of doubly stochastic matrices are doubly stochastic, so the stream mixing can never blow up.
+
+**Looped transformers** reuse the same block several times (weight sharing across depth): fewer parameters for the same compute, and a natural way to spend more steps on harder inputs.
+
+%%code
+# 🔢 Sinkhorn–Knopp, and what it does to products of mixing matrices across 60 layers
+def sinkhorn(M, iters=20):
+    P = M.exp()
+    for _ in range(iters): P = P / P.sum(1, keepdim=True); P = P / P.sum(0, keepdim=True)
+    return P
+g = torch.Generator().manual_seed(0); n = 4; prod_free, prod_ds = torch.eye(n), torch.eye(n)
+M0 = torch.eye(n) + 0.3 * torch.randn(n, n, generator=g)
+print("one projected matrix — row sums", sinkhorn(M0).sum(1).round(decimals=4).tolist(), "column sums", sinkhorn(M0).sum(0).round(decimals=4).tolist())
+for layer in range(1, 61):
+    M_ = torch.eye(n) + 0.3 * torch.randn(n, n, generator=g)
+    prod_free, prod_ds = M_ @ prod_free, sinkhorn(M_) @ prod_ds
+    if layer in (10, 30, 60):
+        print(f"after {layer:>2} layers: largest gain of the product — unconstrained {torch.linalg.matrix_norm(prod_free, 2):9.2f} | doubly stochastic {torch.linalg.matrix_norm(prod_ds, 2):.3f}")
+
+%%md
+Unconstrained mixing compounds across layers (gain ≈450 after 60), while the product of doubly stochastic matrices keeps a gain of exactly 1 (a doubly stochastic matrix's largest singular value is 1). That bound is what lets mHC widen the residual stream without giving up the stability that plain residual connections provide.
+
+## 8. Long context: RoPE extrapolation, interpolation, NTK scaling and YaRN
+
+Rotary position embeddings (RoPE) rotate pairs of query/key dimensions by angle $m\theta_i$ at position $m$, with frequencies $\theta_i = b^{-2i/d}$ ($b = 10{,}000$). Scores then depend only on **relative** position. But a model trained on sequences of length $L$ has never seen the rotation angles of distances beyond $L$ — so it often fails when the context is longer, even though nothing in the architecture forbids it. Our full-attention model (trained at length 96) already showed this in section 3: recall at length 256 fell sharply.
+
+Three fixes, each changing the angles with a scale factor $s = L_{\text{new}}/L$:
+- **Position interpolation** (PI; Chen et al., 2023): use position $m/s$ — every angle stays inside the trained range, but nearby tokens become harder to tell apart (high frequencies are squashed too).
+- **NTK-aware scaling** (bloc97, 2023): raise the base, $b' = b\,s^{d/(d-2)}$ — low frequencies are interpolated, high frequencies barely change.
+- **YaRN** (Peng et al., 2023): per-frequency — leave dimensions that complete many rotations within $L$ untouched, interpolate those that complete less than one, blend in between; and multiply attention logits by $(0.1\ln s + 1)^2$ to counter the flatter attention at long range. Used (with a short fine-tune) by Qwen, DeepSeek and others.
+
+All three are usually followed by a **short fine-tune at the longer length**. We test them on the trained full-attention model without and with 150 steps of fine-tuning, inserting filler so the questions are far from the pairs (a "needle in a haystack" test).
+
+%%code
+attn_model = MODELS["full attention ×2"]
+print("no fine-tuning (scale s = length / 96):")
+for T in [128, 192, 256, 384]:
+    row = []
+    for mode in ["none", "pi", "ntk", "yarn"]:
+        ROPE.update(mode=mode, s=T / 96); row.append(f"{mode} {recall(attn_model, T=T):.3f}")
+    print(f"  length {T}: " + " | ".join(row))
+ROPE.update(mode="none", s=1.0)
+
+def finetune_long(model, T, steps=150):
+    m = copy.deepcopy(model); opt = torch.optim.AdamW(m.parameters(), 1e-3); g = torch.Generator().manual_seed(5)
+    for _ in range(steps):
+        x, y = mqar(32, gen=g, T=T); loss = F.cross_entropy(m(x).flatten(0, 1), y.flatten(), ignore_index=-100)
+        opt.zero_grad(); loss.backward(); opt.step()
+    return m
+print("\nafter 150 fine-tuning steps at length 256 (scaling kept on at test time):")
+for mode in ["none", "pi", "yarn"]:
+    ROPE.update(mode=mode, s=256 / 96); t0 = time.time(); m_long = finetune_long(attn_model, 256)
+    r256 = recall(m_long, T=256); ROPE.update(s=384 / 96); r384 = recall(m_long, T=384); ROPE.update(s=256 / 96); r96 = recall(m_long)
+    print(f"  {mode:>4}: length 96 {r96:.3f} | 256 {r256:.3f} | 384 (beyond the fine-tune) {r384:.3f}  ({time.time() - t0:.0f} s)")
+ROPE.update(mode="none", s=1.0)
+
+%%md
+Without scaling, recall falls beyond the trained length (0.852 at 192, 0.493 at 256). **Position interpolation** and **YaRN** keep it perfect up to 4× the trained length *without* fine-tuning; NTK scaling helps but degrades (0.654 at 384). Fine-tuning at length 256 fixes plain RoPE at that length but it still drops at 384 (0.854); with PI or YaRN the fine-tuned model also works at 384.
+
+A caveat about this toy: PI works zero-shot here because the task only needs to match content, not to distinguish neighbouring positions. In language models, PI without fine-tuning hurts quality because squashing the high frequencies blurs local word order — exactly what NTK scaling and YaRN avoid by leaving high frequencies alone. Real context extension also needs long training documents, and evaluation beyond single-needle tests (multi-needle and reasoning benchmarks such as RULER, long-document QA): a model can find one needle and still fail to use the middle of a long context.
+
+## Pitfalls
+- **Comparing architectures at one sequence length.** Many failures appear only beyond the training length or when the needle is far back; test several lengths and depths.
+- **Counting FLOPs, not memory traffic and kernels.** Sparse or linear attention is only faster with good kernels (FlashAttention-style, chunked scans); a Python loop or an unsupported pattern can be slower than dense attention (notebook 51).
+- **Assuming a fixed-size state can hold everything.** Recurrent layers compress the past; exact recall of many items needs enough state or some attention layers.
+- **Forgetting the cache in hybrids.** One global layer in six still keeps a full KV cache for that layer; budget for it.
+- **Extending context without fine-tuning or evaluation.** RoPE scaling changes every attention score; check short-context quality too.
+- **Treating model-card labels as settled.** Names like "DSA", "GDN" or "1:5" hide many details (window sizes, which layers are global, gate placement); read the paper or code.
+
+## Exercises
+
+**1.** Retrain the sliding-window model with window 48 instead of 16. How does recall change at length 96 and 256, and how much cache does it need at 100,000 tokens?
+
+**2.** In the sparse-attention section, give each head its own top-$k$ instead of sharing one selection across heads. (Hint: compute indexer scores per head.) Discuss the trade-off for real kernels.
+
+**3.** In the associative-memory demo, add a decay $\alpha = 0.9$ to both rules. What happens to the oldest and the most recent pairs?
+
+%%code
+# Exercise 1
+m_w48 = Net(["swa", "swa"]); [setattr(mix, "window", 48) for mix in m_w48.mix]
+torch.manual_seed(0); g = torch.Generator().manual_seed(0); opt = torch.optim.AdamW(m_w48.parameters(), 3e-3, weight_decay=0.01)
+sched = torch.optim.lr_scheduler.OneCycleLR(opt, 3e-3, total_steps=1000, pct_start=0.1)
+for _ in range(1000):
+    x, y = mqar(64, gen=g); loss = F.cross_entropy(m_w48(x).flatten(0, 1), y.flatten(), ignore_index=-100)
+    opt.zero_grad(); loss.backward(); nn.utils.clip_grad_norm_(m_w48.parameters(), 1.0); opt.step(); sched.step()
+print(f"Ex 1: window 48 — recall at 96 {recall(m_w48):.3f}, at 256 {recall(m_w48, T=256):.3f}; cache at 100k tokens {memory(['swa', 'swa'], 64, 100_000, window=48):,} numbers")
+
+# Exercise 2 — per-head selection needs per-head indexer scores; here we only measure how much the heads disagree
+x, _ = mqar(64, gen=torch.Generator().manual_seed(3)); mix = dense.mix[0]; h = dense.n1[0](dense.emb(x))   # exact input to layer 1
+q, k, _ = mix.qkv_heads(h); q, k = rope(q), rope(k)
+top = (q @ k.transpose(-1, -2)).masked_fill(~torch.ones(96, 96, dtype=torch.bool).tril(), float("-inf")).topk(8, -1).indices
+overlap = np.mean([len(set(top[b, 0, t].tolist()) & set(top[b, 1, t].tolist())) / 8 for b in range(8) for t in range(64, 96)])
+print(f"Ex 2: the two heads' top-8 token sets overlap by {overlap:.0%} on query positions — a shared selection is a compromise")
+
+# Exercise 3
+keys = F.normalize(torch.randn(32, 32, generator=torch.Generator().manual_seed(4)), dim=1); vals = torch.randn(32, 16, generator=torch.Generator().manual_seed(5))
+for rule in ["additive", "delta"]:
+    err = ((keys @ write(keys, vals, rule, alpha=0.9).T - vals).norm(dim=1) / vals.norm(dim=1))
+    print(f"Ex 3: decay 0.9, {rule:>8}: error on last 8 {err[-8:].mean():.2f} | first 8 {err[:8].mean():.2f}")
+
+%%md
+**What the exercises show.** (1) A 48-token window recalls most pairs at length 96 (0.916) — most of them now fall inside the window — but fails at 256 (0.016), with a cache that stays at 12,288 numbers however long the context: window size trades recall for memory. (2) The two heads' top-8 token sets overlap by only 41%: sharing one selection across heads (as DSA does, for efficient kernels) is a compromise. (3) With decay 0.9, the oldest pairs fade for both rules (error ≈1.04) while recent ones survive: decay frees capacity for new information at the cost of old facts.
+
+## Key takeaways
+- The **KV cache** dominates long-context serving cost; **GQA/MQA** share KV heads, **MLA** caches a small latent and absorbs the up-projections (with decoupled RoPE).
+- **Sliding windows** cap memory but can't see far back; **hybrids** with a few global layers restore long-range recall.
+- **Learned sparse attention** (DSA) picks the few tokens worth reading with a cheap indexer trained to imitate dense attention.
+- **Linear attention** turns attention into an RNN with a fixed-size state; **Mamba-2** adds a scalar decay (and trains in parallel via state-space duality); the **delta rule** writes corrections instead of sums; **Gated DeltaNet/KDA** combine both.
+- Fixed-size states have **finite capacity** for exact recall — the reason most linear-attention models keep some full-attention layers.
+- **Gates** (on attention outputs, decays, residual mixing) and **constrained residual streams** (mHC) are the current stability tools.
+- **RoPE** models don't extrapolate by themselves; **PI, NTK scaling and YaRN** plus a short fine-tune extend context.
+
+**Interview track:** `Advanced_Topics_Notes.md` Part 8 · next: notebook 55 (training reasoning with chains of thought).

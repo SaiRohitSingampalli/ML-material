@@ -1,6 +1,6 @@
-# ADVANCED TOPICS — DEEP RL, BAYESIAN ML, TRUSTWORTHY ML, EFFICIENT ARCHITECTURES, SPEECH AND CLASSICAL METHODS
+# ADVANCED TOPICS — DEEP RL, BAYESIAN ML, TRUSTWORTHY ML, EFFICIENT ARCHITECTURES, SPEECH, CLASSICAL METHODS, MODERN ATTENTION AND REASONING
 
-Interview-track companion to notebooks 48–53 (tabular RL foundations: `RL_Interview_Notes.md`; probability foundations: `Probability_Statistics_Notes.md`). Numbers come from the notebooks' small CPU experiments (CartPole, synthetic data and audio, scikit-learn digits); they illustrate mechanisms, not benchmark results.
+Interview-track companion to notebooks 48–55 (tabular RL foundations: `RL_Interview_Notes.md`; probability foundations: `Probability_Statistics_Notes.md`). Numbers come from the notebooks' small CPU experiments (CartPole, synthetic data and audio, scikit-learn digits); they illustrate mechanisms, not benchmark results.
 
 | Part | Topic | Notebook |
 |---|---|---|
@@ -11,6 +11,8 @@ Interview-track companion to notebooks 48–53 (tabular RL foundations: `RL_Inte
 | 5 | Efficient and modern architectures | 51 |
 | 6 | Speech and audio | 52 |
 | 7 | Classical methods round-up | 53 |
+| 8 | Modern attention and long context | 54 |
+| 9 | Training reasoning: chain of thought, RLVR, test-time compute | 55 (code only; study notes) |
 
 <!-- toc -->
 **Contents**
@@ -61,6 +63,24 @@ Interview-track companion to notebooks 48–53 (tabular RL foundations: `RL_Inte
   - [7.4 Non-linear filtering](#74-non-linear-filtering)
   - [7.5 Evolutionary algorithms](#75-evolutionary-algorithms)
   - [7.6 Fuzzy logic](#76-fuzzy-logic)
+- [PART 8 — MODERN ATTENTION AND LONG CONTEXT](#part-8--modern-attention-and-long-context)
+  - [8.1 The KV cache and MQA/GQA](#81-the-kv-cache-and-mqagqa)
+  - [8.2 Multi-head latent attention (MLA)](#82-multi-head-latent-attention-mla)
+  - [8.3 Sliding windows and local/global hybrids](#83-sliding-windows-and-localglobal-hybrids)
+  - [8.4 Learned sparse attention (DSA)](#84-learned-sparse-attention-dsa)
+  - [8.5 Linear attention, Mamba-2, DeltaNet, Gated DeltaNet, KDA](#85-linear-attention-mamba-2-deltanet-gated-deltanet-kda)
+  - [8.6 Fixed-size memory vs recall](#86-fixed-size-memory-vs-recall)
+  - [8.7 Gates and the residual stream](#87-gates-and-the-residual-stream)
+  - [8.8 Long context and RoPE scaling](#88-long-context-and-rope-scaling)
+- [PART 9 — TRAINING REASONING: CHAIN OF THOUGHT, RLVR AND TEST-TIME COMPUTE](#part-9--training-reasoning-chain-of-thought-rlvr-and-test-time-compute)
+  - [9.1 Why chain of thought helps a fixed-depth model](#91-why-chain-of-thought-helps-a-fixed-depth-model)
+  - [9.2 Getting chains: prompting, SFT, distillation](#92-getting-chains-prompting-sft-distillation)
+  - [9.3 Reinforcement learning with verifiable rewards (RLVR)](#93-reinforcement-learning-with-verifiable-rewards-rlvr)
+  - [9.4 Outcome vs process rewards](#94-outcome-vs-process-rewards)
+  - [9.5 Is the chain faithful?](#95-is-the-chain-faithful)
+  - [9.6 Test-time compute](#96-test-time-compute)
+  - [9.7 Overthinking and adaptive reasoning](#97-overthinking-and-adaptive-reasoning)
+  - [9.8 Recipe and pitfalls](#98-recipe-and-pitfalls)
 <!-- /toc -->
 
 ---
@@ -105,6 +125,20 @@ Interview-track companion to notebooks 48–53 (tabular RL foundations: `RL_Inte
 | Particle filter | weighted samples, predict–weight–resample; multi-modal posteriors |
 | Evolutionary algorithms | population + selection + crossover + mutation; gradient-free, evaluation-hungry |
 | Fuzzy (Mamdani) | membership degrees, min/max rules, centroid defuzzification |
+| GQA / MQA | share KV heads across query heads; cache ÷ (heads / KV heads) |
+| MLA | cache a small latent per token; absorb up-projections; decoupled RoPE key |
+| SWA hybrid | local windows (capped cache) + a few global layers for long range |
+| DSA | lightning indexer picks top-k tokens; attention O(Nk) |
+| Mamba-2 / SSD | scalar-decay linear attention = masked attention with a decay matrix |
+| (Gated) DeltaNet, KDA | delta-rule state update (write the error) + decay (scalar / per-channel) |
+| Linear-attention hybrids | ~3 linear : 1 full attention — memory saving, exact recall kept |
+| Gated attention | sigmoid gate on head outputs; removes attention sinks |
+| mHC | multi-stream residual mixing constrained to doubly stochastic (Sinkhorn) |
+| PI / NTK / YaRN | rescale RoPE angles to extend context; short fine-tune |
+| Chain of thought | intermediate tokens add serial computation |
+| RLVR / GRPO | RL on checkable rewards with group-relative advantages |
+| ORM vs PRM | reward the final answer vs each step |
+| Self-consistency | majority vote over sampled chains; pass@k = verifier ceiling |
 
 ---
 
@@ -249,6 +283,28 @@ Reliability diagrams, ECE, NLL, Brier. Over-confident nets (100 training images:
 
 **Fuzzy membership vs probability?** Membership is degree of truth of a vague statement; probability is uncertainty about a crisp one.
 
+**Why does GQA barely hurt quality but cut the cache 4–8×?** Keys/values are highly redundant across heads; queries keep their diversity.
+
+**What is MLA's absorption trick, and why does RoPE break it?** $q^\top W_{UK}c = (W_{UK}^\top q)^\top c$, so attend over cached latents; a position-dependent rotation between $W_{UK}$ and the dot product prevents folding it, hence a separate small RoPE key.
+
+**Sliding window vs sparse attention?** SWA picks tokens by position (recent); DSA picks by content with a learned indexer — it can reach a fact 100k tokens back.
+
+**Why do linear-attention models keep some full-attention layers?** A fixed-size state can't store many exact associations; one attention layer restores precise recall.
+
+**Delta rule vs additive update?** Delta writes $\beta(v - Sk)$ — corrects the stored value for that key (overwrites); additive just sums, so updates average with old values and crosstalk accumulates.
+
+**What does Mamba-2's state-space duality buy?** Parallel (attention-like) training and recurrent ($O(1)$ per token) inference for the same layer.
+
+**Why does a RoPE model fail beyond its training length, and how do PI/YaRN help?** Unseen rotation angles; interpolation maps them back into the trained range (YaRN only for low frequencies, plus a logit temperature).
+
+**Why does chain of thought help?** Each generated token adds a forward pass of serial computation; the context becomes a scratchpad.
+
+**Outcome vs process rewards?** Outcome: cheap, robust, sparse, rewards lucky chains; process: dense credit per step, costly labels, hackable — great for reranking/search.
+
+**Is a chain of thought a faithful explanation?** Not necessarily; test by corrupting or truncating steps and by hint experiments.
+
+**Majority vote vs pass@k?** Majority is achievable without a verifier; pass@k is the ceiling with a perfect verifier.
+
 ---
 
 # PART 5 — EFFICIENT AND MODERN ARCHITECTURES
@@ -317,3 +373,88 @@ Population, fitness, selection (tournament), crossover, mutation. GA on a 0/1 kn
 
 ## 7.6 Fuzzy logic
 Membership degrees in [0, 1]; AND = min, OR = max; Mamdani: fuzzify → rule firing strengths → clip output sets → aggregate (max) → defuzzify (centroid). Tipping example: within 0.4 percentage points of scikit-fuzzy everywhere. Interpretable, data-free, smooth; rule bases grow combinatorially. Sugeno systems; ANFIS learns parameters. Membership ≠ probability (vagueness vs uncertainty).
+
+---
+
+# PART 8 — MODERN ATTENTION AND LONG CONTEXT
+
+## 8.1 The KV cache and MQA/GQA
+Per token per layer the cache holds $2Hd_h$ numbers. 8B-class (32 layers, 32 heads × 128, bf16): MHA 512 KB/token (62.5 GB at 128k tokens), GQA with 8 KV heads 128 KB (15.6 GB), MQA 16 KB, MLA (512 + 64) 36 KB (4.4 GB). GQA shares each KV head across a group of query heads (`enable_gqa=True` in PyTorch SDPA = repeating KV heads). Memory, not FLOPs, limits batch size and context at serving time.
+
+## 8.2 Multi-head latent attention (MLA)
+Cache one latent $c_t = W_{DKV}x_t$ ($d_c$ = 512 in DeepSeek-V2/V3); keys/values are $W_{UK}c_t$, $W_{UV}c_t$. **Absorption**: $q^\top W_{UK}c = (W_{UK}^\top q)^\top c$ — attend in latent space, fold $W_{UV}$ into the output projection; never materialise K/V (notebook 54: absorbed = naive). RoPE sits between $W_{UK}$ and the dot product and breaks absorption → **decoupled RoPE**: a small shared positional key (64) cached beside the latent. Used by DeepSeek-V2/V3 and Kimi K2.
+
+## 8.3 Sliding windows and local/global hybrids
+SWA: attend to the last $W$ tokens; cache capped at $W$, compute $O(NW)$; information beyond $W$ only travels through depth. Hybrids interleave local and global layers (Gemma 3: 5 local : 1 global). Notebook 54 (associative recall, 32 pairs, length 96): window 16 → 0.11; window 48 → 0.916 at 96 but 0.016 at 256; SWA + one full layer → 1.000 (0.805 at 256). Attention sinks: keep the first tokens in the window (StreamingLLM).
+
+## 8.4 Learned sparse attention (DSA)
+DeepSeek Sparse Attention (V3.2-Exp): a **lightning indexer** (few ReLU heads, low precision) scores all previous tokens, $I_{t,s} = \sum_j w_{t,j}\mathrm{ReLU}(q^I_{t,j}\cdot k^I_s)$; top-$k$ (2,048) tokens go to full attention; the indexer is trained to match dense attention with KL (warm-up with the model frozen, then jointly). Indexer still $O(N^2)$ but cheap; core attention $O(Nk)$. Notebook 54: an indexer trained to imitate a 2-layer model's attention let it read 1 token per query at 0.990 recall (2 tokens: 0.999) vs 0.016 most-recent and 0.031 random — but only when the indexer saw the same local context as attention (token-only indexer: 0.264 at top-8). Relatives: NSA (block compression + selection), MoBA, Quest.
+
+## 8.5 Linear attention, Mamba-2, DeltaNet, Gated DeltaNet, KDA
+Drop softmax: $o_t = S_tq_t$ with a $d_v\times d_k$ state — an RNN, $O(1)$ per token, no KV cache. Updates: linear attention $S + vk^\top$; **Mamba-2/GLA** $\alpha_tS + vk^\top$ (scalar decay); **DeltaNet** $S + \beta(v - Sk)k^\top$ (write the error: online regression on key→value); **Gated DeltaNet** (Yang et al., 2024) decay + delta; **KDA** (Kimi Linear, 2025) per-channel decay. **State-space duality** (Mamba-2): scalar-decay recurrence = masked attention with $L_{ts} = \prod_{r=s+1}^t\alpha_r$ → parallel training, recurrent inference (checked numerically). Delta rule chunk-parallel via WY representation. As memories: additive crosstalk grows with pairs (error 0.50 → 1.90 for 8 → 128 pairs in 32-d); delta keeps recent pairs sharp (≈0.3), overwrites updated keys (additive averages them).
+
+## 8.6 Fixed-size memory vs recall
+Notebook 54 (width 64, state 2,048 numbers/layer): Mamba-2-style 0.997 at the trained length but 0.022 with filler to 256 (it forgets); Gated DeltaNet 0.999 at all lengths. Width 32 (state 512 for 32 pairs): Mamba-2-style 0.604, Gated DeltaNet 0.323 (one seed — capacity or optimisation), full attention 1.000, GDN + one attention layer 1.000. Hence hybrids: Qwen3-Next and Kimi Linear ≈ 3 linear : 1 full attention; Nemotron-H Mamba-2 + few attention layers; Jamba; MiniMax. "O(N) on paper ≠ faster": needs kernels (FLA, chunked scans) and serving support (vLLM, SGLang).
+
+## 8.7 Gates and the residual stream
+**Gated attention** (Qwen, Qiu et al. 2025): sigmoid gate on SDPA output per head — stability, better long context, removes attention sinks (softmax must put mass somewhere; a gate can output zero). **Hyper-connections**: $n$ residual streams with learned read/write/mix; **mHC** (DeepSeek): Sinkhorn–Knopp projects mixing matrices to doubly stochastic → products stay bounded (notebook 54: unconstrained gain 452 after 60 layers vs exactly 1). **Looped transformers**: reuse blocks across depth (parameters ↓, compute unchanged; adaptive depth).
+
+## 8.8 Long context and RoPE scaling
+RoPE angle $m\theta_i$, $\theta_i = b^{-2i/d}$; unseen angles beyond the training length break attention. **PI**: $m/s$ (squashes high frequencies). **NTK-aware**: base $b s^{d/(d-2)}$. **YaRN**: per-frequency ramp (keep dims with many rotations within $L$, interpolate those with < 1) + logit temperature $(0.1\ln s+1)^2$; LongRoPE searches per-dimension factors. Notebook 54 (trained at 96): plain RoPE 0.852 / 0.493 / 0.309 at 192 / 256 / 384; PI and YaRN ≈1.000 at all without fine-tuning (toy: content matching needs little positional precision — in LMs PI needs fine-tuning); NTK 0.654 at 384; fine-tuning plain RoPE at 256 → 0.999 there but 0.854 at 384. Evaluate with RULER, multi-needle, long-document QA (lost in the middle), not one needle.
+
+---
+
+# PART 9 — TRAINING REASONING: CHAIN OF THOUGHT, RLVR AND TEST-TIME COMPUTE
+
+Notebook 55 has the complete training code for everything below (saved without outputs — run it yourself, ~30–45 min on a CPU). Foundations are in notebook 31 (SFT, reward models, DPO, GRPO on two-digit sums, pass@k). How the figures below are labelled:
+- **[measured]**: from a small run in this course (one seed; a 3-layer, ~0.6 M-parameter character GPT on a CPU);
+- **[reported]**: from the cited paper (approximate, rounded);
+- **[typical]**: the qualitative pattern usually seen, not a measurement.
+
+## 9.1 Why chain of thought helps a fixed-depth model
+A transformer does a fixed amount of serial computation per token (its depth). Writing intermediate results turns one hard step into several easy ones, and each generated token becomes input to the next pass — the context acts as a scratchpad. Theory: with enough intermediate steps, transformers can solve serial problems they provably can't in one pass (Feng et al. 2023; Merrill & Sabharwal 2024).
+
+**[measured]** Sums of 2–4 two-digit numbers, 2,000 training examples per length, the same 3-layer model:
+
+| Format | 2 numbers | 3 numbers | 4 numbers | 5 numbers (unseen) |
+|---|---|---|---|---|
+| Direct answer `Q:12+34+56?A:102.` | 0.957 | 0.827 | 0.163 | 0.000 |
+| Chain of thought `A:12+34=46,46+56=102>102.` | 1.000 | 0.957 | 0.777 | 0.000 |
+
+Chain of thought (CoT) makes 4-number sums learnable at this depth; neither format generalised to 5 numbers, because the model's learned absolute position embeddings never saw those lengths. CoT helps with *depth*, not automatically with *length generalisation* (that needs relative positions, varied lengths in training, or curricula).
+
+## 9.2 Getting chains: prompting, SFT, distillation
+- **Prompting**: "let's think step by step" (zero-shot CoT; Kojima et al. 2022) or few-shot worked examples (Wei et al. 2022). **[reported]** CoT prompting helped mainly large models (≳100 B parameters in 2022); small models often got worse.
+- **SFT on reasoning traces** (human-written, or generated then **filtered by a verifier**: rejection sampling, STaR — Zelikman et al. 2022).
+- **Distillation**: fine-tune a small model on a strong reasoner's verified traces. **[reported]** DeepSeek-R1's distilled Qwen/Llama models (1.5 B–70 B) outperformed RL applied directly to the small models; for small models, distillation is cheaper and better than RL from scratch.
+
+## 9.3 Reinforcement learning with verifiable rewards (RLVR)
+Reward only what a program can check — the final answer (maths), unit tests (code), format — and optimise with a policy gradient. **GRPO** (Shao et al. 2024): sample $G$ answers per prompt, advantage $A_i = (r_i - \bar r)/\mathrm{std}(r)$ within the group, PPO-style clipped update, KL penalty to a reference; no value network. **[measured, notebook 31]** two-digit sums: SFT 0.348 → GRPO 0.632 greedy accuracy from a checker alone.
+- **[reported]** DeepSeek-R1-Zero (RL from a base model, no SFT): AIME 2024 pass@1 rose from ~16% to ~71% during RL (~87% with majority voting); responses grew from hundreds to thousands of tokens, and re-checking/backtracking ("aha moment") appeared without being taught. R1 added a small cold-start SFT set for readability, then RL, rejection-sampling SFT and a final RL stage.
+- **[typical]** Groups where all answers are right or all wrong give zero advantage → filter prompts to the model's frontier (DAPO's dynamic sampling); training reward rises while response length grows; entropy can collapse (fix: clip-higher, entropy bonus).
+- Variants and fixes: **Dr. GRPO** removes the per-sequence length normalisation and std scaling that bias GRPO towards long wrong answers; **DAPO** (decoupled clipping, dynamic sampling, token-level loss, overlong shaping); RLOO and REINFORCE++ as simpler baselines.
+
+## 9.4 Outcome vs process rewards
+- **Outcome reward model / checker (ORM)**: scores only the final answer — cheap; but rewards lucky guesses and chains with wrong steps that end correctly.
+- **Process reward model (PRM)**: scores each step. **[reported]** Lightman et al. 2023 ("Let's verify step by step", MATH, best-of-1,860 reranking): PRM ≈ 78% vs ORM ≈ 72% solved; PRM800K = 800 k human step labels. Automatic step labels from Monte-Carlo rollouts (Math-Shepherd).
+- **[typical]** PRMs are expensive and can be hacked (many short "safe" steps); recent RLVR pipelines (DeepSeek-R1) used rule-based outcome rewards only and reported PRMs weren't worth it at scale. PRMs remain useful for search and reranking at test time.
+
+## 9.5 Is the chain faithful?
+A chain can be a post-hoc story rather than the cause of the answer.
+- Tests: **corrupt** an intermediate step and see whether the answer follows (if not, the answer didn't depend on it); **truncate** the chain early; **add a hint** to the prompt and check whether the chain mentions using it (Turpin et al. 2023; Lanham et al. 2023).
+- **[reported]** Chen et al. 2025 (Anthropic, "Reasoning models don't always say what they think"): models that used a planted hint mentioned it only a minority of the time (roughly 25% for Claude 3.7 Sonnet, 39% for DeepSeek-R1).
+- **[typical]** Tiny models trained on exact arithmetic traces are mostly faithful by construction — corrupt "46" to "47" and the final answer shifts by one — because the later steps literally copy earlier results. Large models can reach answers through shortcuts the chain doesn't show. Treat chains as useful but unverified evidence; monitor them (CoT monitoring for misbehaviour) without assuming completeness.
+
+## 9.6 Test-time compute
+- **Self-consistency** (Wang et al. 2022): sample several chains, take the majority final answer. **[reported]** gains of up to ~18 points on GSM8K for large 2022 models. **[measured, notebook 31]** GRPO model: pass@1 0.618, majority@16 0.660, pass@16 0.837 — voting helps a little; pass@k (an oracle picks the right sample) is the ceiling a verifier could reach.
+- **Best-of-N with a verifier/PRM**, **beam or tree search** over steps, **sequential revision** (the model critiques and redoes its answer).
+- **Long thinking**: reasoning models spend more tokens on harder problems; **budget forcing** (s1, Muennighoff et al. 2025: append "Wait" to extend thinking, cut it off to shorten). **[reported]** accuracy rises roughly with the log of thinking tokens, then plateaus.
+- **Compute-optimal scaling** (Snell et al. 2024): **[reported]** for easy and medium problems, extra inference compute with a good strategy can beat a ~14× larger model; for the hardest problems pretraining compute wins.
+
+## 9.7 Overthinking and adaptive reasoning
+**[typical]** RL-trained reasoners write long chains even for trivial questions ("overthinking"): cost and latency without accuracy gains. Fixes: length penalties or rewards for correct-and-short answers, training on mixed data so the model learns when to think, explicit thinking budgets or "thinking on/off" modes (hybrid reasoning models), and routing easy queries to a non-thinking model. Expected pattern when a model may choose either format and short correct answers earn a small bonus: it keeps CoT for longer problems and answers directly when the direct answer is already reliable.
+
+## 9.8 Recipe and pitfalls
+Recipe: strong base model → (optional) cold-start SFT on clean CoT → RLVR with verifiable rewards on problems near the model's frontier (format + correctness rewards, KL or not, many samples per prompt) → rejection-sample the best traces for SFT → evaluate with pass@1 over several samples, majority@k and held-out benchmarks; distil into smaller models.
+
+Pitfalls: **reward hacking** (checker loopholes, answer-format exploits, tests the code can game); **contaminated benchmarks**; reporting best-of-k as pass@1; judging reasoning by chain length; trusting chains as explanations; ignoring cost per correct answer; RL on problems that are all too hard or too easy (no learning signal).

@@ -16,7 +16,7 @@ What this repository teaches, and how thoroughly. A topic *appearing* somewhere 
 
 Where to find each topic: **NB** = notebook number in `notebooks/`; **Notes** = interview-track file and part/section; **Code** = companion `*_from_scratch.py`.
 
-Last reviewed: **2026-11-27**, against the tested environment in `requirements-lock.txt` (Python 3.13).
+Last reviewed: **2026-11-28**, against the tested environment in `requirements-lock.txt` (Python 3.13).
 
 ---
 
@@ -258,6 +258,23 @@ Last reviewed: **2026-11-27**, against the tested environment in `requirements-l
 | Evolutionary algorithms: GA, evolution strategies, differential evolution | 53 | Adv §7.5 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
 | Fuzzy logic: Mamdani inference (vs scikit-fuzzy) | 53 | Adv §7.6 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
 
+## Modern attention, long context and reasoning
+
+| Topic | NB | Notes | Code | Expl. | Deriv. | Impl. | Eval. | Pract. | Maint. | Depth |
+|---|---|---|---|---|---|---|---|---|---|---|
+| KV-cache sizing; MQA/GQA (= SDPA `enable_gqa`) | 33, 54 | Adv §8.1 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Multi-head latent attention: absorption, decoupled RoPE | 54 | Adv §8.2 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Sliding-window attention and local/global hybrids | 54 | Adv §8.3 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Learned sparse attention (DSA-style lightning indexer) | 54 | Adv §8.4 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Linear attention, Mamba-2 state-space duality, DeltaNet, Gated DeltaNet, KDA | 51, 54 | Adv §8.5–8.6 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Gated attention, hyper-connections and mHC (Sinkhorn), looped transformers | 54 | Adv §8.7 | — | ✅ | ✅ | ◐ | — | ✅ | ✅ | I |
+| RoPE scaling: PI, NTK-aware, YaRN; needle tests | 54 | Adv §8.8 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| RAG in production: incremental indexing, freshness, golden sets, regression gates | 40 | GenAI §11.6a | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Chain of thought vs direct answers; depth and length generalisation | 55 | Adv §9.1 | — | ✅ | ✅ | ✅ | ◐ | ✅ | ✅ | D |
+| RLVR with GRPO: outcome vs process rewards | 31, 55 | Adv §9.3–9.4 | — | ✅ | ✅ | ✅ | ◐ | ✅ | ✅ | D |
+| CoT faithfulness interventions; self-consistency; adaptive thinking | 55 | Adv §9.5–9.7 | — | ✅ | ✅ | ✅ | ◐ | ✅ | ✅ | D |
+| Graph neural networks (interview notes) | 20 | GNN notes | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+
 ## Production and systems
 
 | Topic | NB | Notes | Code | Expl. | Deriv. | Impl. | Eval. | Pract. | Maint. | Depth |
@@ -274,10 +291,9 @@ Last reviewed: **2026-11-27**, against the tested environment in `requirements-l
 
 - **Real-LLM experiments.** Everything runs offline on CPUs; agents use a simulated model and post-training uses a tiny GPT. Adapter code for real APIs is shown but not executed.
 - **Audio/video generation** (TTS, music, video models) is introduced in the notes only; speech *analysis* and recognition are covered in notebook 52 on synthesised audio (no speech corpus can be downloaded here). Computer-vision notebooks 45–47 use generated images and models trained from scratch (no pretrained weights or COCO/ImageNet downloads are available here); the mechanisms and metrics are real, the scale is not.
-- **Graph neural networks** have a notebook but no interview-track notes yet.
 - Description-logic reasoning beyond OWL 2 RL rules (tableau reasoners for full OWL DL) is described, not run.
 - **GenAI notebooks 38–42 use tiny trained models or clearly labelled simulations** (a judge, a reader, a coding agent) because no real LLM can be downloaded in the test environment; the mechanisms and measurements carry over, the magnitudes do not.
-- **Reasoning with chain-of-thought training** is described and set up as an exercise, not trained end to end.
+- **Notebook 55 (chain-of-thought reasoning) is saved without outputs**: its code is complete and smoke-tested, but the full run (~30–45 min) is left to the reader; quoted results are labelled measured, reported or expected.
 - Exercise solutions are in the notebooks themselves; there are no separate graded assessments.
 
 Changes are recorded in [`CHANGELOG.md`](CHANGELOG.md).

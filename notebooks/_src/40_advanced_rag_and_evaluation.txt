@@ -14,6 +14,8 @@ Notebook 17 built a basic retrieval-augmented generation (RAG) pipeline. Product
 | 29 | Grounding and citations | 7 |
 | 30 | Agentic RAG (iterative, multi-hop retrieval) | 8 |
 | 47 | RAG metrics: context precision/recall, faithfulness, answer relevancy | 9 |
+| — | RAG in production: incremental indexing with content hashes, stale answers, new vocabulary | 10 |
+| — | Golden sets from query logs, paired regression gates, per-slice results, versioning | 11 |
 
 **Data.** A synthetic documentation site for a fictional cloud company, generated so that every question has a known answer and a known supporting passage — which is what makes retrieval and faithfulness *measurable*. It deliberately includes the things that break real RAG: synonyms ("object" vs "file"), exact identifiers (error codes), long documents, near-duplicate passages, and questions that need two hops. **Embeddings** are learned from the corpus with LSA (TF-IDF + SVD) because no pretrained embedding model is available offline; with a real embedding model, the code is unchanged and the numbers improve.
 
@@ -476,6 +478,169 @@ Practical notes:
 - LLM-judged versions of these metrics are noisy and biased (notebook 41 §4); spot-check them against human labels.
 - Also track **latency and cost per query**, and the **"I don't know" rate** — a system that never abstains will hallucinate when retrieval fails.
 
+%%md
+## 10. RAG in production: keeping the index fresh
+
+Indexing isn't a one-off job. Prices change, error codes are added, pages are deleted — and a stale index answers **confidently and wrongly**, with a perfectly valid citation to the old text. Re-embedding everything on every change is slow and expensive at scale, so production pipelines index **incrementally**:
+- give every chunk an ID from a **hash of its content** (plus its document ID);
+- when a document changes, re-chunk it, embed only chunks whose hash is new, delete chunks whose hash disappeared (and every chunk of a deleted document);
+- keep metadata (document, version, timestamp, access rights) on every chunk, so stale or forbidden chunks can be filtered;
+- feed changes from the source system (webhooks, change-data-capture, a queue such as Kafka) instead of re-crawling.
+
+The embedding model is **frozen** between full rebuilds — that's what a pretrained embedding model is. We imitate that by keeping the LSA model fitted on the original corpus.
+
+%%code
+import hashlib, copy
+def chunk_id(doc, text): return hashlib.sha256(f"{doc}\x00{text}".encode()).hexdigest()[:16]
+class IncrementalIndex:
+    """Chunks keyed by content hash; only new chunks are embedded; BM25 is rebuilt (cheap) after each update."""
+    def __init__(self): self.chunks, self.by_doc, self.embedded = {}, defaultdict(set), 0
+    def upsert_docs(self, docs):
+        added = removed = 0; seen_docs = set()
+        for title, text in docs:
+            seen_docs.add(title)
+            new = {chunk_id(title, f"{title}: {c}"): f"{title}: {c}" for c in chunk_structure(text)}
+            for cid in self.by_doc[title] - new.keys(): del self.chunks[cid]; removed += 1          # chunks that disappeared
+            todo = [cid for cid in new if cid not in self.chunks]
+            if todo:
+                vecs = embed([new[c] for c in todo]); self.embedded += len(todo); added += len(todo)
+                for cid, v in zip(todo, vecs): self.chunks[cid] = {"doc": title, "text": new[cid], "vec": v}
+            self.by_doc[title] = set(new)
+        for title in set(self.by_doc) - seen_docs:                                                 # deleted documents
+            for cid in self.by_doc.pop(title): del self.chunks[cid]; removed += 1
+        self._refresh(); return added, removed
+    def _refresh(self):
+        self.ids = list(self.chunks); self.texts = [self.chunks[c]["text"] for c in self.ids]
+        self.M = np.array([self.chunks[c]["vec"] for c in self.ids]); self.bm = BM25(self.texts)
+    def search(self, q, n=5, mode="hybrid"):
+        dense = list(np.argsort(-(self.M @ embed([q])[0]))[:30]); sparse = list(np.argsort(-self.bm.scores(q))[:30])
+        ranked = {"dense": dense, "BM25": sparse, "hybrid": rrf([dense, sparse])}[mode]
+        return [self.texts[i] for i in ranked[:n]]
+
+def answer_from(texts, q):
+    """The extractive generator from section 7, applied to a list of chunk texts."""
+    best = (0, "I don't know.")
+    for t in texts[:3]:
+        for s in sentences(t.split(": ", 1)[-1]):
+            score = len(set(re.findall(r"[a-z0-9\-]+", s.lower())) & set(re.findall(r"[a-z0-9\-]+", expand(q).lower())))
+            if score > best[0]: best = (score, s)
+    return best[1]
+
+# version 2 of the documentation: three price changes, three new error codes, one glossary page removed
+r2 = random.Random(7); DOCS_V2 = copy.deepcopy(DOCS); changes = []
+for prod in r2.sample(PRODUCTS, 3):
+    i = next(j for j, (t, _) in enumerate(DOCS_V2) if t == prod); old = FACTS[("price", prod)][1]; new = f"${float(old[1:]) * 1.25:.3f}"
+    DOCS_V2[i] = (prod, DOCS_V2[i][1].replace(f"costs {old} per hour", f"costs {new} per hour")); changes.append(("price", prod, old, new))
+for prod in r2.sample(PRODUCTS, 3):
+    i = next(j for j, (t, _) in enumerate(DOCS_V2) if t == prod); code = f"ERR-{r2.randint(1000, 9999)}"
+    DOCS_V2[i] = (prod, DOCS_V2[i][1] + f" Error {code} in {prod} means the storage quota was reached."); changes.append(("new code", prod, None, code))
+DOCS_V2 = [d for d in DOCS_V2 if d[0] != "Glossary: retention"]
+
+index = IncrementalIndex(); t0 = time.perf_counter(); added, _ = index.upsert_docs(DOCS)
+print(f"v1: {len(index.chunks)} chunks embedded ({time.perf_counter() - t0:.2f} s)")
+price_qs = [(f"What does {p} cost per hour?", old, new) for kind, p, old, new in changes if kind == "price"]
+print("\nstale index (v2 published, not re-indexed):")
+for q, old, new in price_qs: print(f"  {q} → {answer_from(index.search(q), q)!r} (now {new})")
+
+added, removed = index.upsert_docs(DOCS_V2)
+full = {chunk_id(t, f"{t}: {c}") for t, txt in DOCS_V2 for c in chunk_structure(txt)}
+print(f"\nincremental update: {added} chunks embedded, {removed} deleted (a full rebuild would embed {len(full)}) | "
+      f"index identical to a full rebuild: {set(index.chunks) == full}")
+for q, old, new in price_qs: print(f"  {q} → {answer_from(index.search(q), q)!r}")
+
+print("\nquestions about the NEW error codes (the frozen embedding model has never seen these tokens):")
+for kind, prod, _, code in [c for c in changes if c[0] == "new code"]:
+    q = f"What does {code} mean?"
+    ranks = {m: next((r + 1 for r, t in enumerate(index.search(q, 30, m)) if code in t), None) for m in ["dense", "BM25", "hybrid"]}
+    print(f"  {q}  rank of the right chunk — " + " | ".join(f"{m}: {r if r else 'not in top 30'}" for m, r in ranks.items()))
+
+%%md
+Three production lessons in one cell:
+- **A stale index fails silently.** Before re-indexing, the system answered the price questions with the old prices — fluent, cited, wrong. Track index freshness (time since each source last synced) as a monitored metric, and keep `updated_at` on every chunk.
+- **Content hashing makes updates cheap and exact.** Only the chunks that actually changed were embedded, and the result is identical to a full rebuild. Deletions matter as much as additions: a deleted page whose chunks linger keeps being cited.
+- **A frozen embedding model doesn't know new vocabulary.** A new error code is an unseen token to our LSA model, so dense retrieval can't find it, while BM25, whose statistics are rebuilt cheaply on every update, ranks the right chunk first. Pretrained neural embedders split unseen identifiers into sub-words and blur them in a similar way.
+- **Hybrid search doesn't rescue it.** RRF gives the dense list an equal say, so a chunk found by only one ranker lands at rank 12, below chunks that both rankers rank moderately. Fusion is a good default, not a guarantee (section 4 showed the same from the other side); section 11 fixes it with routing. When the domain drifts far, re-embed everything with a newer model in a **new index**, evaluate it, and switch over atomically (blue/green), because vectors from two models aren't comparable.
+
+## 11. A golden set and a regression gate
+
+Section 9 scored the pipeline on a test set. Where does that set come from, and when is a difference real? A **golden set** is a fixed, versioned set of questions with reference answers and supporting passages, drawn from **real user queries**:
+1. sample from production logs (privacy-reviewed), **deduplicate** near-identical queries so the set measures many intents, not one popular one many times;
+2. **stratify** by query type, product area or customer segment so rare-but-important types are present;
+3. label answers and supporting passages (domain experts; an LLM can draft, a human confirms);
+4. grow it from failures: every production bug becomes a golden question.
+
+Then gate every change (chunking, embeddings, prompts, model) on it — overall **and per slice** — with a measure of uncertainty, because 50–100 questions is a small sample.
+
+%%code
+# simulated query logs: popularity is very skewed (a few questions are asked constantly) and phrasing varies
+rl = random.Random(3); weights = np.array([1 / (r + 1) ** 1.1 for r in range(len(QUESTIONS))]); order = rl.sample(range(len(QUESTIONS)), len(QUESTIONS))
+pop = np.zeros(len(QUESTIONS)); pop[order] = weights / weights.sum()
+phrasings = [lambda s: s, str.lower, lambda s: s.rstrip("?"), lambda s: "hi, " + s.lower(), lambda s: s.replace("What", "what")]
+logs = [(qi, rl.choice(phrasings)(QUESTIONS[qi]["q"])) for qi in np.random.default_rng(3).choice(len(QUESTIONS), 5000, p=pop)]
+norm = lambda s: re.sub(r"[^a-z0-9\- ]", "", s.lower().replace("hi, ", "")).strip()
+
+naive = rl.sample(logs, 60)
+uniq = {}
+for qi, text in logs: uniq.setdefault(norm(text), qi)                                       # deduplicate by normalised text
+by_type = defaultdict(list)
+for qi in set(uniq.values()): by_type[QUESTIONS[qi]["type"]].append(qi)
+golden = [qi for t in sorted(by_type) for qi in rl.sample(sorted(by_type[t]), min(len(by_type[t]), 20))]   # up to 20 per type
+for name, qs in [("random sample of 60 log lines", [qi for qi, _ in naive]), ("dedup + stratified golden set", golden)]:
+    print(f"{name:>30}: {len(qs)} questions, {len(set(qs))} distinct intents, types {dict(Counter(QUESTIONS[qi]['type'] for qi in set(qs)))}")
+
+def paired_bootstrap(a, b, n=5000, seed=0):
+    d = np.asarray(b, float) - np.asarray(a, float); g = np.random.default_rng(seed)
+    boots = d[g.integers(0, len(d), (n, len(d)))].mean(1); return d.mean(), np.percentile(boots, [2.5, 97.5])
+
+GOLD = [QUESTIONS[qi] for qi in golden if QUESTIONS[qi]["type"] != "multi-hop"]   # single-hop questions, scored by recall@3
+rets_overlap, txt_overlap = make_retrievers(build_chunks("fixed 200, overlap 50"))
+pipelines = {"baseline: hybrid, structure-aware chunks": (RETRIEVERS["hybrid (RRF)"], TEXTS),
+             "candidate: dense only": (RETRIEVERS["dense (LSA)"], TEXTS),
+             "candidate: BM25 only": (RETRIEVERS["BM25"], TEXTS),
+             "candidate: hybrid, 200-char chunks + overlap": (rets_overlap["hybrid (RRF)"], txt_overlap)}
+score = {name: [hit(txt, fn(q["q"]), q["support"], 3) for q in GOLD] for name, (fn, txt) in pipelines.items()}
+base = score["baseline: hybrid, structure-aware chunks"]
+print(f"\ngolden set: {len(GOLD)} single-hop questions | baseline recall@3 {np.mean(base):.3f}")
+for name in list(pipelines)[1:]:
+    d, ci = paired_bootstrap(base, score[name])
+    slices = {t: np.mean([score[name][i] - base[i] for i in range(len(GOLD)) if GOLD[i]["type"] == t]) for t in ["paraphrase", "identifier"]}
+    verdict = "BLOCK" if ci[1] < 0 or min(slices.values()) < -0.1 else ("SHIP" if ci[0] > 0 else "no clear difference")
+    print(f"{name:>45}: recall@3 {np.mean(score[name]):.3f} | change {d:+.3f} [95% CI {ci[0]:+.3f}, {ci[1]:+.3f}] | "
+          + " | ".join(f"{t} {v:+.2f}" for t, v in slices.items()) + f" → {verdict}")
+
+%%md
+The gate's verdicts on the **original** golden set: dense-only retrieval looks like a clear win (better overall, better on identifiers — our corpus-fitted LSA knows every v1 error code, and BM25's "mean"-heavy glossary problem from section 4 drags hybrid down); BM25-only is blocked; the overlapping chunks are "no clear difference" — a +12-point gain whose confidence interval still includes zero on 32 questions.
+
+But section 10 showed that dense retrieval **can't find error codes added after the embedding model was fitted**. A golden set frozen at v1 can't see that. Golden sets must be **versioned with the content**: add questions for new content and for every production failure, and relabel questions whose reference text changed.
+
+%%code
+v2_text = " ".join(t for _, t in DOCS_V2)
+stale_gold = [q for q in GOLD if not all(s in v2_text for s in q["support"])]
+new_code_qs = [{"q": f"What does {code} mean?", "support": [f"Error {code} in {prod} means the storage quota was reached."], "type": "new identifier"}
+               for kind, prod, _, code in changes if kind == "new code"]
+GOLD_V2 = [q for q in GOLD if q not in stale_gold] + new_code_qs
+print(f"golden set v2: {len(stale_gold)} questions retired for relabelling (their reference text changed), {len(new_code_qs)} added for new content → {len(GOLD_V2)}")
+def routed_search(q, n=3):
+    """Exact-match route for identifiers (a keyword/metadata filter), hybrid search for everything else."""
+    codes = re.findall(r"ERR-\d+", q)
+    exact = [t for t in index.texts if codes and all(c in t for c in codes)]
+    return (exact + [t for t in index.search(q, n) if t not in exact])[:n]
+searchers = {"hybrid": lambda q: index.search(q, 3), "dense": lambda q: index.search(q, 3, "dense"), "BM25": lambda q: index.search(q, 3, "BM25"),
+             "routed": routed_search}
+for mode, search in searchers.items():
+    sc = [all(any(s in t for t in search(q["q"])) for s in q["support"]) for q in GOLD_V2]
+    by = {t: np.mean([s_ for s_, q in zip(sc, GOLD_V2) if q["type"] == t]) for t in ["paraphrase", "identifier", "new identifier"]}
+    print(f"  {mode:>6} on the v2 index: recall@3 {np.mean(sc):.3f} | " + " | ".join(f"{t} {v:.2f}" for t, v in by.items()))
+
+%%md
+On the updated golden set the picture changes. Dense and hybrid search find **none** of the new codes; BM25 finds all of them but still fails the old ones (the glossary problem from section 4). No single retriever is right on every slice. **Routing** fixes both: queries that contain an identifier go through an exact-match filter (a keyword or metadata lookup), everything else through hybrid search — the best result on every slice. The remaining misses are paraphrase questions, which the reranker from section 5 targets.
+
+The general lessons:
+- **Report per slice**, not just overall; a better average can hide a slice that broke.
+- **Use paired comparisons with confidence intervals** on the same questions; with ~30–100 questions, differences under ~10 points are often noise.
+- **Version the golden set with the content** and grow it from new content and production failures; a frozen set approves changes that fail on what's new.
+- Keep a **small regression gate in CI** (minutes) and a **larger evaluation** before releases; track the same metrics online (notebook 41).
+
 ## Pitfalls
 - **Fixed-size chunks with no overlap**: facts are cut in half and become unretrievable.
 - **Dense-only retrieval** with a pretrained embedding model for queries with identifiers, codes, names or numbers: add BM25 (hybrid) — and check each retriever per query type, since fusion with a weak ranker can hurt.
@@ -484,6 +649,8 @@ Practical notes:
 - **Treating a citation as proof**: verify that the cited text supports the claim.
 - **Evaluating only end-to-end accuracy**: you won't know whether to fix retrieval or generation.
 - **Single-shot retrieval for multi-hop questions**.
+- **Re-indexing by hand, or never deleting**: stale and deleted chunks keep being retrieved and cited.
+- **A golden set built from a random sample of logs** (dominated by a few popular questions) or **frozen while the content changes**.
 
 ## Exercises
 
@@ -523,5 +690,6 @@ print(f"Ex 3: dense recall@1 — unfiltered {np.mean([hit(TEXTS, dense(q['q']), 
 - **Rerankers** fix the top of the list; **query rewriting** bridges wording gaps; **agentic RAG** handles multi-hop questions.
 - **Citations must be verified**, not just present.
 - Evaluate **retrieval** (context precision/recall) and **generation** (faithfulness, relevancy) separately, on a fixed test set, on every change.
+- In production, index **incrementally** by content hash, monitor freshness, and gate changes on a **versioned golden set** — per slice, with confidence intervals; route identifier queries to exact match.
 
 **Interview track:** `GenAI_Engineering_Notes.md` Part 11 · `NLP_LLM_Interview_Notes.md` Part 9 (RAG) · next: notebook 41 (LLMOps: tuning, evals, guardrails, observability).

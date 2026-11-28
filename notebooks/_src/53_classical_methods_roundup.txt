@@ -480,4 +480,4 @@ for n_p in [500, 10_000]:
 - **Evolutionary algorithms**: population search with selection, crossover, mutation — gradient-free and global, but evaluation-hungry.
 - **Fuzzy logic**: degrees of membership, rule-based Mamdani inference, centroid defuzzification — interpretable control from verbal rules.
 
-**Interview track:** `Advanced_Topics_Notes.md` Part 7 · this is the last notebook of the course; the labs (36–37) are the capstones.
+**Interview track:** `Advanced_Topics_Notes.md` Part 7 · next: notebook 54 (modern attention and long context).

@@ -1,5 +1,21 @@
 # Changelog
 
+## 2026-11-28 — Part 13: modern attention and reasoning; RAG in production; GNN notes
+
+### Added
+- **54 · Modern attention and long context**: KV-cache sizing and GQA (= SDPA `enable_gqa`); multi-head latent attention with the absorption identity checked numerically and the RoPE conflict shown; a multi-query associative recall (MQAR) test bench; sliding-window and local/global hybrids; a DSA-style lightning indexer trained to imitate dense attention; Mamba-2 state-space duality (recurrence = masked attention); additive vs delta-rule memories; trained comparisons of full, sliding-window, scalar-decay, Gated DeltaNet and hybrid models at two state sizes and three lengths; Sinkhorn-constrained residual mixing (mHC); RoPE extrapolation with PI, NTK scaling and YaRN, with and without fine-tuning.
+- **55 · Training reasoning (chain of thought)** — saved **without outputs** at the user's request: complete, smoke-tested code for direct vs CoT SFT, GRPO with outcome vs process rewards, faithfulness interventions, self-consistency vs pass@k, length-penalised RL that learns when to reason, and exercises (depth, no-KL RL, rejection-sampling distillation). Quoted results are labelled measured, reported or expected.
+- **40 · RAG in production** (sections 10–11): incremental indexing keyed by content hashes; stale answers before re-indexing; new vocabulary invisible to a frozen embedder; golden sets from simulated logs (deduplication, stratification); paired-bootstrap regression gates with per-slice checks; versioning the golden set; exact-match routing for identifiers.
+- `Graph_Neural_Networks_Notes.md` (closes the "GNN notes" gap); `Advanced_Topics_Notes.md` Parts 8–9 and rapid-fire questions; `GenAI_Engineering_Notes.md` §11.6a; COVERAGE section; README entries.
+
+### Findings worth knowing (stated in the notebooks)
+- A learned indexer let attention read one token per query at 0.990 recall — but only after it was given the same local context as the attention layer; a token-only indexer reached 0.264 at top-8.
+- With a 2,048-number state Gated DeltaNet recalled 32 pairs at 4× the training length; with 512 numbers every recurrent model failed (0.32–0.60) while a hybrid with one attention layer was perfect.
+- Scalar-decay (Mamba-2-style) layers solved recall at the trained length but forgot across filler (0.02 at length 256).
+- On a frozen v1 golden set, dense-only retrieval looked like a significant win; on a versioned set it scored 0 on questions about content added later. RRF hybrid buried BM25's rank-1 hit for new error codes at rank 12.
+- Position interpolation and YaRN extended the toy model's context 4× without fine-tuning; the notes explain why that is easier than in language models.
+
+
 ## 2026-11-27 — Part 12: efficient architectures, speech and classical methods (batch 4 of the coverage plan)
 
 ### Added
