@@ -1,5 +1,5 @@
 # Exact versions every notebook, script and test was last run and verified with
-# (Python 3.13.18, Linux, CPU only — 2026-11-20; Part 8 packages added 2026-11-27).
+# (Python 3.13.18, Linux, CPU only — 2026-11-20; Part 8–11 packages added 2026-11-27).
 # Use this file to reproduce the saved outputs exactly:
 #     pip install -r requirements-lock.txt
 # notebooks/requirements.txt has the looser minimum versions.
@@ -32,6 +32,25 @@ opentelemetry-semantic-conventions==0.66b2
 rdflib==7.6.0
 owlrl==7.6.2
 pyshacl==0.40.2
+# Part 9 (notebooks 43–44)
+PyWavelets==1.10.0
+scikit-image==0.26.0
+opencv-python-headless==5.0.0.93
+Pillow==12.3.0
+# Part 10 (notebooks 45–47)
+pycocotools==2.0.11
+# Part 11 (notebooks 48–50)
+gymnasium==1.4.0
+emcee==3.1.6
+dp-accounting==0.6.0
+# Part 12 (notebooks 51–53)
+librosa==1.0.1
+soundfile==0.14.0
+soxr==1.1.0
+numba==0.68.1
+mlxtend==0.25.0
+python-crfsuite==0.9.12
+scikit-fuzzy==0.5.0
 # notebook execution and tests
 nbformat==5.11.1
 nbclient==0.11.0

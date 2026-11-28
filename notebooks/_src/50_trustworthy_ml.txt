@@ -1,0 +1,407 @@
+%%md
+# 50 · Trustworthy ML — Adversarial Robustness, Differential Privacy, Federated Learning, Fairness, Continual Learning and Calibration
+
+Accuracy on a held-out test set is only one property a deployed model needs. This notebook measures, attacks and improves six others:
+
+| Section | Property | The question |
+|---|---|---|
+| 1 | **Adversarial robustness** | Can tiny, deliberate input changes flip the prediction? |
+| 2 | **Privacy** | Can someone tell whether *your* record was in the training data? |
+| 3 | **Federated learning** | Can we train without collecting the data in one place? |
+| 4 | **Fairness** | Does the model err more for some groups than others? |
+| 5 | **Continual learning** | Does learning something new erase what the model knew? |
+| 6 | **Calibration** | When the model says 90%, is it right 90% of the time? |
+
+Data: scikit-learn's bundled handwritten-digits images (8×8, 1,797 images) and synthetic tabular data, so everything runs offline in seconds to minutes. Methods are written from scratch; the differential-privacy accounting uses Google's `dp_accounting` library. Prerequisites: notebooks 03–04 (classification, evaluation), 07 (neural nets), 10 (interpretability and fairness basics).
+
+%%code
+import copy, math, time
+import numpy as np
+import matplotlib.pyplot as plt
+import torch
+from torch import nn
+import torch.nn.functional as F
+from sklearn.datasets import load_digits
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import roc_auc_score
+plt.rcParams["figure.figsize"] = (6, 3.4); plt.rcParams["axes.grid"] = True; plt.rcParams["grid.alpha"] = 0.3
+torch.set_num_threads(2); torch.manual_seed(0); rng = np.random.default_rng(0)
+digits = load_digits(); Xd = (digits.images / 16.0).astype(np.float32)[:, None]; yd = digits.target
+Xd_tr, Xd_te, yd_tr, yd_te = train_test_split(Xd, yd, test_size=0.3, random_state=0, stratify=yd)
+Xtr_t, ytr_t, Xte_t, yte_t = map(torch.tensor, (Xd_tr, yd_tr, Xd_te, yd_te))
+class SmallCNN(nn.Module):
+    def __init__(self, n_out=10):
+        super().__init__(); self.f = nn.Sequential(nn.Conv2d(1, 32, 3, padding=1), nn.ReLU(), nn.Conv2d(32, 64, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2), nn.Flatten())
+        self.head = nn.Sequential(nn.Linear(64 * 16, 128), nn.ReLU(), nn.Linear(128, n_out))
+    def forward(self, x): return self.head(self.f(x))
+def train(model, X, y, epochs=30, lr=1e-3, bs=64, seed=0, attack=None):
+    torch.manual_seed(seed); opt = torch.optim.Adam(model.parameters(), lr); n = len(X)
+    for _ in range(epochs):
+        for idx in torch.randperm(n).split(bs):
+            xb, yb = X[idx], y[idx]
+            if attack is not None: xb = attack(model, xb, yb)                                 # adversarial training
+            loss = F.cross_entropy(model(xb), yb); opt.zero_grad(); loss.backward(); opt.step()
+    return model.eval()
+@torch.no_grad()
+def acc(model, X, y): return (model(X).argmax(1) == y).float().mean().item()
+t0 = time.time(); base = train(SmallCNN(), Xtr_t, ytr_t)
+print(f"digits: {len(Xd_tr)} train / {len(Xd_te)} test images | clean test accuracy {acc(base, Xte_t, yte_t):.3f} ({time.time() - t0:.0f} s)")
+
+%%md
+## 1. Adversarial robustness
+
+Szegedy et al. (2013) and Goodfellow et al. (2014) showed that a **tiny, carefully chosen perturbation** — invisible to people — can make a network misclassify almost any input. The attacker solves $\max_{\lVert\delta\rVert_\infty \le \epsilon} \mathcal L(f(x + \delta), y)$:
+- **FGSM** (fast gradient sign method): one step, $\delta = \epsilon\,\mathrm{sign}(\nabla_x \mathcal L)$ — a linear approximation of the loss;
+- **PGD** (projected gradient descent, Madry et al., 2018): many small signed-gradient steps, each projected back into the $\epsilon$-ball — the standard strong attack.
+
+These are **white-box** attacks (they use the model's gradients); **black-box** attacks query the model or transfer perturbations from a substitute model. Pixel values here are in [0, 1].
+
+%%code
+def fgsm(model, x, y, eps):
+    x = x.clone().requires_grad_(True); F.cross_entropy(model(x), y).backward()
+    return (x + eps * x.grad.sign()).clamp(0, 1).detach()
+def pgd(model, x, y, eps, steps=20, alpha=None, seed=0):
+    alpha = alpha or 2.5 * eps / steps; g = torch.Generator().manual_seed(seed)
+    xa = (x + eps * (2 * torch.rand(x.shape, generator=g) - 1)).clamp(0, 1)                   # random start inside the ball
+    for _ in range(steps):
+        xa.requires_grad_(True); grad, = torch.autograd.grad(F.cross_entropy(model(xa), y), xa)
+        xa = (x + (xa.detach() + alpha * grad.sign() - x).clamp(-eps, eps)).clamp(0, 1)      # step, then project onto the ε-ball
+    return xa.detach()
+eps_list = [0.0, 0.05, 0.1, 0.2, 0.3]
+print(f"{'ε (L∞, pixels in [0,1])':>24} | " + " | ".join(f"{e:>5}" for e in eps_list))
+print(f"{'accuracy under FGSM':>24} | " + " | ".join(f"{acc(base, fgsm(base, Xte_t, yte_t, e), yte_t) if e else acc(base, Xte_t, yte_t):>5.2f}" for e in eps_list))
+print(f"{'accuracy under PGD-20':>24} | " + " | ".join(f"{acc(base, pgd(base, Xte_t, yte_t, e), yte_t) if e else acc(base, Xte_t, yte_t):>5.2f}" for e in eps_list))
+x_adv = pgd(base, Xte_t[:6], yte_t[:6], 0.2)
+fig, ax = plt.subplots(2, 6, figsize=(8, 3))
+with torch.no_grad(): pa = base(x_adv).argmax(1)
+for j in range(6):
+    ax[0, j].imshow(Xte_t[j, 0], cmap="gray", vmin=0, vmax=1); ax[0, j].set_title(f"label {yte_t[j].item()}", fontsize=8)
+    ax[1, j].imshow(x_adv[j, 0], cmap="gray", vmin=0, vmax=1); ax[1, j].set_title(f"predicted {pa[j].item()}", fontsize=8)
+for a in ax.ravel(): a.axis("off")
+plt.suptitle("top: original · bottom: PGD, ε = 0.2", fontsize=9); plt.tight_layout(); plt.show()
+
+%%md
+A model with near-perfect clean accuracy collapses under small perturbations, and PGD (iterated) is far stronger than FGSM (one step) — so robustness claims should be tested with strong, iterated attacks, never just FGSM.
+
+### Adversarial training
+The most reliable defence: train on the **worst-case** inputs, $\min_\theta \mathbb E\,[\max_{\delta}\mathcal L(f_\theta(x+\delta), y)]$ — i.e. generate PGD examples for every batch. It costs several times more compute, usually lowers clean accuracy somewhat, and protects only against the threat model it was trained for (here $L_\infty$ with $\epsilon$ = 0.2). Many proposed defences that seemed to work were broken later because they merely **masked gradients** (Athalye et al., 2018) — evaluate with adaptive attacks.
+
+%%code
+t0 = time.time(); robust = train(SmallCNN(), Xtr_t, ytr_t, epochs=30, attack=lambda m, x, y: pgd(m, x, y, 0.2, steps=7))
+print(f"adversarial training took {time.time() - t0:.0f} s")
+for name, m in [("standard training", base), ("adversarial training (PGD-7, ε=0.2)", robust)]:
+    print(f"{name:>37}: clean {acc(m, Xte_t, yte_t):.3f} | PGD-20 ε=0.1 {acc(m, pgd(m, Xte_t, yte_t, 0.1), yte_t):.3f} | "
+          f"ε=0.2 {acc(m, pgd(m, Xte_t, yte_t, 0.2), yte_t):.3f} | ε=0.3 {acc(m, pgd(m, Xte_t, yte_t, 0.3), yte_t):.3f}")
+x_transfer = pgd(base, Xte_t, yte_t, 0.2)
+print(f"transfer attack: PGD examples crafted on the standard model → accuracy of the robust model {acc(robust, x_transfer, yte_t):.3f}")
+
+%%md
+## 2. Privacy
+
+### Models leak their training data
+A model that fits its training data more tightly than new data reveals **membership**: its loss is lower on examples it was trained on. A **membership-inference attack** (Shokri et al., 2017; the simple loss-threshold version of Yeom et al., 2018) guesses "member" when the loss is below a threshold. Its success — AUC above 0.5 — is a direct measure of privacy leakage. Large models can also memorise and regurgitate rare training strings (Carlini et al.).
+
+Test it on an over-fitted model: a wide MLP trained to zero training error on a small tabular dataset.
+
+%%code
+def make_tabular(n, d=20, seed=0):
+    r = np.random.default_rng(seed); X = r.normal(size=(n, d)).astype(np.float32); w = r.normal(size=d) / math.sqrt(d)
+    y = (r.random(n) < 1 / (1 + np.exp(-(X @ w) * 2))).astype(np.int64); return X, y
+Xp, yp = make_tabular(2000); Xp_in, yp_in, Xp_out, yp_out = Xp[:500], yp[:500], Xp[500:1000], yp[500:1000]   # members / non-members
+Xp_te, yp_te = Xp[1000:], yp[1000:]
+def mlp(d=20, h=256): return nn.Sequential(nn.Linear(d, h), nn.ReLU(), nn.Linear(h, h), nn.ReLU(), nn.Linear(h, 2))
+def per_example_loss(model, X, y):
+    with torch.no_grad(): return F.cross_entropy(model(torch.tensor(X)), torch.tensor(y), reduction="none").numpy()
+def membership_auc(model):
+    l_in, l_out = per_example_loss(model, Xp_in, yp_in), per_example_loss(model, Xp_out, yp_out)
+    return roc_auc_score(np.r_[np.ones(len(l_in)), np.zeros(len(l_out))], -np.r_[l_in, l_out])   # lower loss → "member"
+def train_tab(model, epochs, X=Xp_in, y=yp_in, wd=0.0, seed=0, lr=1e-3):
+    torch.manual_seed(seed); opt = torch.optim.Adam(model.parameters(), lr, weight_decay=wd); Xt, yt = torch.tensor(X), torch.tensor(y)
+    for _ in range(epochs):
+        for idx in torch.randperm(len(Xt)).split(64): loss = F.cross_entropy(model(Xt[idx]), yt[idx]); opt.zero_grad(); loss.backward(); opt.step()
+    return model.eval()
+tab_acc = lambda m, X, y: (m(torch.tensor(X)).argmax(1).numpy() == y).mean()
+for name, epochs, wd in [("trained to memorise (300 epochs)", 300, 0.0), ("early-stopped + weight decay (20 epochs)", 20, 1e-3)]:
+    m = train_tab(mlp(), epochs, wd=wd)
+    with torch.no_grad(): print(f"{name:>41}: train acc {tab_acc(m, Xp_in, yp_in):.3f}, test acc {tab_acc(m, Xp_te, yp_te):.3f} | membership-inference AUC {membership_auc(m):.3f}")
+
+%%md
+The memorising model leaks membership strongly; regularisation reduces the gap — but only **differential privacy** gives a guarantee.
+
+### Differential privacy
+A randomised algorithm $M$ is **$(\epsilon, \delta)$-differentially private** if, for any two datasets differing in one person's record, and any set of outputs $S$:
+$$ P[M(D) \in S] \le e^\epsilon\, P[M(D') \in S] + \delta. $$
+Whatever an attacker does with the output, it can barely tell whether you were in the data. Smaller $\epsilon$ = stronger privacy; $\delta$ should be much smaller than $1/n$.
+
+**Mechanisms.** Add noise calibrated to the **sensitivity** $\Delta$ — how much one record can change the answer:
+- **Laplace mechanism**: $f(D) + \mathrm{Lap}(\Delta_1/\epsilon)$ gives $\epsilon$-DP;
+- **Gaussian mechanism**: $f(D) + \mathcal N(0, \sigma^2)$ with $\sigma = \Delta_2\sqrt{2\ln(1.25/\delta)}/\epsilon$ gives $(\epsilon, \delta)$-DP.
+
+A count has sensitivity 1. Privacy **composes**: answering many queries spends budget, which accountants track tightly.
+
+%%code
+true_count = 1234
+for eps in [0.1, 1.0, 10.0]:
+    noisy = true_count + rng.laplace(0, 1 / eps, 10000)
+    print(f"counting query, ε = {eps:>4}: Laplace noise scale {1 / eps:5.1f} → typical error ±{np.mean(np.abs(noisy - true_count)):6.2f} (on a count of {true_count})")
+# empirical check of the guarantee: neighbouring datasets give counts 1234 and 1235
+eps = 1.0; grid = np.linspace(1200, 1270, 7001)
+from scipy.stats import laplace
+dens_ratio = laplace.pdf(grid, true_count, 1 / eps) / laplace.pdf(grid, true_count + 1, 1 / eps)
+print(f"ε = 1: largest ratio of output densities between neighbouring datasets {max(dens_ratio.max(), 1 / dens_ratio.min()):.4f} (the guarantee: ≤ e^ε = {math.e:.4f})")
+a, b = true_count + rng.laplace(0, 1 / eps, 2_000_000), true_count + 1 + rng.laplace(0, 1 / eps, 2_000_000)
+pa_, _ = np.histogram(a, np.arange(1225, 1245)); pb_, _ = np.histogram(b, np.arange(1225, 1245)); ok = (pa_ > 20_000) & (pb_ > 20_000)
+print(f"       empirically (2 million draws, well-populated bins): ratios between {np.min(pa_[ok] / pb_[ok]):.2f} and {np.max(pa_[ok] / pb_[ok]):.2f} "
+      f"— sampling noise around the exact limits e^-1 = {math.exp(-1):.2f} and e^1 = {math.e:.2f}")
+
+%%md
+### DP-SGD: training with a privacy guarantee
+**DP-SGD** (Abadi et al., 2016) makes every training step a Gaussian mechanism: (1) compute **per-example** gradients; (2) **clip** each to norm $C$, bounding one example's influence (the sensitivity); (3) sum, add Gaussian noise $\mathcal N(0, \sigma^2C^2 I)$, average; (4) step. A **privacy accountant** — here the Rényi-DP accountant for the subsampled Gaussian mechanism from Google's `dp_accounting` — turns (noise multiplier $\sigma$, sampling rate, number of steps) into the total $(\epsilon, \delta)$.
+
+%%code
+def dp_sgd(X, y, noise_mult, clip=1.0, epochs=30, batch=50, lr=0.05, seed=0):
+    """🔢 DP-SGD for a linear-logistic model (per-example gradients in closed form), Poisson-free fixed-size batches for simplicity."""
+    r = np.random.default_rng(seed); n, d = X.shape; w = np.zeros(d + 1); Xb = np.c_[X, np.ones(n)]; steps = 0
+    for _ in range(epochs):
+        for idx in np.array_split(r.permutation(n), n // batch):
+            p = 1 / (1 + np.exp(-Xb[idx] @ w)); g = (p - y[idx])[:, None] * Xb[idx]           # per-example gradients
+            g = g / np.maximum(1, np.linalg.norm(g, axis=1, keepdims=True) / clip)              # clip each to norm C
+            noisy = (g.sum(0) + r.normal(0, noise_mult * clip, d + 1)) / len(idx)
+            w -= lr * noisy; steps += 1
+    return w, steps
+import dp_accounting, logging; logging.getLogger("absl").setLevel(logging.ERROR)
+def epsilon_for(noise_mult, steps, q, delta=1e-5):
+    acct = dp_accounting.rdp.RdpAccountant()
+    acct.compose(dp_accounting.SelfComposedDpEvent(dp_accounting.PoissonSampledDpEvent(q, dp_accounting.GaussianDpEvent(noise_mult)), steps))
+    return acct.get_epsilon(delta)
+lin_acc = lambda w, X, y: ((np.c_[X, np.ones(len(X))] @ w > 0) == y).mean()
+for n_train in [500, 5000]:
+    Xdp, ydp = make_tabular(n_train + 1000, seed=1); Xdp_tr, ydp_tr, Xdp_te, ydp_te = Xdp[:n_train], ydp[:n_train], Xdp[n_train:], ydp[n_train:]
+    w0, _ = dp_sgd(Xdp_tr, ydp_tr, noise_mult=0.0)
+    print(f"{n_train} training examples — clipped, no noise (not private): test accuracy {lin_acc(w0, Xdp_te, ydp_te):.3f}")
+    for sigma in [1.0, 4.0, 16.0]:
+        w, steps = dp_sgd(Xdp_tr, ydp_tr, noise_mult=sigma)
+        print(f"   DP-SGD noise multiplier {sigma:>4}: test accuracy {lin_acc(w, Xdp_te, ydp_te):.3f} | privacy ε = {epsilon_for(sigma, steps, 50 / n_train):6.2f} at δ = 1e-5 ({steps} steps)")
+
+%%md
+More noise → smaller $\epsilon$ (stronger privacy) → eventually lower accuracy: the **privacy–utility trade-off**. The dataset size changes everything: with 500 examples, strong privacy costs several accuracy points; with 5,000, even stronger privacy (smaller $\epsilon$, because each example is sampled less often and its influence is diluted) costs almost nothing on this simple model. That is why DP works well for large-scale statistics and keyboard models and is hard for small datasets and large models. (Our accounting assumes Poisson subsampling at rate batch/n, the standard analysis; we sample fixed-size shuffled batches, a common simplification.)
+
+## 3. Federated learning
+
+When data can't leave devices or institutions (phones, hospitals), **federated learning** moves the model to the data. **FedAvg** (McMahan et al., 2017): each round, the server sends the current model to a subset of clients; each trains a few local epochs on its own data; the server **averages** the returned weights (weighted by client data size). Raw data never moves — though updates can still leak information, so FL is combined with secure aggregation and DP.
+
+The hard part is **heterogeneity**: when clients' data differ (each phone's user writes differently; each hospital sees different patients), local training pulls models in different directions (**client drift**). Below: 10 clients, with data split either IID or **non-IID** (each client holds only two digit classes).
+
+%%code
+def split_clients(X, y, n_clients=10, iid=True, seed=0):
+    r = np.random.default_rng(seed)
+    if iid: parts = np.array_split(r.permutation(len(X)), n_clients)
+    else:
+        order = np.argsort(y, kind="stable"); shards = np.array_split(order, 2 * n_clients); ids = r.permutation(2 * n_clients)
+        parts = [np.concatenate([shards[ids[2 * i]], shards[ids[2 * i + 1]]]) for i in range(n_clients)]
+    return [(X[p], y[p]) for p in parts]
+def fedavg(clients, rounds=30, local_epochs=2, frac=0.5, lr=1e-3, seed=0, prox_mu=0.0):
+    torch.manual_seed(seed); r = np.random.default_rng(seed); global_m = SmallCNN(); history = []
+    for _ in range(rounds):
+        chosen = r.choice(len(clients), max(1, int(frac * len(clients))), replace=False); states, sizes = [], []
+        for c in chosen:
+            local = copy.deepcopy(global_m); opt = torch.optim.Adam(local.parameters(), lr); Xc, yc = clients[c]; g_params = [p.detach().clone() for p in global_m.parameters()]
+            for _ in range(local_epochs):
+                for idx in torch.randperm(len(Xc)).split(32):
+                    loss = F.cross_entropy(local(Xc[idx]), yc[idx])
+                    if prox_mu: loss = loss + prox_mu / 2 * sum(((p - g) ** 2).sum() for p, g in zip(local.parameters(), g_params))   # FedProx
+                    opt.zero_grad(); loss.backward(); opt.step()
+            states.append(local.state_dict()); sizes.append(len(Xc))
+        w = np.array(sizes) / sum(sizes)
+        global_m.load_state_dict({k: sum(wi * s[k] for wi, s in zip(w, states)) for k in states[0]}); global_m.eval()
+        history.append(acc(global_m, Xte_t, yte_t))
+    return global_m, history
+t0 = time.time(); fl = {}
+for name, iid, mu in [("IID clients, FedAvg", True, 0.0), ("non-IID clients (2 classes each), FedAvg", False, 0.0), ("non-IID clients, FedProx μ=0.1", False, 0.1)]:
+    _, hist = fedavg(split_clients(Xtr_t, ytr_t, iid=iid), prox_mu=mu); fl[name] = hist
+    print(f"{name:>42}: test accuracy after 5 / 15 / 30 rounds: {hist[4]:.3f} / {hist[14]:.3f} / {hist[29]:.3f}")
+print(f"{'centralised training (reference)':>42}: {acc(base, Xte_t, yte_t):.3f} | ({time.time() - t0:.0f} s)")
+for name, h in fl.items(): plt.plot(range(1, 31), h, label=name)
+plt.axhline(acc(base, Xte_t, yte_t), c="k", ls=":", label="centralised"); plt.xlabel("communication round"); plt.ylabel("test accuracy"); plt.legend(fontsize=7); plt.show()
+
+%%md
+With IID clients FedAvg approaches centralised accuracy within a few rounds. With non-IID clients — each seeing two digits — progress is slower and noisier, because each local model drifts towards "everything is a 3 or a 7" and the average of drifted models is worse than a model trained on everything. **FedProx** adds a penalty $\frac\mu2\lVert w - w_{global}\rVert^2$ to keep local models near the global one; SCAFFOLD corrects drift with control variates. How much they help depends on the setting — measure, as here.
+
+## 4. Fairness
+
+A model can be accurate on average and still systematically worse for a group — because of biased historical labels, groups that are under-represented, or features that act as **proxies** for a protected attribute. Common group-fairness criteria (for a binary decision $\hat Y$, outcome $Y$, group $A$):
+| Criterion | Requires | Means |
+|---|---|---|
+| **demographic parity** | $P(\hat Y = 1 \mid A)$ equal | equal selection rates |
+| **equal opportunity** | $P(\hat Y = 1 \mid Y = 1, A)$ equal | equal true-positive rates |
+| **equalised odds** | equal TPR **and** FPR | equal error rates both ways |
+| **calibration within groups** | $P(Y = 1 \mid \text{score} = s, A)$ equal | a score means the same for everyone |
+
+**Impossibility** (Kleinberg et al., 2016; Chouldechova, 2017): when base rates differ between groups, a classifier can't satisfy calibration and equal error rates at the same time (except in trivial cases). Choosing a criterion is a value judgement about the application, not a technical detail.
+
+The data: a synthetic lending dataset where group B has a lower base rate of repayment *and* historical labels that under-record its repayments, plus a "postcode" feature correlated with group.
+
+%%code
+def lending(n, seed=0):
+    r = np.random.default_rng(seed); A = (r.random(n) < 0.35).astype(int)                     # A=1: group B (minority)
+    skill = r.normal(0, 1, n) - 0.4 * A; income = skill + r.normal(0, 0.7, n); postcode = A + r.normal(0, 0.5, n); history = skill + r.normal(0, 0.8, n)
+    y_true = (r.random(n) < 1 / (1 + np.exp(-(1.5 * skill)))).astype(int)                     # who would actually repay
+    y_label = np.where((A == 1) & (y_true == 1) & (r.random(n) < 0.25), 0, y_true)             # biased labels: 25% of group B's repayments recorded as defaults
+    return np.c_[income, history, postcode], A, y_true, y_label
+from sklearn.linear_model import LogisticRegression
+Xf, Af, yf_true, yf_lab = lending(20000)
+Xf_te, Af_te, yf_true_te, yf_lab_te = lending(20000, seed=1)
+def group_report(name, decision, scores=None, y=yf_true_te, A=Af_te):
+    out = {}
+    for g in (0, 1):
+        m = A == g; d, yy = decision[m], y[m]
+        out[g] = dict(sel=d.mean(), tpr=d[yy == 1].mean(), fpr=d[yy == 0].mean(), acc=(d == yy).mean())
+    print(f"{name:>44}: selection rate A {out[0]['sel']:.2f} / B {out[1]['sel']:.2f} | TPR {out[0]['tpr']:.2f} / {out[1]['tpr']:.2f} | "
+          f"FPR {out[0]['fpr']:.2f} / {out[1]['fpr']:.2f} | accuracy {(decision == y).mean():.3f}")
+    return out
+print(f"base rate of true repayment: group A {yf_true_te[Af_te == 0].mean():.2f}, group B {yf_true_te[Af_te == 1].mean():.2f} "
+      f"| recorded (biased) labels for group B: {yf_lab_te[Af_te == 1].mean():.2f}")
+full = LogisticRegression().fit(np.c_[Xf, Af], yf_lab); s_full = full.predict_proba(np.c_[Xf_te, Af_te])[:, 1]
+blind = LogisticRegression().fit(Xf, yf_lab); s_blind = blind.predict_proba(Xf_te)[:, 1]
+no_proxy = LogisticRegression().fit(Xf[:, :2], yf_lab); s_np = no_proxy.predict_proba(Xf_te[:, :2])[:, 1]
+print("evaluated against TRUE repayment:")
+group_report("uses group attribute", (s_full > 0.5).astype(int))
+group_report("'fairness through unawareness' (drop group)", (s_blind > 0.5).astype(int))
+group_report("drop group and the postcode proxy", (s_np > 0.5).astype(int))
+clean = LogisticRegression().fit(Xf[:, :2], yf_true); s_clean = clean.predict_proba(Xf_te[:, :2])[:, 1]
+_ = group_report("same features, trained on unbiased labels", (s_clean > 0.5).astype(int))
+
+%%md
+Dropping the group attribute ("fairness through unawareness") does little while a **proxy** (postcode) carries the same information. Dropping the proxy helps, but the model has still learned from **biased labels** that under-record group B's repayments — so it under-approves group B even among people who would repay (lower TPR). Only fixing the labels removes that part, which in practice means fixing data collection, not the algorithm. Next: **post-processing** with group-specific thresholds (Hardt et al., 2016) to equalise TPR, and what it costs.
+
+%%code
+def threshold_for_tpr(scores, y, target):
+    pos = np.sort(scores[y == 1]); return pos[int((1 - target) * len(pos))]
+s = s_np; target_tpr = (s[(Af_te == 0) & (yf_true_te == 1)] > 0.5).mean()
+thr = {0: 0.5, 1: threshold_for_tpr(s[Af_te == 1], yf_true_te[Af_te == 1], target_tpr)}
+dec = np.where(Af_te == 1, s > thr[1], s > thr[0]).astype(int)
+print(f"group-specific thresholds (A {thr[0]:.2f}, B {thr[1]:.2f}) chosen to equalise TPR — note: in practice fitted on a validation set, here on the test set for illustration:")
+group_report("equal opportunity by post-processing", dec)
+dec_dp = np.where(Af_te == 1, s > np.quantile(s[Af_te == 1], 1 - (s[Af_te == 0] > 0.5).mean()), s > 0.5).astype(int)
+group_report("demographic parity by post-processing", dec_dp)
+def calib_by_group(scores, y, A, lo=0.6, hi=0.7):
+    return [y[(A == g) & (scores >= lo) & (scores < hi)].mean() for g in (0, 1)]
+cg = calib_by_group(s_clean, yf_true_te, Af_te)
+print(f"calibration of the unbiased-label model: among people scored 0.6–0.7, true repayment rate A {cg[0]:.2f}, B {cg[1]:.2f} (calibrated for both)")
+o = group_report("…and its error rates at threshold 0.5", (s_clean > 0.5).astype(int))
+print("→ with different base rates, the calibrated model has unequal TPR/FPR: the impossibility result in action")
+
+%%md
+Equalising TPR with a lower threshold for group B closes the opportunity gap at a small cost in overall accuracy and a higher FPR for B; demographic parity equalises selection rates instead, which changes the error rates differently. And the unbiased model shows the impossibility result directly: it is **calibrated** in both groups, yet because the base rates differ its TPR and FPR differ. There is no setting that satisfies every criterion; the right one depends on what a mistake costs whom.
+
+## 5. Continual learning
+
+Train a network on task 1, then on task 2 only, and it typically **forgets** task 1 — **catastrophic forgetting** (McCloskey & Cohen, 1989): nothing in the second training run protects the weights task 1 depended on. (Notebook 41 saw the same with LLM fine-tuning.) Three families of fixes:
+- **replay**: keep a small buffer of old examples and mix them into new training (or generate them);
+- **regularisation**: **EWC** (Kirkpatrick et al., 2017) penalises changing weights that were important for old tasks, with importance = the diagonal **Fisher information** $F_i = \mathbb E[(\partial \log p / \partial \theta_i)^2]$: loss $+ \frac{\lambda}{2}\sum_i F_i(\theta_i - \theta_i^*)^2$;
+- **architecture**: separate heads or parameters per task.
+
+Task 1: digits 0–4. Task 2: digits 5–9. One 10-way classifier ("class-incremental", the hard setting).
+
+%%code
+m1 = (yd_tr < 5); m2 = ~m1; t1 = (yd_te < 5); t2 = ~t1
+X1, y1, X2, y2 = Xtr_t[torch.tensor(m1)], ytr_t[torch.tensor(m1)], Xtr_t[torch.tensor(m2)], ytr_t[torch.tensor(m2)]
+def report_cl(name, model):
+    a1, a2 = acc(model, Xte_t[torch.tensor(t1)], yte_t[torch.tensor(t1)]), acc(model, Xte_t[torch.tensor(t2)], yte_t[torch.tensor(t2)])
+    print(f"{name:>36}: task 1 (0–4) {a1:.3f} | task 2 (5–9) {a2:.3f} | average {(a1 + a2) / 2:.3f}")
+def fisher_diag(model, X, y, n=300):
+    F_ = [torch.zeros_like(p) for p in model.parameters()]
+    for i in range(min(n, len(X))):
+        model.zero_grad(); logp = F.log_softmax(model(X[i:i + 1]), 1); k = torch.distributions.Categorical(logits=logp).sample()
+        logp[0, k].backward()
+        for f, p in zip(F_, model.parameters()): f += p.grad.detach() ** 2
+    return [f / min(n, len(X)) for f in F_]
+def train_task2(model, mode, lam=2000.0, buffer=200, epochs=30, seed=0):
+    torch.manual_seed(seed); opt = torch.optim.Adam(model.parameters(), 1e-3); model.train()
+    if mode == "ewc": Fi = fisher_diag(model, X1, y1); anchor = [p.detach().clone() for p in model.parameters()]
+    if mode == "replay": r = np.random.default_rng(seed); keep = torch.tensor(r.choice(len(X1), buffer, replace=False)); Xb, yb = X1[keep], y1[keep]
+    for _ in range(epochs):
+        for idx in torch.randperm(len(X2)).split(64):
+            xb, ybt = X2[idx], y2[idx]
+            if mode == "replay":
+                j = torch.randint(0, len(Xb), (len(idx) // 2,)); xb, ybt = torch.cat([xb, Xb[j]]), torch.cat([ybt, yb[j]])
+            loss = F.cross_entropy(model(xb), ybt)
+            if mode == "ewc": loss = loss + lam / 2 * sum((f * (p - a) ** 2).sum() for f, p, a in zip(Fi, model.parameters(), anchor))
+            opt.zero_grad(); loss.backward(); opt.step()
+    return model.eval()
+t0 = time.time(); after1 = train(SmallCNN(), X1, y1)
+report_cl("after task 1 only", after1)
+for name, mode in [("then task 2, plain fine-tuning", "plain"), ("then task 2 with EWC", "ewc"), ("then task 2 with a 200-image replay buffer", "replay")]:
+    report_cl(name, train_task2(copy.deepcopy(after1), mode))
+report_cl("joint training on both (upper bound)", train(SmallCNN(), Xtr_t, ytr_t)); print(f"({time.time() - t0:.0f} s)")
+
+%%md
+Plain fine-tuning on task 2 wipes out task 1 — in class-incremental learning the new output units simply win every prediction. A small **replay** buffer (200 old images, ~22% of task 1) recovers most of the lost accuracy and is the strongest simple baseline in practice. **EWC** doesn't help at all here: it protects the weights that mattered for task 1, but in the class-incremental setting the failure isn't only drifting features — the output layer is trained to favour classes 5–9 and never sees old and new classes together, so the new classes win every prediction. Replay fixes that directly. EWC does better when tasks have separate heads (task-incremental learning), or with a much larger λ at a cost to the new task.
+
+## 6. Calibration
+
+A classifier's confidence should match its accuracy: of all predictions made with 80% confidence, about 80% should be right. Modern deep networks are often **over-confident** (Guo et al., 2017) — especially when trained long on little data, as below (100 images). Measure with a **reliability diagram** and the **expected calibration error** $\mathrm{ECE} = \sum_b \frac{|B_b|}{n}\,|\mathrm{acc}(B_b) - \mathrm{conf}(B_b)|$; fix cheaply with **temperature scaling**: divide the logits by a single scalar $T$ fitted on validation data — accuracy is unchanged (the argmax doesn't move), only confidence.
+
+%%code
+def ece(probs, y, n_bins=10):
+    conf, pred = probs.max(1), probs.argmax(1); bins = np.linspace(0, 1, n_bins + 1); e = 0
+    for lo, hi in zip(bins[:-1], bins[1:]):
+        m = (conf > lo) & (conf <= hi)
+        if m.any(): e += m.mean() * abs((pred[m] == y[m]).mean() - conf[m].mean())
+    return e
+# an over-confident model: train for a long time on very little data
+Xs_tr, ys_tr = Xtr_t[:100], ytr_t[:100]; overconf = train(SmallCNN(), Xs_tr, ys_tr, epochs=300)
+Xval, yval, Xcal_te, ycal_te = Xte_t[:270], yte_t[:270], Xte_t[270:], yte_t[270:]
+with torch.no_grad(): logit_val, logit_te = overconf(Xval), overconf(Xcal_te)
+T = torch.ones(1, requires_grad=True); optT = torch.optim.LBFGS([T], lr=0.1, max_iter=200)
+def closure(): optT.zero_grad(); l = F.cross_entropy(logit_val / T, yval); l.backward(); return l
+optT.step(closure)
+for name, temp in [("before temperature scaling", 1.0), (f"after (T = {T.item():.2f}, fitted on validation)", T.item())]:
+    p = F.softmax(logit_te / temp, 1).numpy()
+    print(f"{name:>42}: accuracy {(p.argmax(1) == ycal_te.numpy()).mean():.3f} | mean confidence {p.max(1).mean():.3f} | ECE {ece(p, ycal_te.numpy()):.3f} | "
+          f"log-loss {F.cross_entropy(logit_te / temp, ycal_te).item():.3f}")
+
+%%md
+## Pitfalls
+- **Evaluating robustness with FGSM only**, or against non-adaptive attacks: use PGD and adaptive attacks.
+- **"We removed names, so it's private"**: models and aggregates leak membership; only DP gives guarantees. Report $\epsilon$ **and** $\delta$, and how they were accounted.
+- **Assuming federated = private**: updates leak; add secure aggregation and DP.
+- **Ignoring client heterogeneity** in FL experiments: IID splits flatter every method.
+- **"Fairness through unawareness"**: proxies carry the attribute; biased labels carry the bias.
+- **Optimising one fairness metric without looking at the others**, or without asking which errors matter.
+- **Fine-tuning sequentially without measuring old tasks**.
+- **Trusting predicted probabilities without checking calibration**; recalibrate on held-out data.
+
+## Exercises
+
+**1.** Evaluate the adversarially trained model against PGD with **100** steps at ε = 0.2. Does robust accuracy hold? (If it dropped a lot, the defence was weaker than PGD-20 suggested.)
+
+**2.** In DP-SGD, keep σ = 1 but train for 10 instead of 30 epochs. What happens to ε and accuracy?
+
+**3.** In continual learning, vary the replay buffer: 20, 50 and 500 images. Plot average accuracy against buffer size.
+
+%%code
+# Exercise 1
+print(f"Ex 1: robust model, ε = 0.2 — PGD-20 {acc(robust, pgd(robust, Xte_t, yte_t, 0.2, steps=20), yte_t):.3f} | PGD-100 {acc(robust, pgd(robust, Xte_t, yte_t, 0.2, steps=100), yte_t):.3f}")
+
+# Exercise 2
+for ep in [10, 30]:
+    w, steps = dp_sgd(Xdp_tr, ydp_tr, noise_mult=1.0, epochs=ep)
+    print(f"Ex 2: σ = 1, {ep} epochs: accuracy {lin_acc(w, Xdp_te, ydp_te):.3f}, ε = {epsilon_for(1.0, steps, 50 / 5000):.2f}")
+
+# Exercise 3
+for b in [20, 50, 500]:
+    mdl = train_task2(copy.deepcopy(after1), "replay", buffer=min(b, len(X1)))
+    a1, a2 = acc(mdl, Xte_t[torch.tensor(t1)], yte_t[torch.tensor(t1)]), acc(mdl, Xte_t[torch.tensor(t2)], yte_t[torch.tensor(t2)])
+    print(f"Ex 3: replay buffer {b:>3} images: task 1 {a1:.3f}, task 2 {a2:.3f}, average {(a1 + a2) / 2:.3f}")
+
+%%md
+## Key takeaways
+- **Adversarial examples**: small $L_\infty$ perturbations break standard models; PGD ≫ FGSM; **adversarial training** buys robustness for its threat model at some clean-accuracy cost; beware gradient masking.
+- **Privacy**: overfit models leak membership; **differential privacy** bounds what any attacker can learn; **DP-SGD** = per-example clipping + Gaussian noise + an accountant; privacy costs accuracy, less with more data.
+- **Federated learning**: FedAvg trains without centralising data; **non-IID** clients cause drift (FedProx, SCAFFOLD); FL alone is not privacy.
+- **Fairness**: metrics conflict when base rates differ (impossibility); proxies defeat unawareness; biased labels need data fixes; post-processing trades accuracy and one metric for another.
+- **Continual learning**: sequential training forgets; **replay** is the strong baseline; **EWC** helps most with separate heads.
+- **Calibration**: measure ECE; **temperature scaling** fixes over-confidence without changing accuracy.
+
+**Interview track:** `Advanced_Topics_Notes.md` Part 3 · next batch: efficient architectures, speech and audio, classical methods.

@@ -1,0 +1,333 @@
+%%md
+# 51 · Efficient and Modern Architectures — FlashAttention-Style Tiling, Mixture of Experts, State-Space Models, Pruning, Distillation and Low-Rank Factorisation
+
+Bigger models are better, but compute, memory and latency are finite. This notebook covers the main ideas used to get more out of each FLOP and each byte:
+
+| Section | Idea | Saves |
+|---|---|---|
+| 1 | **Tiled attention with an online softmax** (the core of FlashAttention) | memory: never materialise the $N \times N$ attention matrix |
+| 2 | **Mixture of Experts** (MoE): many experts, route each input to a few | compute per token, at a fixed parameter count |
+| 3 | **State-space models** (S4/Mamba family): linear-time sequence models | $O(N)$ time and constant memory per generated token |
+| 4 | **Pruning**: remove weights or whole channels | parameters, and (if structured) compute |
+| 5 | **Knowledge distillation**: a small student learns from a big teacher | inference cost |
+| 6 | **Low-rank factorisation** and **depthwise-separable convolutions** | parameters and FLOPs |
+| 7 | The landscape (quantisation, speculative decoding and serving are in notebooks 17, 33, 41) | |
+
+Prerequisites: notebooks 16 (attention), 17 (LoRA, quantisation), 33 (serving), 43 (convolution and the LTI view of filters).
+
+%%code
+import copy, math, time
+import numpy as np
+import matplotlib.pyplot as plt
+import torch
+from torch import nn
+import torch.nn.functional as F
+from sklearn.datasets import load_digits
+from sklearn.model_selection import train_test_split
+plt.rcParams["figure.figsize"] = (6, 3.4); plt.rcParams["axes.grid"] = True; plt.rcParams["grid.alpha"] = 0.3
+torch.set_num_threads(2); torch.manual_seed(0); rng = np.random.default_rng(0)
+
+%%md
+## 1. Attention without the $N \times N$ matrix: tiling and the online softmax
+
+Standard attention computes $S = QK^\top/\sqrt d$ ($N\times N$), $P = \mathrm{softmax}(S)$, $O = PV$. For long sequences the $N\times N$ intermediates dominate memory — and on GPUs, moving them between slow high-bandwidth memory and fast on-chip memory dominates **time**. **FlashAttention** (Dao et al., 2022) computes the same result **exactly** by processing $K, V$ in blocks that fit in fast memory, keeping for each query a running maximum $m$, a running normaliser $\ell$ and a running output:
+$$ m' = \max(m, \max_j s_j),\quad \ell' = e^{m - m'}\ell + \sum_j e^{s_j - m'},\quad o' = e^{m-m'}o + \sum_j e^{s_j - m'} v_j, $$
+dividing by $\ell$ at the end. This **online softmax** (Milakov & Gimelshein, 2018) rescales earlier partial sums whenever a new maximum appears, so no row of $S$ is ever stored in full.
+
+%%code
+def online_softmax_weighted_sum_py(scores, values):
+    """🐍 Σ softmax(scores)_j · values_j in one pass, never storing the softmax."""
+    m, l, o = -math.inf, 0.0, 0.0
+    for s, v in zip(scores, values):
+        m_new = max(m, s); scale = math.exp(m - m_new) if m > -math.inf else 0.0
+        l = l * scale + math.exp(s - m_new); o = o * scale + math.exp(s - m_new) * v; m = m_new
+    return o / l
+s_ = rng.normal(0, 5, 1000); v_ = rng.normal(size=1000)
+print(f"🐍 one-pass online softmax: {online_softmax_weighted_sum_py(s_.tolist(), v_.tolist()):.10f} | two-pass reference: {np.exp(s_ - s_.max()) @ v_ / np.exp(s_ - s_.max()).sum():.10f}")
+
+def attention_naive(Q, K, V):
+    S = Q @ K.T / math.sqrt(Q.shape[1]); P = np.exp(S - S.max(1, keepdims=True)); P /= P.sum(1, keepdims=True); return P @ V
+def attention_tiled(Q, K, V, block=128):
+    """🔢 Exact attention, K/V processed in blocks with a running max and normaliser per query (FlashAttention's forward pass)."""
+    N, d = Q.shape; m = np.full(N, -np.inf); l = np.zeros(N); O = np.zeros((N, V.shape[1]))
+    for j in range(0, K.shape[0], block):
+        S = Q @ K[j:j + block].T / math.sqrt(d)                                              # an N × block tile only
+        m_new = np.maximum(m, S.max(1)); scale = np.exp(m - m_new); P = np.exp(S - m_new[:, None])
+        l = l * scale + P.sum(1); O = O * scale[:, None] + P @ V[j:j + block]; m = m_new
+    return O / l[:, None]
+N, d = 2048, 64; Q, K, V = (rng.normal(size=(N, d)).astype(np.float32) for _ in range(3))
+print("tiled attention = standard attention:", np.allclose(attention_tiled(Q, K, V), attention_naive(Q, K, V), atol=1e-5))
+for N_ in [1024, 4096, 16384, 65536]:
+    print(f"N = {N_:>6}: N×N score matrix {N_ * N_ * 4 / 2**20:>9,.0f} MB (fp32) vs a 128-wide tile {N_ * 128 * 4 / 2**20:6.1f} MB")
+for N_ in [512, 2048, 4096]:
+    q, k, v = (torch.randn(1, 8, N_, 64) for _ in range(3)); t0 = time.perf_counter()
+    S = (q @ k.transpose(-1, -2)) / 8; out1 = S.softmax(-1) @ v; t1 = time.perf_counter(); out2 = F.scaled_dot_product_attention(q, k, v); t2 = time.perf_counter()
+    print(f"N = {N_}: naive PyTorch attention {1e3 * (t1 - t0):6.1f} ms | F.scaled_dot_product_attention (fused) {1e3 * (t2 - t1):6.1f} ms | same output {torch.allclose(out1, out2, atol=1e-4)}")
+
+%%md
+The tiled computation gives the same numbers with memory linear in $N$. Even on this CPU, PyTorch's fused `scaled_dot_product_attention` is about 2× faster than the naive three-step version at N = 512 and about 4× at N = 2,048–4,096; on GPUs, where attention is limited by memory traffic rather than arithmetic, fused tiled kernels (FlashAttention 1–3) are several times faster and made 100k-token contexts practical. The backward pass recomputes tiles instead of storing $P$ — trading cheap FLOPs for expensive memory. Related ideas: **paged KV caches** (notebook 33), sliding-window and sparse attention, and linear attention (a kernel trick that removes the softmax and the quadratic term, at some quality cost).
+
+## 2. Mixture of Experts
+
+A **sparse MoE layer** replaces one feed-forward block with $E$ **experts** and a small **router** (gate). For each token the router picks the top-$k$ experts (often $k$ = 1 or 2), and the output is their gate-weighted sum. Parameters grow with $E$; compute per token grows only with $k$. Switch Transformer, Mixtral (8 experts, top-2: ~47 B parameters, ~13 B active per token) and DeepSeek-V3 (256 routed experts + shared experts) use this.
+
+The classic failure is **collapse**: the router sends most tokens to a few experts, which then improve fastest and attract even more tokens; the rest are wasted. The standard fix is an **auxiliary load-balancing loss** (Switch Transformer): $\mathcal L_{aux} = E\sum_e f_e\,\bar p_e$, where $f_e$ is the fraction of tokens routed to expert $e$ and $\bar p_e$ its average router probability — minimised when both are uniform. (DeepSeek-V3 instead adjusts per-expert routing biases.)
+
+The task: inputs come from 16 regions, each with its own classification rule — a problem where specialised experts help.
+
+%%code
+D_IN, N_CLS, N_REG = 16, 10, 16
+g_ = torch.Generator().manual_seed(0); centers = torch.randn(N_REG, D_IN, generator=g_) * 3; rules = torch.randn(N_REG, D_IN, N_CLS, generator=g_)
+def region_batch(n, seed=None):
+    gg = torch.Generator().manual_seed(seed) if seed is not None else None
+    r_ = torch.randint(0, N_REG, (n,), generator=gg); x = centers[r_] + torch.randn(n, D_IN, generator=gg)
+    return x, torch.einsum("nd,ndk->nk", x - centers[r_], rules[r_]).argmax(1)
+def ffn(h): return nn.Sequential(nn.Linear(D_IN, h), nn.ReLU(), nn.Linear(h, h), nn.ReLU(), nn.Linear(h, N_CLS))
+class Dense(nn.Module):
+    def __init__(self, h): super().__init__(); self.f = ffn(h)
+    def forward(self, x): return self.f(x), None
+class MoE(nn.Module):
+    def __init__(self, n_experts=8, h=64, k=1):
+        super().__init__(); self.k, self.E = k, n_experts; self.gate = nn.Linear(D_IN, n_experts); self.experts = nn.ModuleList([ffn(h) for _ in range(n_experts)])
+    def forward(self, x):
+        probs = self.gate(x).softmax(1); top_p, top_i = probs.topk(self.k, 1); out = torch.zeros(len(x), N_CLS)
+        for e in range(self.E):
+            for j in range(self.k):
+                m = top_i[:, j] == e
+                if m.any(): out[m] += top_p[m, j:j + 1] * self.experts[e](x[m])            # only the chosen experts run
+        frac = F.one_hot(top_i[:, 0], self.E).float().mean(0)
+        return out, (self.E * (frac * probs.mean(0)).sum(), frac)
+def train_moe(model, aux_weight=0.0, steps=3000, seed=0):
+    torch.manual_seed(seed); opt = torch.optim.Adam(model.parameters(), 2e-3)
+    for _ in range(steps):
+        x, y = region_batch(256); out, extra = model(x); loss = F.cross_entropy(out, y) + (aux_weight * extra[0] if extra is not None else 0)
+        opt.zero_grad(); loss.backward(); opt.step()
+    xt, yt = region_batch(5000, seed=99)
+    with torch.no_grad(): out, extra = model(xt)
+    return (out.argmax(1) == yt).float().mean().item(), (extra[1].numpy() if extra is not None else None)
+def active_params(m):
+    if isinstance(m, Dense): return sum(p.numel() for p in m.parameters())
+    return sum(p.numel() for p in m.gate.parameters()) + m.k * sum(p.numel() for p in m.experts[0].parameters())
+t0 = time.time()
+for name, make, aux in [("dense, hidden 64", lambda: Dense(64), 0.0), ("dense, hidden 512", lambda: Dense(512), 0.0),
+                        ("MoE 8 × hidden 64, top-1, no balancing", lambda: MoE(), 0.0), ("MoE 8 × hidden 64, top-1, aux loss 0.1", lambda: MoE(), 0.1),
+                        ("MoE 8 × hidden 64, top-1, aux loss 1.0", lambda: MoE(), 1.0)]:
+    m = make(); a, frac = train_moe(m, aux)
+    print(f"{name:>39}: accuracy {a:.3f} | parameters {sum(p.numel() for p in m.parameters()):>7,} (active per input {active_params(m):>6,})"
+          + ("" if frac is None else f" | share of inputs per expert {[round(float(f_), 2) for f_ in frac]}"))
+print(f"({time.time() - t0:.0f} s)")
+
+%%md
+At the **same compute per input** as the small dense network, the MoE is far more accurate — it has 8× the parameters, and different experts specialise in different regions — approaching a dense network with 8× the hidden width (≈ 50× the compute). Without balancing, some experts receive no inputs at all (wasted parameters, and in a distributed system, idle devices); the auxiliary loss spreads the load. Practical costs of MoE: all experts must be held in memory, the routing makes batches uneven (capacity limits and token dropping), and training can be unstable — which is why MoE shines in large-scale serving where memory is plentiful and FLOPs are the bottleneck.
+
+## 3. State-space models
+
+Attention costs $O(N^2)$ to train and keeps a KV cache that grows with every generated token. **State-space models** process a sequence with a fixed-size hidden state, like an RNN, but in a form that trains in parallel. The continuous-time model $h'(t) = Ah(t) + Bx(t)$, $y = Ch$, discretised with step $\Delta$, gives the **linear recurrence**
+$$ h_t = \bar A h_{t-1} + \bar B x_t,\qquad y_t = C h_t,\qquad \bar A = e^{\Delta A},\ \bar B \approx \Delta B. $$
+If $\bar A, \bar B, C$ are the same at every step (a **linear time-invariant** system — notebook 43), unrolling gives a **convolution**: $y = K * x$ with kernel $K_k = C\bar A^k\bar B$. So an LTI SSM can be trained as a long convolution (in parallel, with the FFT: $O(N\log N)$) and run as a recurrence at inference ($O(1)$ per token). S4 (Gu et al., 2021) made this work with structured $A$ matrices that capture long-range dependencies.
+
+%%code
+def ssm_recurrent(x, a, b, c):
+    """🔢 Diagonal LTI SSM, one channel: h_t = a ⊙ h_{t-1} + b x_t, y_t = c · h_t (state size n = len(a))."""
+    h = np.zeros(len(a)); y = np.empty(len(x))
+    for t, xt in enumerate(x): h = a * h + b * xt; y[t] = c @ h
+    return y
+def ssm_convolution(x, a, b, c):
+    """The same system as one convolution with kernel K_k = c · (a^k ⊙ b), computed by FFT."""
+    N = len(x); K = (c * b) @ (a[:, None] ** np.arange(N)[None, :])
+    n_fft = 1 << (2 * N - 1).bit_length(); return np.fft.irfft(np.fft.rfft(x, n_fft) * np.fft.rfft(K, n_fft), n_fft)[:N]
+n_state = 16; a = rng.uniform(0.8, 0.999, n_state); b, c = rng.normal(size=n_state), rng.normal(size=n_state); x = rng.normal(size=4096)
+t0 = time.perf_counter(); y_rec = ssm_recurrent(x, a, b, c); t1 = time.perf_counter(); y_conv = ssm_convolution(x, a, b, c); t2 = time.perf_counter()
+print(f"recurrence = convolution: {np.allclose(y_rec, y_conv, atol=1e-6)} | sequential recurrence {1e3 * (t1 - t0):.1f} ms vs parallel FFT convolution {1e3 * (t2 - t1):.1f} ms (N = 4096)")
+print("memory to generate token N, per layer and channel:")
+for N_ in [1_000, 100_000]:
+    print(f"   N = {N_:>7,}: SSM state {n_state} numbers | attention KV cache {2 * N_ * 64:,} numbers (keys + values, head dim 64)")
+
+%%md
+### Why selectivity matters (Mamba)
+An LTI system treats every input the same way: its memory of a token fades by the same factor $\bar A$ per step whether the following tokens are important or filler. Language needs **content-dependent** memory — remember the name, ignore the "um"s. **Mamba** (Gu & Dao, 2023) makes $\Delta$, $B$ and $C$ **functions of the current input**: a small $\Delta_t$ means "this token barely changes the state" ($\bar A = e^{\Delta A} \approx I$: keep everything), a large $\Delta_t$ means "reset towards this token". The system is no longer a convolution, so Mamba uses a hardware-aware **parallel scan** instead of the FFT.
+
+A minimal illustration: remember one important value across a gap of $g$ filler tokens. The LTI state decays as $\bar a^{\,g}$; a selective state sets $\Delta \approx 0$ on filler and keeps the value.
+
+%%code
+def recall_after_gap(gap, selective, a_cont=-1.0, dt_keep=1.0, dt_filler=0.001):
+    """Write value 1.0, then `gap` filler tokens (value 0), then read the state. LTI: fixed Δ; selective: tiny Δ on filler tokens."""
+    h = 0.0
+    seq = [(1.0, True)] + [(0.0, False)] * gap
+    for val, important in seq:
+        dt = dt_keep if (important or not selective) else dt_filler
+        A_bar = math.exp(dt * a_cont); h = A_bar * h + dt * val
+    return h / dt_keep
+for gap in [1, 10, 100, 1000]:
+    print(f"gap of {gap:>4} filler tokens: LTI state keeps {recall_after_gap(gap, False):.2e} of the value | selective state keeps {recall_after_gap(gap, True):.3f}")
+
+%%md
+With a fixed step the memory of the important token is essentially gone after ten filler tokens; with an input-dependent step it decays far more slowly (0.905 left after 100 filler tokens). It does fade eventually — 0.368 after 1,000, because the filler step is small, not zero — and a learned model sets that trade-off per token. Learned, that's the mechanism that lets Mamba solve "selective copying" and associative-recall tasks that LTI SSMs fail at long lengths, while keeping linear time and a constant-size state. In practice the strongest long-context models are often **hybrids** — mostly Mamba/linear-recurrence layers with a few attention layers (Jamba, Zamba, Griffin) — because attention remains better at exact retrieval from far back.
+
+## 4. Pruning
+
+Trained networks are heavily over-parameterised; many weights can be removed with little loss. **Magnitude pruning** zeros the smallest weights (globally or per layer), then **fine-tunes** to recover; at extreme sparsity, repeating prune → fine-tune with gradually increasing sparsity works better than one big cut (exercise 2). Two kinds:
+- **unstructured**: individual weights → high sparsity, but only faster with sparse kernels/hardware (NVIDIA's 2:4 sparsity is the practical middle ground);
+- **structured**: whole neurons, channels or attention heads → a genuinely smaller dense model that's faster everywhere, but usually less sparsity for the same accuracy.
+
+(The **lottery ticket hypothesis** — Frankle & Carbin, 2019 — observes that sparse subnetworks, rewound to their early weights, can train to full accuracy.)
+
+%%code
+digits = load_digits(); Xd = torch.tensor(digits.data / 16.0, dtype=torch.float32); yd = torch.tensor(digits.target)
+Xtr, Xte, ytr, yte = train_test_split(Xd, yd, test_size=0.3, random_state=0, stratify=yd)
+def mlp(h=256): return nn.Sequential(nn.Linear(64, h), nn.ReLU(), nn.Linear(h, h), nn.ReLU(), nn.Linear(h, 10))
+def fit(model, X, y, epochs=40, lr=1e-3, seed=0, masks=None, soft_targets=None, T=4.0, alpha=0.9):
+    torch.manual_seed(seed); opt = torch.optim.Adam(model.parameters(), lr)
+    for _ in range(epochs):
+        for idx in torch.randperm(len(X)).split(64):
+            out = model(X[idx])
+            if soft_targets is None: loss = F.cross_entropy(out, y[idx])
+            else: loss = alpha * T * T * F.kl_div(F.log_softmax(out / T, 1), F.softmax(soft_targets[idx] / T, 1), reduction="batchmean") + (1 - alpha) * F.cross_entropy(out, y[idx])
+            opt.zero_grad(); loss.backward(); opt.step()
+            if masks:
+                with torch.no_grad():
+                    for p, m in masks.items(): p.mul_(m)                                    # keep pruned weights at zero
+    return model.eval()
+@torch.no_grad()
+def acc(m, X=Xte, y=yte): return (m(X).argmax(1) == y).float().mean().item()
+t0 = time.time(); base = fit(mlp(), Xtr, ytr); n_weights = sum(p.numel() for n_, p in base.named_parameters() if "weight" in n_)
+print(f"dense MLP: accuracy {acc(base):.3f}, {n_weights:,} weights")
+def magnitude_masks(model, sparsity):
+    W = [p for n_, p in model.named_parameters() if "weight" in n_]; thr = torch.quantile(torch.cat([w.abs().flatten() for w in W]), sparsity)
+    return {w: (w.abs() > thr).float() for w in W}
+print(f"{'sparsity':>9} | prune only | prune + fine-tune (unstructured, global magnitude)")
+for sp in [0.5, 0.8, 0.9, 0.95, 0.98]:
+    m = copy.deepcopy(base); masks = magnitude_masks(m, sp)
+    with torch.no_grad():
+        for p, mk in masks.items(): p.mul_(mk)
+    a_pruned = acc(m); fit(m, Xtr, ytr, epochs=10, masks=masks)
+    print(f"{sp:>9.0%} | {a_pruned:>10.3f} | {acc(m):.3f}")
+
+def structured_prune(model, keep_frac):
+    """Remove whole hidden neurons with the smallest outgoing-weight norms → a smaller dense network."""
+    l1, l2, l3 = model[0], model[2], model[4]
+    k1 = int(l1.out_features * keep_frac); keep1 = l2.weight.norm(dim=0).topk(k1).indices.sort().values   # importance of layer-1 neurons
+    k2 = int(l2.out_features * keep_frac); keep2 = l3.weight.norm(dim=0).topk(k2).indices.sort().values
+    small = mlp(); small[0] = nn.Linear(64, k1); small[2] = nn.Linear(k1, k2); small[4] = nn.Linear(k2, 10)
+    with torch.no_grad():
+        small[0].weight.copy_(l1.weight[keep1]); small[0].bias.copy_(l1.bias[keep1])
+        small[2].weight.copy_(l2.weight[keep2][:, keep1]); small[2].bias.copy_(l2.bias[keep2]); small[4].weight.copy_(l3.weight[:, keep2]); small[4].bias.copy_(l3.bias)
+    return small
+for keep in [0.5, 0.25, 0.1]:
+    s_m = structured_prune(base, keep); a0 = acc(s_m.eval()); fit(s_m, Xtr, ytr, epochs=10)
+    print(f"structured: keep {keep:.0%} of neurons → {sum(p.numel() for p in s_m.parameters()):>6,} parameters | before fine-tuning {a0:.3f} → after {acc(s_m):.3f}")
+x_big = torch.randn(4096, 256); W_big = torch.randn(256, 256); W_sparse = W_big * (torch.rand_like(W_big) > 0.95)
+t0_ = time.perf_counter(); [x_big @ W_sparse for _ in range(50)]; t1_ = time.perf_counter(); Ws = W_sparse.to_sparse(); [torch.sparse.mm(Ws, x_big.T) for _ in range(50)]; t2_ = time.perf_counter()
+print(f"95%-sparse 256×256 layer, batch 4096: dense matmul {1e3 * (t1_ - t0_) / 50:.2f} ms | sparse matmul {1e3 * (t2_ - t1_) / 50:.2f} ms ({time.time() - t0:.0f} s total)")
+
+%%md
+Most weights can go: after fine-tuning, accuracy holds up to 90% unstructured sparsity and is still 0.94 at 95% (it collapses at 98%), while cutting without fine-tuning degrades sharply beyond 80%. Structured pruning yields a genuinely small dense model — here as accurate as unstructured pruning at about the same parameter count (8,970 parameters, 0.976, vs 90% unstructured sparsity, 0.976), helped by this MLP being far wider than the task needs; on larger, tighter models structured pruning usually reaches less sparsity for the same accuracy. And note the last line: on general hardware, a 95%-sparse matrix stored sparsely is **not** automatically faster than the dense multiply — unstructured sparsity saves memory, but speed needs specialised kernels or structured patterns.
+
+## 5. Knowledge distillation
+
+**Distillation** (Hinton et al., 2015) trains a small **student** to match a large **teacher**'s output distribution, softened by a temperature $T$:
+$$ \mathcal L = \alpha\, T^2\, \mathrm{KL}\big(\mathrm{softmax}(z_t/T)\,\Vert\,\mathrm{softmax}(z_s/T)\big) + (1 - \alpha)\,\mathrm{CE}(y, z_s). $$
+The soft targets carry "dark knowledge" — that a 3 looks more like an 8 than a 1 — giving far more information per example than a one-hot label. Distillation is how DistilBERT, small LLMs (trained on a larger model's outputs) and most deployed vision models are made.
+
+Teacher: a big MLP trained on all the training data. Students: tiny MLPs with only **150** labelled images — trained on the labels alone, distilled on the same 150 images, or distilled on a **transfer set**: all 1,257 training images *without their labels*, with the teacher's soft predictions as the only targets.
+
+%%code
+teacher = fit(mlp(512), Xtr, ytr, epochs=60)
+with torch.no_grad(): soft = teacher(Xtr)
+idx_small = torch.randperm(len(Xtr), generator=torch.Generator().manual_seed(1))[:150]
+print(f"teacher: {sum(p.numel() for p in teacher.parameters()):,} parameters, accuracy {acc(teacher):.3f}")
+for h in [16, 32]:
+    res = {"labels only": np.mean([acc(fit(mlp(h), Xtr[idx_small], ytr[idx_small], epochs=150, seed=s)) for s in range(3)]),
+           "distilled on the same 150 (T=4)": np.mean([acc(fit(mlp(h), Xtr[idx_small], ytr[idx_small], epochs=150, seed=s, soft_targets=soft[idx_small])) for s in range(3)]),
+           "distilled on 1,257 unlabelled (T=4)": np.mean([acc(fit(mlp(h), Xtr, ytr, epochs=20, seed=s, soft_targets=soft, alpha=1.0)) for s in range(3)])}   # alpha = 1: labels unused
+    print(f"student, hidden {h:>2} ({sum(p.numel() for p in mlp(h).parameters()):>5,} parameters), 150 labelled images: " + " | ".join(f"{k} {v:.3f}" for k, v in res.items()))
+
+%%md
+An honest, mixed result. On the **same 150 images**, distillation did not help the 16-unit student at all (it did worse than labels alone) and helped the 32-unit one only marginally: a very small student can't match the teacher's full ten-class distribution, and fitting it costs capacity it needs for the labels. The clear gain comes from the **transfer set**: the teacher labels images nobody labelled by hand, and each soft target tells the student how the teacher ranks *all ten* classes — both students beat their labels-only versions without seeing a single extra human label. That is how distillation is used in practice (DistilBERT, small LLMs trained on a larger model's outputs): lots of teacher-labelled data, a student big enough to absorb it, and $T$ and $\alpha$ tuned on validation data.
+
+## 6. Low-rank factorisation and depthwise-separable convolutions
+
+**Low rank.** A weight matrix $W$ ($m\times n$) can be approximated by its truncated SVD $W \approx U_r\Sigma_r V_r^\top$ — two thin layers with $r(m+n)$ instead of $mn$ parameters. Trained weights often have rapidly decaying singular values. (LoRA, notebook 17, uses the same idea for the *update* during fine-tuning.)
+
+**Depthwise-separable convolutions** (MobileNet, Xception) split a $k\times k$ convolution with $C_{in}$ inputs and $C_{out}$ outputs ($k^2C_{in}C_{out}$ weights) into a per-channel $k\times k$ "depthwise" convolution ($k^2C_{in}$) followed by a 1×1 "pointwise" convolution ($C_{in}C_{out}$) — roughly $k^2$ times cheaper.
+
+%%code
+W2 = base[2].weight.detach(); U, S, Vh = torch.linalg.svd(W2)
+print("singular values of the 256×256 hidden layer (largest, 10th, 50th, 200th):", [round(float(S[i]), 2) for i in (0, 9, 49, 199)])
+for r_ in [8, 16, 32, 64]:
+    m = copy.deepcopy(base)
+    with torch.no_grad(): m[2].weight.copy_(U[:, :r_] @ torch.diag(S[:r_]) @ Vh[:r_])
+    print(f"rank {r_:>2}: layer parameters {r_ * 512:>6,} instead of {256 * 256:,} ({r_ * 512 / 65536:.0%}) | accuracy {acc(m):.3f} without any retraining (full rank {acc(base):.3f})")
+std = nn.Conv2d(64, 128, 3, padding=1, bias=False); sep = nn.Sequential(nn.Conv2d(64, 64, 3, padding=1, groups=64, bias=False), nn.Conv2d(64, 128, 1, bias=False))
+x_c = torch.randn(8, 64, 56, 56); n_std, n_sep = sum(p.numel() for p in std.parameters()), sum(p.numel() for p in sep.parameters())
+t0 = time.perf_counter(); std(x_c); t1 = time.perf_counter(); sep(x_c); t2 = time.perf_counter()
+print(f"3×3 conv 64→128: standard {n_std:,} weights, {1e3 * (t1 - t0):.0f} ms | depthwise-separable {n_sep:,} weights ({n_std / n_sep:.1f}× fewer), {1e3 * (t2 - t1):.0f} ms")
+
+%%md
+## 7. The landscape
+
+| Goal | Techniques | Where in this course |
+|---|---|---|
+| fewer bytes per weight | int8/int4 quantisation, NF4, GPTQ/AWQ | notebooks 17, 33, 41 |
+| less attention memory and traffic | FlashAttention, paged/quantised KV cache, multi-query and grouped-query attention, sliding windows | §1, notebook 33 |
+| more parameters per FLOP | Mixture of Experts | §2 |
+| linear-time sequence models | S4, Mamba, RWKV, RetNet, linear attention; hybrids | §3 |
+| fewer weights | pruning (unstructured, 2:4, structured), lottery tickets | §4 |
+| smaller models with the same skills | distillation | §5 |
+| cheaper layers | low-rank factorisation, depthwise-separable and grouped convolutions, efficient CNN families (MobileNet, EfficientNet) | §6, notebook 45 |
+| faster generation | speculative decoding, continuous batching | notebook 33 |
+| cheaper adaptation | LoRA, adapters, prompt tuning | notebooks 17, 41 |
+
+Always measure on the **target hardware**: FLOP counts and parameter counts don't translate directly into latency (memory bandwidth, kernel support and batch size often matter more).
+
+## Pitfalls
+- **Assuming fewer FLOPs = faster**: memory traffic, kernel launches and unsupported sparsity patterns often dominate.
+- **MoE without load balancing**: dead experts and overloaded devices.
+- **Pruning without fine-tuning**, or to extreme sparsity in one big step.
+- **Counting unstructured sparsity as speed-up** on hardware without sparse support.
+- **Expecting distillation to help by itself**: the gains come mostly from a large transfer set and a student with enough capacity; tune $T$ and $\alpha$ (exercise 3: for the tiny student, softer targets hurt).
+- **Comparing efficient models at different quality levels**: report the accuracy–cost trade-off curve, not one point.
+
+## Exercises
+
+**1.** Rerun the MoE comparison with **top-2** routing. How do accuracy and active parameters change?
+
+**2.** Prune the MLP to 95% and to 98% sparsity in **five gradual steps** (prune → fine-tune 2 epochs each, then 10 more epochs) instead of one cut, with the same total fine-tuning budget (20 epochs). When does gradual pruning pay off?
+
+**3.** Distil with temperatures T = 1, 2 and 8 (hidden 16). Which works best here?
+
+%%code
+# Exercise 1
+m2 = MoE(k=2); a2, frac2 = train_moe(m2, 1.0)
+print(f"Ex 1: MoE top-2: accuracy {a2:.3f} | active parameters per input {active_params(m2):,} (top-1: {active_params(MoE()):,})")
+
+# Exercise 2 — the same 20-epoch fine-tuning budget for both schedules
+def prune_schedule(sparsities, epochs_each, final_epochs):
+    m = copy.deepcopy(base)
+    for sp in sparsities:
+        masks = magnitude_masks(m, float(sp))
+        with torch.no_grad():
+            for p, mk in masks.items(): p.mul_(mk)
+        fit(m, Xtr, ytr, epochs=epochs_each, masks=masks)
+    fit(m, Xtr, ytr, epochs=final_epochs, masks=masks); return acc(m)
+for target in [0.95, 0.98]:
+    one = prune_schedule([target], 10, 10); grad = prune_schedule(np.linspace(0.5, target, 5), 2, 10)
+    print(f"Ex 2: {target:.0%} sparsity — one-shot + 20 epochs {one:.3f} | five gradual steps (2 epochs each) + 10 epochs {grad:.3f}")
+
+# Exercise 3
+for T_ in [1.0, 2.0, 8.0]:
+    a_ = np.mean([acc(fit(mlp(16), Xtr[idx_small], ytr[idx_small], epochs=150, seed=s, soft_targets=soft[idx_small], T=T_)) for s in range(3)])
+    print(f"Ex 3: distillation with T = {T_}: student accuracy {a_:.3f}")
+
+%%md
+**What the exercises show.** (1) Top-2 routing matched the best top-1 model's accuracy (0.814) at twice the active parameters — on this small problem one expert per input is enough; larger models often use top-2 for quality and training stability. (2) With the same 20-epoch fine-tuning budget, gradual pruning made no difference at 95% sparsity (0.959 vs one-shot 0.965) but clearly helped at 98% (0.796 vs 0.741): gradual schedules matter when the final network is extremely sparse. (3) For this 16-unit student on 150 images, T = 1 worked best (0.772) and higher temperatures were worse: plausibly because softer targets ask the student to match the teacher's ranking of all the non-maximal classes, which a 16-unit network can't represent while also fitting the labels. The right $T$ depends on the student and the data, so tune it.
+
+## Key takeaways
+- **FlashAttention** = exact attention computed tile by tile with an **online softmax**: linear memory, far less memory traffic on GPUs.
+- **Mixture of Experts** decouples parameters from compute per token; needs **load balancing** to avoid dead experts.
+- **SSMs**: an LTI recurrence is a convolution (parallel training, $O(1)$ per-token inference); **Mamba** makes the step input-dependent so memory can be selective; hybrids with attention are common.
+- **Pruning**: magnitude pruning + fine-tuning removes most weights; structured pruning gives real speed-ups on ordinary hardware.
+- **Distillation** transfers a teacher's soft predictions into a small student — most useful with a large (even unlabelled) transfer set; on a handful of examples it may not help.
+- **Low-rank factorisation** and **depthwise-separable convolutions** cut parameters and FLOPs; measure real latency on the target hardware.
+
+**Interview track:** `Advanced_Topics_Notes.md` Part 5 · next: notebook 52 (speech and audio).

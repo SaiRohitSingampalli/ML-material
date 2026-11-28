@@ -31,3 +31,19 @@ opentelemetry-sdk>=1.30
 rdflib>=7.0
 owlrl>=7.0
 pyshacl>=0.30
+# Part 9 (notebooks 43–44)
+PyWavelets>=1.5
+scikit-image>=0.22
+opencv-python-headless>=4.9
+Pillow>=10.0
+# Part 10 (notebooks 45–47)
+pycocotools>=2.0.7
+# Part 11 (notebooks 48–50)
+gymnasium>=1.0
+emcee>=3.1
+dp-accounting>=0.4
+# Part 12 (notebooks 51–53); statsmodels and pandas are listed above
+librosa>=0.10
+mlxtend>=0.23
+python-crfsuite>=0.9.10
+scikit-fuzzy>=0.4.2

@@ -1,0 +1,596 @@
+%%md
+# 44 · Digital Image Processing — Colour, Histograms, Filtering, Edges, Morphology, Features, Restoration and Compression
+
+Before deep learning, computer vision *was* image processing, and it's still everywhere: in camera pipelines, medical imaging, document scanning, industrial inspection, satellite imagery — and in every deep-learning pipeline's preprocessing and augmentation. It is also the best way to understand what a CNN's first layers learn (edge and blob detectors) and why.
+
+| Section | Topic |
+|---|---|
+| 1 | Images as arrays; colour spaces |
+| 2 | Point operations, histograms, equalisation and CLAHE |
+| 3 | Spatial filtering: box, Gaussian, median, bilateral |
+| 4 | Edges: gradients, Sobel, Laplacian of Gaussian, Canny |
+| 5 | The frequency domain: 2-D FFT and periodic-noise removal |
+| 6 | Thresholding (Otsu), morphology and connected components — counting coins |
+| 7 | Geometric transforms, interpolation and aliasing |
+| 8 | Features: Harris corners, HOG, SIFT matching with RANSAC |
+| 9 | The Hough transform |
+| 10 | Restoration: denoising and deblurring |
+| 11 | Compression: the DCT and JPEG |
+| 12 | Image pyramids |
+
+Methods are written in 🐍 pure Python or 🔢 NumPy and checked against 📦 `scipy.ndimage`, `scikit-image` and OpenCV (`cv2`). The test images are the standard ones bundled with scikit-image. Prerequisite: notebook 43 (convolution, the Fourier transform, sampling).
+
+%%code
+import math, time, io
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy import ndimage, fft as sfft
+from skimage import data, color, exposure, filters, feature, morphology, measure, transform, restoration, util, metrics
+import cv2
+plt.rcParams["figure.figsize"] = (6, 3.4); plt.rcParams["image.cmap"] = "gray"
+rng = np.random.default_rng(0)
+def show(images, titles, size=3.0):
+    fig, ax = plt.subplots(1, len(images), figsize=(size * len(images), size))
+    for a, im, t in zip(np.atleast_1d(ax), images, titles): a.imshow(im, vmin=0, vmax=1 if im.dtype != np.uint8 else 255); a.set_title(t, fontsize=8); a.axis("off")
+    plt.tight_layout(); plt.show()
+def psnr(ref, x): return metrics.peak_signal_noise_ratio(ref, np.clip(x, 0, 1), data_range=1)
+camera = util.img_as_float(data.camera())
+
+%%md
+## 1. Images as arrays; colour spaces
+
+A grayscale image is a 2-D array of intensities (8-bit: 0–255, or floats in [0, 1]); a colour image adds a third axis of channels. Pixel $(r, c)$ is row $r$, column $c$ — origin at the **top-left**, $y$ pointing **down**.
+
+**Colour spaces** describe the same colours in different coordinates, each convenient for something:
+- **RGB**: how screens and sensors work; channels are highly correlated.
+- **Grayscale (luma)**: $Y = 0.299R + 0.587G + 0.114B$ (Rec. 601) — weighted because the eye is most sensitive to green.
+- **HSV**: hue (which colour), saturation (how pure), value (how bright) — convenient for selecting colours regardless of lighting.
+- **YCbCr**: luma + two colour-difference channels. The eye resolves brightness detail far better than colour detail, so JPEG and video codecs store Cb and Cr at reduced resolution (**chroma subsampling**).
+
+%%code
+rgb = util.img_as_float(data.coffee())
+def rgb_to_hsv_pixel(r, g, b):
+    """🐍 One pixel, r, g, b in [0, 1] → h in [0, 1), s, v in [0, 1]."""
+    mx, mn = max(r, g, b), min(r, g, b); d = mx - mn
+    if d == 0: h = 0.0
+    elif mx == r: h = ((g - b) / d) % 6
+    elif mx == g: h = (b - r) / d + 2
+    else: h = (r - g) / d + 4
+    return h / 6, (0.0 if mx == 0 else d / mx), mx
+patch = rgb[200:210, 300:310]
+ours = np.array([[rgb_to_hsv_pixel(*px) for px in row] for row in patch])
+print("our HSV matches skimage on a patch:", np.allclose(ours, color.rgb2hsv(patch), atol=1e-6))
+gray_ours = rgb @ np.array([0.299, 0.587, 0.114])
+print("luma weights vs skimage rgb2gray (which uses Rec. 709 weights 0.2125, 0.7154, 0.0721): max difference",
+      f"{np.abs(gray_ours - color.rgb2gray(rgb)).max():.3f}")
+
+ycc = color.rgb2ycbcr(rgb)
+def subsample_chroma(ycc, f=4):
+    out = ycc.copy()
+    for ch in (1, 2):
+        small = transform.resize(ycc[..., ch], (ycc.shape[0] // f, ycc.shape[1] // f), anti_aliasing=True)
+        out[..., ch] = transform.resize(small, ycc.shape[:2])
+    return out
+def subsample_rgb_channel(img, ch, f=4):
+    out = img.copy(); small = transform.resize(img[..., ch], (img.shape[0] // f, img.shape[1] // f), anti_aliasing=True)
+    out[..., ch] = transform.resize(small, img.shape[:2]); return out
+chroma_only = np.clip(color.ycbcr2rgb(subsample_chroma(ycc)), 0, 1)
+y_only = ycc.copy(); y_small = transform.resize(ycc[..., 0], (ycc.shape[0] // 4, ycc.shape[1] // 4), anti_aliasing=True)
+y_only[..., 0] = transform.resize(y_small, ycc.shape[:2]); luma_only = np.clip(color.ycbcr2rgb(y_only), 0, 1)
+print(f"4× subsampling of colour (Cb, Cr): PSNR {psnr(rgb, chroma_only):.1f} dB — 4× subsampling of brightness (Y): PSNR {psnr(rgb, luma_only):.1f} dB")
+show([rgb, chroma_only, luma_only], ["original", "colour at 1/4 resolution", "brightness at 1/4 resolution"])
+
+%%md
+Throwing away three-quarters of the colour resolution is barely visible; doing the same to brightness blurs the image badly. That asymmetry is why YCbCr exists.
+
+## 2. Point operations, histograms and equalisation
+
+A **point operation** maps each pixel's value independently: brightness ($x + b$), contrast ($a\,x$), **gamma** ($x^\gamma$: $\gamma < 1$ brightens shadows). The **histogram** counts pixels per intensity level; a low-contrast image uses only part of the range.
+
+**Histogram equalisation** maps each level through the **cumulative distribution** (CDF) of the image's own histogram, $x \mapsto \mathrm{CDF}(x)$, so the output histogram is roughly flat and the full range is used. It's global, so it can over-amplify noise and wash out regions; **CLAHE** (contrast-limited adaptive histogram equalisation) equalises small tiles separately, clips each tile's histogram to limit noise amplification, and blends tiles smoothly.
+
+%%code
+def equalize_py(img_u8):
+    """🐍 Histogram equalisation for an 8-bit image given as a list of rows."""
+    hist = [0] * 256
+    for row in img_u8:
+        for v in row: hist[v] += 1
+    total, cdf, run = sum(hist), [], 0
+    for h in hist: run += h; cdf.append(run / total)
+    return [[cdf[v] for v in row] for row in img_u8]
+def equalize_np(img_u8):
+    """🔢 Same with NumPy."""
+    cdf = np.cumsum(np.bincount(img_u8.ravel(), minlength=256)) / img_u8.size
+    return cdf[img_u8]
+moon = data.moon()
+eq_py = np.array(equalize_py(moon[:64, :64].tolist())); eq_np = equalize_np(moon)
+print("🐍 = 🔢 on a 64×64 crop:", np.allclose(eq_py, equalize_np(moon[:64, :64])),
+      f"| 🔢 vs skimage.exposure.equalize_hist on the full image: mean abs difference {np.abs(eq_np - exposure.equalize_hist(moon, nbins=256)).mean():.4f}")
+clahe = exposure.equalize_adapthist(moon, clip_limit=0.02)
+for name, im in [("original", moon / 255), ("global equalisation", eq_np), ("CLAHE", clahe)]:
+    print(f"{name:>20}: intensity range used (1st–99th percentile) {np.percentile(im, 1):.2f}–{np.percentile(im, 99):.2f} | "
+          f"local contrast (mean |Laplacian|) {np.abs(ndimage.laplace(im.astype(float))).mean():.4f}")
+show([moon, eq_np, clahe], ["original (low contrast)", "global equalisation", "CLAHE"])
+fig, ax = plt.subplots(1, 3, figsize=(9, 2.2))
+for a, im, t in zip(ax, [moon / 255, eq_np, clahe], ["original", "equalised", "CLAHE"]): a.hist(im.ravel(), 64); a.set_title(t, fontsize=8)
+plt.tight_layout(); plt.show()
+
+%%md
+The original uses a narrow band of grey levels; global equalisation stretches it over the full range and has the highest "local contrast" by our crude measure — but much of that is the sensor grain in flat areas, amplified along with everything else, and the overall tones become harsh. CLAHE raises local contrast less overall but puts it where the structure is (crater rims), while keeping the overall brightness natural — a measurement that can't tell detail from amplified noise is a reason to look at the images. CLAHE is standard in medical imaging and as a preprocessing step for low-light images.
+
+## 3. Spatial filtering
+
+**Linear filtering** is 2-D convolution (notebook 43, now in two dimensions): each output pixel is a weighted sum of its neighbourhood, with the weights given by a **kernel**. (Image-processing libraries usually compute correlation — no kernel flip — which is the same for symmetric kernels, and what CNNs call "convolution".) Borders need a rule: zero padding, replicate, reflect, or wrap.
+
+- **Box** (mean) filter: equal weights — blurs, but with ugly artefacts (its spectrum has side lobes).
+- **Gaussian** filter: weights $\propto e^{-(x^2+y^2)/2\sigma^2}$ — the "right" blur: smooth in space and frequency, and **separable** ($k \times k$ becomes two passes of length $k$: $O(k)$ instead of $O(k^2)$ per pixel).
+- **Median** filter (non-linear): the median of the neighbourhood — removes **salt-and-pepper** (impulse) noise without smearing it, and keeps edges.
+- **Bilateral** filter (non-linear): Gaussian in space *and* in intensity difference — averages only with similar-looking neighbours, so it smooths flat regions while preserving edges.
+
+%%code
+def correlate2d_py(img, k):
+    """🐍 2-D correlation with reflect padding (lists of lists)."""
+    H, W, kh, kw = len(img), len(img[0]), len(k), len(k[0]); ph, pw = kh // 2, kw // 2
+    def px(r, c):
+        r = -r - 1 if r < 0 else (2 * H - r - 1 if r >= H else r); c = -c - 1 if c < 0 else (2 * W - c - 1 if c >= W else c)
+        return img[r][c]
+    return [[sum(k[i][j] * px(r + i - ph, c + j - pw) for i in range(kh) for j in range(kw)) for c in range(W)] for r in range(H)]
+def correlate2d_np(img, k):
+    """🔢 Vectorised: sum of shifted copies of the padded image."""
+    kh, kw = k.shape; p = np.pad(img, ((kh // 2, kh // 2), (kw // 2, kw // 2)), mode="symmetric")
+    return sum(k[i, j] * p[i:i + img.shape[0], j:j + img.shape[1]] for i in range(kh) for j in range(kw))
+def gaussian_kernel(sigma):
+    r = int(math.ceil(3 * sigma)); x = np.arange(-r, r + 1); g = np.exp(-x ** 2 / (2 * sigma ** 2)); g /= g.sum()
+    return g, np.outer(g, g)
+crop = camera[100:164, 200:264]; g1, g2 = gaussian_kernel(2.0)
+ours_py = np.array(correlate2d_py(crop.tolist(), g2.tolist())); ours_np = correlate2d_np(crop, g2)
+ref = ndimage.correlate(crop, g2, mode="reflect")
+print("🐍 = 🔢 = scipy.ndimage:", np.allclose(ours_py, ours_np), np.allclose(ours_np, ref))
+sep = ndimage.correlate1d(ndimage.correlate1d(camera, g1, axis=0, mode="reflect"), g1, axis=1, mode="reflect")
+t0 = time.perf_counter(); full = correlate2d_np(camera, gaussian_kernel(4.0)[1]); t1 = time.perf_counter()
+g4 = gaussian_kernel(4.0)[0]; sep4 = ndimage.correlate1d(ndimage.correlate1d(camera, g4, axis=0, mode="reflect"), g4, axis=1, mode="reflect"); t2 = time.perf_counter()   # scipy's "reflect" = NumPy's "symmetric"
+print(f"Gaussian σ=4 (25×25 kernel): full 2-D {1e3 * (t1 - t0):.0f} ms vs separable {1e3 * (t2 - t1):.1f} ms | same result: {np.allclose(full, sep4)}")
+
+%%md
+### Which filter for which noise?
+
+%%code
+gauss_noisy = np.clip(camera + 0.08 * rng.normal(size=camera.shape), 0, 1)
+sp_noisy = util.random_noise(camera, mode="s&p", amount=0.08, rng=1)
+def bilateral(img, d=9, sc=0.15, ss=3):
+    return cv2.bilateralFilter(img.astype(np.float32), d, sc, ss).astype(float)
+filters_ = {"box 5×5": lambda im: ndimage.uniform_filter(im, 5), "Gaussian σ=1.5": lambda im: ndimage.gaussian_filter(im, 1.5),
+            "median 3×3": lambda im: ndimage.median_filter(im, 3), "bilateral (OpenCV)": bilateral}
+edge_mask = filters.sobel(camera) > 0.1
+print(f"{'filter':>20} | Gaussian noise PSNR (edge-region PSNR) | salt-and-pepper PSNR")
+print(f"{'(no filter)':>20} | {psnr(camera, gauss_noisy):12.1f} ({psnr(camera[edge_mask], gauss_noisy[edge_mask]):5.1f})         | {psnr(camera, sp_noisy):6.1f}")
+for name, f in filters_.items():
+    g_, s_ = f(gauss_noisy), f(sp_noisy)
+    print(f"{name:>20} | {psnr(camera, g_):12.1f} ({psnr(camera[edge_mask], g_[edge_mask]):5.1f})         | {psnr(camera, s_):6.1f}")
+show([sp_noisy, ndimage.gaussian_filter(sp_noisy, 1.5), ndimage.median_filter(sp_noisy, 3)], ["salt & pepper", "Gaussian blur", "median 3×3"])
+
+%%md
+**PSNR** (peak signal-to-noise ratio, $10\log_{10}(\text{max}^2/\text{MSE})$ in dB) is the standard simple quality measure; higher is better. The **median** filter is in a different league on salt-and-pepper noise: a linear filter can only spread each white or black impulse into a grey blob, while the median ignores outliers entirely. On Gaussian noise the linear filters and the bilateral filter compete, with the bilateral filter keeping edge regions sharper.
+
+## 4. Edges
+
+An edge is where intensity changes quickly, i.e. where the **gradient** $\nabla I = (\partial I/\partial x, \partial I/\partial y)$ is large. Differentiation amplifies noise, so practical operators combine a derivative with smoothing:
+- **Sobel**: $G_x = \begin{bmatrix}-1&0&1\\-2&0&2\\-1&0&1\end{bmatrix}$ (a derivative across, a [1 2 1] smoothing along), $G_y = G_x^\top$; magnitude $\sqrt{G_x^2+G_y^2}$, orientation $\operatorname{atan2}(G_y, G_x)$.
+- **Laplacian of Gaussian (LoG)**: second derivative of a Gaussian-smoothed image; edges are its **zero crossings**; also a blob detector.
+- **Canny** (1986), the classic: (1) Gaussian smoothing, (2) Sobel gradients, (3) **non-maximum suppression** — keep a pixel only if it's a local maximum along the gradient direction, giving one-pixel-thin edges, (4) **hysteresis** — strong edges (above a high threshold) are kept, weak ones (between low and high) only if connected to a strong one.
+
+%%code
+def sobel_np(img):
+    kx = np.array([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], float)
+    gx, gy = correlate2d_np(img, kx), correlate2d_np(img, kx.T); return gx, gy
+def canny_np(img, sigma=2.0, low=0.05, high=0.15):
+    """🔢 Canny: smooth → gradient → non-maximum suppression → hysteresis. Thresholds relative to the max gradient."""
+    gx, gy = sobel_np(ndimage.gaussian_filter(img, sigma)); mag = np.hypot(gx, gy); mag /= mag.max()
+    angle = (np.rad2deg(np.arctan2(gy, gx)) + 180) % 180
+    q = np.round(angle / 45).astype(int) % 4                                       # 0°, 45°, 90°, 135°
+    # neighbour offsets (dr, dc) along the gradient for each quantised direction (row axis points down)
+    offs = {0: (0, 1), 1: (1, 1), 2: (1, 0), 3: (1, -1)}
+    nms = np.zeros_like(mag); P = np.pad(mag, 1)
+    for d, (dr, dc) in offs.items():
+        a = P[1 + dr:1 + dr + mag.shape[0], 1 + dc:1 + dc + mag.shape[1]]; b = P[1 - dr:1 - dr + mag.shape[0], 1 - dc:1 - dc + mag.shape[1]]
+        keep = (q == d) & (mag >= a) & (mag >= b); nms[keep] = mag[keep]
+    strong, weak = nms >= high, (nms >= low) & (nms < high)
+    lab, n = ndimage.label(strong | weak, structure=np.ones((3, 3)))                  # hysteresis via connected components
+    keep_labels = np.unique(lab[strong]); return np.isin(lab, keep_labels[keep_labels > 0])
+
+# a synthetic image with known edges, so we can score edge detectors
+truth_img = np.zeros((200, 200)); rr, cc = np.ogrid[:200, :200]
+truth_img[(rr - 70) ** 2 + (cc - 70) ** 2 < 40 ** 2] = 0.8; truth_img[110:180, 100:180] = 0.5; truth_img[30:60, 130:190] = 1.0
+from skimage.segmentation import find_boundaries
+true_edges = find_boundaries(np.round(truth_img * 10).astype(int), mode="inner")          # one-pixel-thin true boundaries
+noisy_shapes = truth_img + 0.35 * rng.normal(size=truth_img.shape)
+def edge_f1(pred, truth, tol=2):
+    near_truth = ndimage.binary_dilation(truth, iterations=tol); near_pred = ndimage.binary_dilation(pred, iterations=tol)
+    p = (pred & near_truth).sum() / max(pred.sum(), 1); r = (truth & near_pred).sum() / max(truth.sum(), 1)
+    return 2 * p * r / max(p + r, 1e-9), p, r
+gx, gy = sobel_np(noisy_shapes)
+sm = filters.sobel(ndimage.gaussian_filter(noisy_shapes, 2))
+detectors = {"Sobel, no smoothing (> 30% of max)": np.hypot(gx, gy) > 0.3 * np.hypot(gx, gy).max(),
+             "Sobel after Gaussian σ=2 (> 30% of max)": sm > 0.3 * sm.max(),
+             "our Canny σ=3": canny_np(noisy_shapes, sigma=3, low=0.1, high=0.25),
+             "skimage Canny σ=3": feature.canny(noisy_shapes, sigma=3, low_threshold=0.1, high_threshold=0.25)}
+for name, e in detectors.items():
+    f1, p, r = edge_f1(e, true_edges); print(f"{name:>38}: F1 {f1:.2f} (precision {p:.2f}, recall {r:.2f}) | edge pixels {e.sum():>5}")
+show([noisy_shapes.clip(0, 1), detectors["Sobel, no smoothing (> 30% of max)"].astype(float), detectors["Sobel after Gaussian σ=2 (> 30% of max)"].astype(float),
+      detectors["our Canny σ=3"].astype(float)], ["noisy shapes", "raw Sobel", "smoothed Sobel (thick)", "Canny (thin)"], size=2.6)
+
+%%md
+Precision and recall are measured against the true one-pixel boundaries, allowing 2 pixels of slack. Raw gradients on a noisy image fire on noise everywhere (low precision); smoothing first fixes most of that but leaves thick edge bands; Canny's non-maximum suppression and hysteresis give thin, connected edges with the best score. The two Canny implementations differ in detail — ours sets thresholds relative to the strongest gradient, scikit-image's are absolute gradient values, and they interpolate gradients differently — so equal-looking settings don't give identical results. Exercise 2 shows how much the smoothing scale matters.
+
+## 5. The frequency domain
+
+The 2-D DFT decomposes an image into sinusoidal gratings of different frequencies and orientations. Low frequencies (near the centre after `fftshift`) hold the smooth, large-scale structure; high frequencies hold edges, texture and noise. Filtering can be done by multiplying the spectrum by a mask — which is how **periodic noise** (scan lines, electrical interference, halftone patterns) is removed: it shows up as isolated bright spikes in the spectrum, and a **notch filter** zeroes them.
+
+%%code
+yy, xx = np.mgrid[:camera.shape[0], :camera.shape[1]]
+stripes = 0.15 * np.sin(2 * np.pi * (xx * 0.12 + yy * 0.05))
+striped = camera + stripes
+F = np.fft.fftshift(np.fft.fft2(striped)); logmag = np.log1p(np.abs(F))
+H, W = camera.shape; cy, cx = H // 2, W // 2
+# find the spikes: the brightest points away from the centre
+far = (yy - cy) ** 2 + (xx - cx) ** 2 > 20 ** 2
+spikes = np.argwhere((logmag > np.percentile(logmag[far], 99.995)) & far)
+mask = np.ones_like(camera)
+for (r, c) in spikes: mask[(yy - r) ** 2 + (xx - c) ** 2 < 5 ** 2] = 0
+cleaned = np.real(np.fft.ifft2(np.fft.ifftshift(F * mask)))
+spike_lab, n_spikes = ndimage.label(np.isin(np.arange(H * W).reshape(H, W), spikes[:, 0] * W + spikes[:, 1]), structure=np.ones((3, 3)))
+centres = [tuple(int(round(v)) for v in ndimage.center_of_mass(spike_lab == i)) for i in range(1, n_spikes + 1)]
+print(f"{n_spikes} spikes, centred at {centres} — expected at the centre ({cy}, {cx}) ± ({0.05 * H:.0f}, {0.12 * W:.0f})")
+print(f"PSNR: striped {psnr(camera, striped):.1f} dB → notch-filtered {psnr(camera, cleaned):.1f} dB | Gaussian blur instead {psnr(camera, ndimage.gaussian_filter(striped, 2)):.1f} dB")
+lowpass = np.real(np.fft.ifft2(np.fft.ifftshift(np.fft.fftshift(np.fft.fft2(camera)) * ((yy - cy) ** 2 + (xx - cx) ** 2 < 30 ** 2))))
+show([striped.clip(0, 1), (logmag / logmag.max()), cleaned.clip(0, 1), lowpass.clip(0, 1)], ["periodic noise", "log spectrum (spikes)", "notch filtered", "ideal low-pass (ringing)"], size=2.6)
+
+%%md
+The notch filter removes the stripes almost completely while leaving the image intact; blurring would have to destroy detail to suppress them. The last panel is a warning: an **ideal** (sharp-edged) low-pass mask causes **ringing** around edges, because a sharp cut in frequency is a sinc in space — use smooth masks (Gaussian, Butterworth), exactly as in 1-D.
+
+## 6. Thresholding, morphology and connected components: counting coins
+
+A classic pipeline for measuring objects: **threshold** to a binary image → clean it up with **morphology** → **label connected components** → measure each one.
+
+**Otsu's method** (1979) picks the threshold that best separates the histogram into two classes — it maximises the **between-class variance** $\omega_0\omega_1(\mu_0 - \mu_1)^2$ over all thresholds.
+
+**Mathematical morphology** on binary images, with a small structuring element (e.g. a disk): **erosion** shrinks objects (a pixel survives only if the whole element fits inside), **dilation** grows them; **opening** (erode then dilate) removes small specks, **closing** (dilate then erode) fills small holes and gaps.
+
+%%code
+coins = util.img_as_float(data.coins())
+def otsu_py(img_u8):
+    """🐍 Otsu threshold for an 8-bit image (list of values)."""
+    hist = [0] * 256
+    for v in img_u8: hist[v] += 1
+    total = len(img_u8); sum_all = sum(i * h for i, h in enumerate(hist))
+    best_t, best_var, w0, sum0 = 0, -1.0, 0, 0
+    for t in range(256):
+        w0 += hist[t]; sum0 += t * hist[t]
+        if w0 == 0 or w0 == total: continue
+        w1 = total - w0; mu0, mu1 = sum0 / w0, (sum_all - sum0) / w1
+        var = w0 * w1 * (mu0 - mu1) ** 2
+        if var > best_var: best_var, best_t = var, t
+    return best_t
+coins_u8 = data.coins()
+print(f"Otsu threshold — ours {otsu_py(coins_u8.ravel().tolist())} | skimage {filters.threshold_otsu(coins_u8)}")
+
+def erode_py(b, r=1):
+    """🐍 Binary erosion with a (2r+1)² square: a pixel stays on only if its whole neighbourhood is on."""
+    H, W = len(b), len(b[0])
+    return [[all(0 <= i + di < H and 0 <= j + dj < W and b[i + di][j + dj] for di in range(-r, r + 1) for dj in range(-r, r + 1)) for j in range(W)] for i in range(H)]
+def dilate_py(b, r=1):
+    H, W = len(b), len(b[0])
+    return [[any(0 <= i + di < H and 0 <= j + dj < W and b[i + di][j + dj] for di in range(-r, r + 1) for dj in range(-r, r + 1)) for j in range(W)] for i in range(H)]
+small = coins_u8[100:140, 100:140] > 100
+print("our erosion/dilation match scipy:", np.array_equal(np.array(erode_py(small.tolist())), ndimage.binary_erosion(small, np.ones((3, 3)), border_value=0)),
+      np.array_equal(np.array(dilate_py(small.tolist())), ndimage.binary_dilation(small, np.ones((3, 3)))))
+
+def label_py(b):
+    """🐍 Connected components (4-connectivity) by breadth-first flood fill."""
+    H, W = len(b), len(b[0]); lab = [[0] * W for _ in range(H)]; n = 0
+    for i in range(H):
+        for j in range(W):
+            if b[i][j] and not lab[i][j]:
+                n += 1; stack = [(i, j)]; lab[i][j] = n
+                while stack:
+                    r, c = stack.pop()
+                    for rr_, cc_ in ((r + 1, c), (r - 1, c), (r, c + 1), (r, c - 1)):
+                        if 0 <= rr_ < H and 0 <= cc_ < W and b[rr_][cc_] and not lab[rr_][cc_]: lab[rr_][cc_] = n; stack.append((rr_, cc_))
+    return lab, n
+
+from skimage import segmentation
+def segment(method):
+    if method == "global Otsu":
+        b = coins > filters.threshold_otsu(coins)
+    elif method == "global Otsu → fill holes → opening":
+        b = morphology.opening(ndimage.binary_fill_holes(coins > filters.threshold_otsu(coins)), morphology.disk(3))
+    else:                                                                              # marker-based watershed on the gradient
+        markers = np.zeros(coins.shape, int); markers[coins_u8 < 30] = 1; markers[coins_u8 > 150] = 2   # sure background / sure coin
+        b = ndimage.binary_fill_holes(segmentation.watershed(filters.sobel(coins), markers) == 2)
+    return b
+all_regions = {}
+for method in ["global Otsu", "global Otsu → fill holes → opening", "Sobel gradient + marker watershed → fill holes"]:
+    b = segment(method); areas = sorted(int(p.area) for p in measure.regionprops(measure.label(b)))
+    big = [a for a in areas if a > 200]; all_regions[method] = b
+    print(f"{method:>46}: {len(areas):>3} components, {len(big):>2} larger than 200 px | largest {max(areas):>5} px | smallest of those {min(big)} px")
+b = all_regions["Sobel gradient + marker watershed → fill holes"]
+lab_ours, n_ours = label_py(b.tolist()); print(f"our labelling of the watershed mask: {n_ours} components | skimage.measure.label: {measure.label(b, connectivity=1).max()}")
+show([coins, all_regions["global Otsu"].astype(float), b.astype(float)], ["coins", "global Otsu", "marker watershed"])
+
+%%md
+The image has 24 coins — and global Otsu, after discarding specks, also reports 24 objects. **That match is a coincidence**: the illumination is uneven, so dark coins at the top merge with the background into one huge region (look at the largest area, several times a coin's size), and the remaining objects only add up to 24 by accident. A correct count from a wrong segmentation is a reason to check region **sizes and pictures**, not just counts. Hole filling and an opening clean up specks but can't fix the merge.
+
+The **watershed** transform treats the gradient image as a landscape and floods it from **markers** — here "surely background" (very dark) and "surely coin" (bright) pixels; the boundaries form where the floods meet, which is along the strong edges. It finds 24 coin-sized regions. In production you'd measure each region's area, perimeter, eccentricity or intensity with `regionprops`, and check them against expected ranges.
+
+## 7. Geometric transforms, interpolation and aliasing
+
+Rotating, scaling or warping an image maps each output pixel back to a (usually non-integer) location in the input, so the value must be **interpolated**:
+- **nearest neighbour**: fast, blocky, jagged edges (keeps label maps exact — use it for masks);
+- **bilinear**: weighted average of the 4 surrounding pixels — the usual default;
+- **bicubic**: 16 pixels, sharper.
+
+Shrinking is **sampling** (notebook 43): without a low-pass filter first, fine patterns **alias** into false, coarse ones (moiré).
+
+%%code
+def bilinear_sample(img, r, c):
+    """🔢 Sample img at float coordinates (arrays r, c) with bilinear interpolation (edge-clamped)."""
+    r0 = np.clip(np.floor(r).astype(int), 0, img.shape[0] - 2); c0 = np.clip(np.floor(c).astype(int), 0, img.shape[1] - 2)
+    dr, dc = np.clip(r - r0, 0, 1), np.clip(c - c0, 0, 1)
+    return (img[r0, c0] * (1 - dr) * (1 - dc) + img[r0 + 1, c0] * dr * (1 - dc) + img[r0, c0 + 1] * (1 - dr) * dc + img[r0 + 1, c0 + 1] * dr * dc)
+def rotate_np(img, deg, order=1):
+    th = np.deg2rad(-deg); cy, cx = (np.array(img.shape) - 1) / 2; yy, xx = np.mgrid[:img.shape[0], :img.shape[1]]   # positive = counter-clockwise, as in skimage
+    r = cy + (yy - cy) * np.cos(th) - (xx - cx) * np.sin(th); c = cx + (yy - cy) * np.sin(th) + (xx - cx) * np.cos(th)   # inverse mapping
+    if order == 0: return img[np.clip(np.round(r).astype(int), 0, img.shape[0] - 1), np.clip(np.round(c).astype(int), 0, img.shape[1] - 1)]
+    return bilinear_sample(img, r, c)
+ref_rot = transform.rotate(camera, 30, order=1, mode="edge")
+print(f"our bilinear rotation vs skimage: mean abs difference {np.abs(rotate_np(camera, 30) - ref_rot)[64:-64, 64:-64].mean():.4f}")
+for order, name in [(0, "nearest"), (1, "bilinear"), (3, "bicubic")]:
+    back = camera
+    for _ in range(12): back = transform.rotate(back, 30, order=order, mode="edge")    # 12 × 30° = a full turn
+    print(f"rotate 12 × 30° with {name:>8} interpolation: PSNR vs original {psnr(camera[128:-128, 128:-128], back[128:-128, 128:-128]):.1f} dB")
+
+zone = np.sin(np.pi * ((np.mgrid[-1:1:512j, -1:1:512j] ** 2).sum(0)) * 200)               # a "zone plate": frequency rises outwards
+naive = zone[::8, ::8]; aa = transform.resize(zone, (64, 64), anti_aliasing=True)
+truth_small = transform.resize(ndimage.gaussian_filter(zone, 8 / 2), (64, 64), anti_aliasing=False)
+print(f"downsampling 8×: naive subsampling error {np.sqrt(np.mean((naive - truth_small) ** 2)):.3f} vs anti-aliased {np.sqrt(np.mean((aa - truth_small) ** 2)):.3f} "
+      "(against an ideally pre-filtered reference)")
+show([zone * 0.5 + 0.5, naive * 0.5 + 0.5, aa * 0.5 + 0.5], ["zone plate", "subsampled 8× (moiré)", "blurred, then subsampled"])
+
+%%md
+Repeated rotation compounds interpolation error, and the methods fail differently: **bilinear** averages neighbours every time, so the image gets blurrier with each pass (lowest PSNR); **nearest neighbour** never blurs but displaces pixels and leaves jagged edges; **bicubic** does best. Either way: compose transforms into one and resample once. And naive subsampling turns the zone plate's fine rings into large false rings that aren't in the image at all; blurring first leaves plain grey where detail is too fine to represent. Augmentation pipelines and CNN downsampling layers face the same issue.
+
+## 8. Features: corners, HOG and SIFT
+
+To match images (panoramas, 3-D reconstruction, tracking, visual search) we need **keypoints** that can be found again under changes of viewpoint and lighting, and **descriptors** that identify them.
+
+**Harris corners** (1988). For a small window, the **structure tensor** $M = \sum_w \begin{bmatrix} I_x^2 & I_xI_y \\ I_xI_y & I_y^2\end{bmatrix}$ summarises how intensity changes when the window moves. Flat region: both eigenvalues small; edge: one large; **corner**: both large. The Harris response $R = \det M - k\,(\operatorname{tr} M)^2$ avoids computing eigenvalues.
+
+%%code
+def harris_np(img, sigma=1.5, k=0.05):
+    gx, gy = sobel_np(img)
+    Sxx, Syy, Sxy = (ndimage.gaussian_filter(a, sigma) for a in (gx * gx, gy * gy, gx * gy))
+    return Sxx * Syy - Sxy ** 2 - k * (Sxx + Syy) ** 2
+board = util.img_as_float(data.checkerboard())
+R_ours = harris_np(board); R_sk = feature.corner_harris(board, method="k", k=0.05, sigma=1.5)
+peaks_ours = feature.corner_peaks(R_ours, min_distance=5, threshold_rel=0.1); peaks_sk = feature.corner_peaks(R_sk, min_distance=5, threshold_rel=0.1)
+print(f"checkerboard corners found — ours {len(peaks_ours)}, skimage {len(peaks_sk)} (the board has 7 × 7 = 49 interior corners)")
+print(f"correlation of our response with skimage's: {np.corrcoef(R_ours.ravel(), R_sk.ravel())[0, 1]:.3f}")
+
+%%md
+**HOG** (histograms of oriented gradients, Dalal & Triggs 2005): divide the image into cells, build a histogram of gradient orientations in each, normalise over blocks of cells. Combined with a linear SVM it was the standard pedestrian detector before CNNs, and it shows what "edge statistics" a classifier can use.
+
+**SIFT** (Lowe 2004): find blobs at all scales (extrema of a difference-of-Gaussians pyramid), assign each a dominant orientation, and describe it with 128 numbers (gradient-orientation histograms in a 4×4 grid around it) — invariant to scale and rotation and robust to lighting. Its patent expired in 2020 and it is now in OpenCV's main package. Matching two images: find nearest-neighbour descriptors, keep matches that pass **Lowe's ratio test** (the best match is clearly better than the second best), then fit a geometric transform with **RANSAC** — repeatedly fit to random minimal subsets and keep the model most matches agree with — to reject the remaining outliers.
+
+%%code
+hog_vec, hog_img = feature.hog(camera, orientations=9, pixels_per_cell=(16, 16), cells_per_block=(2, 2), visualize=True)
+print(f"HOG descriptor of the 512×512 image: {hog_vec.size:,} numbers (9 orientations × 2×2 cells per block × 31×31 block positions)")
+
+img1 = (camera * 255).astype(np.uint8)
+Hm = cv2.getRotationMatrix2D((256, 256), 25, 0.7); img2 = cv2.warpAffine(img1, Hm, (512, 512))     # rotated 25° and scaled 0.7
+img2 = np.clip(img2.astype(float) * 1.3 + 20, 0, 255).astype(np.uint8)                              # brighter, more contrast
+sift = cv2.SIFT_create(nfeatures=800)
+k1, d1 = sift.detectAndCompute(img1, None); k2, d2 = sift.detectAndCompute(img2, None)
+knn = cv2.BFMatcher().knnMatch(d1, d2, k=2)
+good = [m for m, n2 in knn if m.distance < 0.75 * n2.distance]
+src = np.float32([k1[m.queryIdx].pt for m in good]); dst = np.float32([k2[m.trainIdx].pt for m in good])
+A_est, inliers = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC, ransacReprojThreshold=3)
+scale = np.hypot(A_est[0, 0], A_est[1, 0]); angle = np.rad2deg(np.arctan2(-A_est[1, 0], A_est[0, 0]))
+print(f"SIFT: {len(k1)} and {len(k2)} keypoints | {len(knn)} nearest-neighbour matches → {len(good)} pass the ratio test → {int(inliers.sum())} RANSAC inliers")
+print(f"recovered transform: rotation {angle:.1f}° (true 25°), scale {scale:.3f} (true 0.7)")
+vis = cv2.drawMatches(img1, k1, img2, k2, [good[i] for i in np.flatnonzero(inliers.ravel())[:40]], None, flags=2)
+plt.figure(figsize=(9, 4)); plt.imshow(vis); plt.axis("off"); plt.title("40 of the RANSAC-verified SIFT matches", fontsize=9); plt.show()
+
+%%md
+From hundreds of noisy candidate matches, the ratio test and RANSAC leave a consistent set, and the geometry is recovered almost exactly, despite the rotation, the scale change and the brightness change. The same pipeline (with a homography for planar scenes, or the essential matrix for 3-D) underlies panorama stitching and structure-from-motion. Learned features (SuperPoint, LoFTR, DINO features) now often replace SIFT, but the matching and RANSAC steps remain.
+
+## 9. The Hough transform
+
+How do you find straight lines when the edge pixels are noisy and broken? The **Hough transform** lets every edge pixel **vote** for all lines through it. A line is $\rho = x\cos\theta + y\sin\theta$ (distance $\rho$ from the origin, normal angle $\theta$); each pixel votes along a sinusoid in $(\theta, \rho)$ space, and the lines are where many votes pile up. The same idea finds circles (vote over centres and radii) and any parametric shape.
+
+%%code
+img_lines = np.zeros((200, 200), bool)
+rr_, cc_ = np.arange(200), np.arange(200)
+img_lines[np.clip((0.5 * cc_ + 30).astype(int), 0, 199), cc_] = True                             # y = 0.5x + 30
+img_lines[rr_, np.full(200, 140)] = True                                                       # x = 140
+img_lines &= rng.random(img_lines.shape) > 0.4                                                 # broken: 40% of edge pixels missing
+clutter = rng.random(img_lines.shape) > 0.995; img_lines |= clutter                          # plus random clutter
+def hough_lines_np(edges, n_theta=180):
+    ys, xs = np.nonzero(edges); thetas = np.deg2rad(np.arange(-90, 90, 180 / n_theta))
+    diag = int(np.ceil(np.hypot(*edges.shape))); acc = np.zeros((2 * diag + 1, len(thetas)), int)
+    rhos = np.round(xs[:, None] * np.cos(thetas) + ys[:, None] * np.sin(thetas)).astype(int) + diag
+    for j in range(len(thetas)): np.add.at(acc[:, j], rhos[:, j], 1)
+    return acc, thetas, np.arange(-diag, diag + 1)
+acc, thetas, rhos = hough_lines_np(img_lines)
+_, angles, dists = transform.hough_line_peaks(acc, thetas, rhos, num_peaks=2, threshold=0.3 * acc.max())
+h_sk, th_sk, d_sk = transform.hough_line(img_lines, theta=thetas)
+print("our accumulator matches skimage.transform.hough_line:", np.array_equal(acc, h_sk))
+for a, d in zip(angles, dists):
+    if abs(np.sin(a)) > 1e-6: print(f"found line: y = {-np.cos(a) / np.sin(a):.2f}·x + {d / np.sin(a):.1f}")
+    else: print(f"found line: x = {d / np.cos(a):.1f}")
+print(f"from {img_lines.sum()} edge pixels, {int(clutter.sum())} of which are random clutter")
+
+%%md
+Both lines are recovered despite the gaps and clutter, because the clutter's votes scatter while each line's votes concentrate. (The slanted line's peak is lower than the vertical one's — its rasterised pixels spread their votes over neighbouring cells — so the peak threshold has to allow for it.) Lane detection, document deskewing and measuring industrial parts use this; RANSAC (section 8) is the other standard way to fit models with outliers.
+
+## 10. Restoration: denoising and deblurring
+
+**Denoising.** Beyond local filters (section 3), two classic ideas:
+- **Total-variation (TV) denoising** (Rudin, Osher & Fatemi, 1992): find the image closest to the noisy one that has small total gradient — piecewise-smooth results with sharp edges.
+- **Non-local means** (Buades et al., 2005): average each pixel with pixels whose *surrounding patches* look similar, wherever they are in the image — natural images repeat themselves (textures, edges).
+
+We score with PSNR and **SSIM** (structural similarity, which compares local means, contrasts and correlations and tracks perceived quality better than PSNR).
+
+%%code
+noisy = np.clip(camera + 0.1 * rng.normal(size=camera.shape), 0, 1)
+sigma_est = restoration.estimate_sigma(noisy)
+methods = {"noisy": noisy, "Gaussian σ=1": ndimage.gaussian_filter(noisy, 1), "median 3×3": ndimage.median_filter(noisy, 3),
+           "total variation": restoration.denoise_tv_chambolle(noisy, weight=0.08),
+           "non-local means": restoration.denoise_nl_means(noisy, h=0.8 * sigma_est, sigma=sigma_est, patch_size=5, patch_distance=6, fast_mode=True),
+           "wavelet (BayesShrink)": restoration.denoise_wavelet(noisy, method="BayesShrink", mode="soft", rescale_sigma=True)}
+print(f"estimated noise σ = {sigma_est:.3f} (true 0.1)")
+for name, im in methods.items():
+    print(f"{name:>22}: PSNR {psnr(camera, im):5.2f} dB | SSIM {metrics.structural_similarity(camera, np.clip(im, 0, 1), data_range=1):.3f}")
+
+%%md
+**Deblurring.** A blurred image is the sharp image convolved with a **point-spread function** (PSF) $h$, plus noise: $g = h * f + n$. In frequency, $G = HF + N$, so the naive **inverse filter** $F \approx G/H$ divides by tiny values of $H$ at high frequencies and amplifies the noise catastrophically. The **Wiener deconvolution** filter $\frac{H^*}{|H|^2 + K}$ (notebook 43's Wiener filter, here with $K$ ≈ noise-to-signal ratio) backs off where $H$ is small. **Richardson–Lucy** is an iterative alternative for Poisson (photon-counting) noise, used in astronomy and microscopy.
+
+%%code
+psf = np.zeros((15, 15)); psf[7, :] = 1; psf /= psf.sum()                                       # horizontal motion blur, 15 px
+blurred = ndimage.convolve(camera, psf, mode="wrap")
+blurred_noisy = np.clip(blurred + 0.005 * rng.normal(size=camera.shape), 0, 1)
+def pad_psf(psf, shape):
+    big = np.zeros(shape); big[:psf.shape[0], :psf.shape[1]] = psf
+    return np.roll(big, (-(psf.shape[0] // 2), -(psf.shape[1] // 2)), axis=(0, 1))                # centre the PSF at (0, 0)
+Hf = np.fft.fft2(pad_psf(psf, camera.shape)); G = np.fft.fft2(blurred_noisy)
+inverse = np.real(np.fft.ifft2(G / np.where(np.abs(Hf) < 1e-8, 1e-8, Hf)))
+def wiener_deconv(G, Hf, K): return np.real(np.fft.ifft2(G * np.conj(Hf) / (np.abs(Hf) ** 2 + K)))
+inner = (slice(20, -20), slice(20, -20))                                                        # score away from the borders
+ipsnr = lambda x: psnr(camera[inner], x[inner])
+print(f"{'blurred + slight noise':>28}: PSNR {ipsnr(blurred_noisy):.1f} dB")
+print(f"{'naive inverse filter':>28}: PSNR {ipsnr(inverse):.1f} dB (noise amplified)")
+for K in [1e-4, 1e-3, 1e-2]:
+    print(f"{f'Wiener deconvolution K={K:g}':>28}: PSNR {ipsnr(wiener_deconv(G, Hf, K)):.1f} dB")
+for it in [10, 30, 100]:
+    print(f"{f'Richardson–Lucy, {it} iter.':>28}: PSNR {ipsnr(restoration.richardson_lucy(blurred_noisy, psf, num_iter=it)):.1f} dB")
+show([blurred_noisy, np.clip(inverse, 0, 1), np.clip(wiener_deconv(G, Hf, 1e-2), 0, 1)], ["motion blur + noise", "inverse filter", "Wiener deconvolution"])
+
+%%md
+Even noise at 0.5% of full scale destroys the naive inverse; the Wiener filter recovers a much sharper image, with $K$ trading sharpness against noise. Richardson–Lucy improves on the blurred input but is best after few iterations and gets worse as it continues — it slowly fits the noise, so in practice it needs early stopping or regularisation; it shines with the Poisson noise it was designed for. (Scores exclude a 20-pixel border: our blur wraps around the edges, which the FFT-based Wiener filter models exactly and Richardson–Lucy does not.) Deblurring needs the PSF — measured, modelled from camera motion, or estimated jointly ("blind deconvolution"); learned restoration networks have largely taken over, but they are trained on exactly this degradation model.
+
+## 11. Compression: the DCT and JPEG
+
+**JPEG** (1992) exploits two facts: natural images are smooth locally, and the eye is insensitive to fine detail. The steps: convert to YCbCr and subsample the colour (section 1); cut each channel into **8×8 blocks**; take the **discrete cosine transform** of each block, which packs most of the energy into a few low-frequency coefficients; **quantise** — divide each coefficient by an entry of a quantisation table (large steps for high frequencies) and round, which sets most of them to zero; then entropy-code the result (run-length + Huffman). Quantisation is the only lossy step; the **quality** setting scales the table.
+
+The 2-D DCT of a block is $C B C^\top$ with the orthonormal DCT matrix $C_{ki} = \alpha_k\cos\frac{\pi(2i+1)k}{16}$.
+
+%%code
+def dct_matrix(N=8):
+    C = np.array([[math.cos(math.pi * (2 * i + 1) * k / (2 * N)) for i in range(N)] for k in range(N)]) * math.sqrt(2 / N)
+    C[0] /= math.sqrt(2); return C
+C8 = dct_matrix()
+block = camera[200:208, 250:258] * 255 - 128
+print("our 8×8 DCT matches scipy.fft.dctn(norm='ortho'):", np.allclose(C8 @ block @ C8.T, sfft.dctn(block, norm="ortho")))
+Q50 = np.array([[16, 11, 10, 16, 24, 40, 51, 61], [12, 12, 14, 19, 26, 58, 60, 55], [14, 13, 16, 24, 40, 57, 69, 56], [14, 17, 22, 29, 51, 87, 80, 62],
+                [18, 22, 37, 56, 68, 109, 103, 77], [24, 35, 55, 64, 81, 104, 113, 92], [49, 64, 78, 87, 103, 121, 120, 101], [72, 92, 95, 98, 112, 100, 103, 99]])   # the standard JPEG luminance table (quality 50)
+def jpeg_like(img, quality):
+    s = 5000 / quality if quality < 50 else 200 - 2 * quality                         # the IJG quality scaling
+    Q = np.clip(np.floor((Q50 * s + 50) / 100), 1, 255)
+    x = img * 255 - 128; H, W = x.shape; out = np.zeros_like(x); nonzero = 0
+    blocks = x.reshape(H // 8, 8, W // 8, 8).transpose(0, 2, 1, 3)
+    coef = np.einsum("ki,abij,lj->abkl", C8, blocks, C8)                               # DCT of every block at once
+    q = np.round(coef / Q); nonzero = int((q != 0).sum())
+    rec = np.einsum("ki,abkl,lj->abij", C8, q * Q, C8)                                  # dequantise + inverse DCT (Cᵀ X C)
+    out = rec.transpose(0, 2, 1, 3).reshape(H, W)
+    return np.clip((out + 128) / 255, 0, 1), nonzero / x.size
+coef_all = np.abs(np.einsum("ki,abij,lj->abkl", C8, (camera * 255 - 128).reshape(64, 8, 64, 8).transpose(0, 2, 1, 3), C8)).mean((0, 1))
+print(f"share of energy in the 4 lowest-frequency DCT coefficients (of 64): {(coef_all[:2, :2] ** 2).sum() / (coef_all ** 2).sum():.0%} (on average per block)")
+from PIL import Image
+for qual in [90, 50, 10]:
+    rec, nz = jpeg_like(camera, qual)
+    buf = io.BytesIO(); Image.fromarray((camera * 255).astype(np.uint8)).save(buf, format="JPEG", quality=qual)
+    real = np.asarray(Image.open(io.BytesIO(buf.getvalue()))) / 255
+    print(f"quality {qual:>2}: our DCT+quantise keeps {nz:5.1%} non-zero coefficients, PSNR {psnr(camera, rec):.1f} dB | "
+          f"real JPEG (Pillow): {len(buf.getvalue()) / 1024:5.1f} KB vs 256 KB raw, PSNR {psnr(camera, real):.1f} dB")
+show([camera, jpeg_like(camera, 50)[0], jpeg_like(camera, 10)[0]], ["original", "quality 50", "quality 10 (8×8 block artefacts)"])
+
+%%md
+At quality 50, only about one coefficient in eight survives and the image looks essentially unchanged; at quality 10 the 8×8 blocks become visible. Our DCT-and-quantise reproduces the real codec's quality closely; the remaining difference is entropy coding (which turns the zeros into a tiny file) plus small implementation details. Successors: JPEG 2000 (wavelets, notebook 43), WebP and AVIF (video-codec intra prediction), and learned codecs.
+
+## 12. Image pyramids
+
+Many tasks need several scales: coarse to find, fine to refine. A **Gaussian pyramid** repeatedly blurs and halves the image (anti-aliased downsampling, section 7). A **Laplacian pyramid** (Burt & Adelson, 1983) stores, at each level, the *difference* between the image and the upsampled next-coarser level — band-pass detail — plus the coarsest image; it reconstructs the original **exactly**, and most coefficients are near zero (good for compression), while editing levels separately enables seamless blending and multi-scale enhancement. CNN feature pyramids (FPN) and SIFT's scale space are descendants.
+
+%%code
+def gaussian_pyramid(img, levels):
+    pyr = [img]
+    for _ in range(levels - 1): pyr.append(transform.rescale(ndimage.gaussian_filter(pyr[-1], 1.0), 0.5, anti_aliasing=False, order=1))
+    return pyr
+def laplacian_pyramid(img, levels):
+    g = gaussian_pyramid(img, levels)
+    return [g[i] - transform.resize(g[i + 1], g[i].shape, order=1) for i in range(levels - 1)] + [g[-1]]
+def reconstruct(lap):
+    img = lap[-1]
+    for band in reversed(lap[:-1]): img = band + transform.resize(img, band.shape, order=1)
+    return img
+lap = laplacian_pyramid(camera, 5)
+print("level sizes:", [b.shape for b in lap])
+print(f"exact reconstruction from the Laplacian pyramid: max error {np.abs(reconstruct(lap) - camera).max():.2e}")
+print("share of band-pass coefficients with |value| < 0.02:", " | ".join(f"level {i}: {np.mean(np.abs(b) < 0.02):.0%}" for i, b in enumerate(lap[:-1])))
+show([camera, lap[0] + 0.5, lap[2] + 0.5, lap[-1]], ["original", "finest band (+0.5)", "level 2 band (+0.5)", "coarsest (32×32)"], size=2.4)
+
+%%md
+## Pitfalls
+- **Shrinking images without anti-aliasing** (in data pipelines too): moiré and jagged features that the model then learns.
+- **Interpolating label masks bilinearly**: produces invalid in-between classes; use nearest neighbour.
+- **Linear filters on impulse noise**: use a median filter.
+- **Global thresholds under uneven lighting**: use local/adaptive thresholds or correct the illumination first.
+- **Ideal (sharp) frequency masks**: they ring; use smooth masks.
+- **Naive inverse filtering**: amplifies noise; regularise (Wiener, Richardson–Lucy, TV).
+- **Confusing coordinate conventions**: (row, column) with $y$ down in arrays vs $(x, y)$ in OpenCV point lists.
+- **Trusting PSNR alone**: check SSIM and look at the images.
+
+## Exercises
+
+**1.** Apply gamma correction with $\gamma$ = 0.5 and 2 to the moon image. Which one brightens the shadows, and what happens to the histogram?
+
+**2.** Run Canny on `noisy_shapes` with σ = 1, 2 and 4. How do precision and recall change, and why?
+
+**3.** Encode the camera image at JPEG quality 30 with our `jpeg_like`, but use a quantisation table of all 16s (no frequency weighting) with the same number of non-zero coefficients. Which looks better by PSNR? (Hint: compare at roughly equal non-zero counts.)
+
+%%code
+# Exercise 1
+for g_ in [0.5, 2.0]:
+    im = (moon / 255) ** g_
+    print(f"Ex 1: γ = {g_}: mean intensity {im.mean():.2f} (original {(moon / 255).mean():.2f}); darkest 10% of pixels now ≤ {np.percentile(im, 10):.2f}")
+
+# Exercise 2
+for s in [1, 2, 4]:
+    f1, p, r = edge_f1(canny_np(noisy_shapes, sigma=s, low=0.1, high=0.25), true_edges)
+    print(f"Ex 2: Canny σ = {s}: precision {p:.2f}, recall {r:.2f}, F1 {f1:.2f}")
+
+# Exercise 3
+rec30, nz30 = jpeg_like(camera, 30)
+def flat_quant(img, step):
+    x = img * 255 - 128; blocks = x.reshape(64, 8, 64, 8).transpose(0, 2, 1, 3)
+    coef = np.einsum("ki,abij,lj->abkl", C8, blocks, C8); q = np.round(coef / step)
+    rec = np.einsum("ki,abkl,lj->abij", C8, q * step, C8).transpose(0, 2, 1, 3).reshape(512, 512)
+    return np.clip((rec + 128) / 255, 0, 1), (q != 0).mean()
+step = min(range(5, 200), key=lambda st: abs(flat_quant(camera, st)[1] - nz30))
+rec_flat, nz_flat = flat_quant(camera, step)
+print(f"Ex 3: JPEG table: {nz30:.1%} non-zero, PSNR {psnr(camera, rec30):.1f} dB | flat step {step}: {nz_flat:.1%} non-zero, PSNR {psnr(camera, rec_flat):.1f} dB "
+      "— PSNR weights all errors equally; the JPEG table spends bits where the eye is sensitive, which SSIM or a viewer rewards more than PSNR")
+
+%%md
+## Key takeaways
+- Images are arrays; **colour spaces** separate what matters (YCbCr: the eye cares about brightness detail far more than colour detail).
+- **Histograms** and **equalisation/CLAHE** fix contrast; **gamma** reshapes tones.
+- **Filtering** is 2-D convolution; Gaussian blur is separable; **median** for impulse noise; **bilateral** to keep edges.
+- **Edges**: gradients + smoothing; **Canny** = smoothing, Sobel, non-maximum suppression, hysteresis.
+- The **frequency domain** removes periodic noise (notch filters); sharp masks ring.
+- **Otsu → morphology → connected components** measures objects; uneven lighting needs local thresholds.
+- **Interpolation** choice and **anti-aliasing** matter in every resize, rotation and augmentation.
+- **Harris**, **HOG**, **SIFT + ratio test + RANSAC** are the classic feature pipeline; **Hough** votes for shapes.
+- **Restoration**: TV and non-local means denoise; **Wiener** deconvolution, not naive inversion, deblurs.
+- **JPEG** = YCbCr + 8×8 DCT + perceptual quantisation + entropy coding; **pyramids** give multi-scale representations.
+
+**Interview track:** `Signal_and_Image_Processing_Notes.md` Part 2 · next: modern vision architectures and transfer learning (the next batch).

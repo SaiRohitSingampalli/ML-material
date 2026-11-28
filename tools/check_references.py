@@ -28,7 +28,10 @@ SOURCES = NOTES + sorted((ROOT / "notebooks" / "_src").glob("*.txt")) + [ROOT / 
 # COVERAGE.md writes file names in short form ("AI_Foundations §1.4"); map them to the files
 SHORT = {"AI_Foundations": "AI_Foundations_Notes.md", "GenAI": "GenAI_Engineering_Notes.md", "ML_System_Design": "ML_System_Design_Notes.md",
          "Probability_Statistics": "Probability_Statistics_Notes.md", "Linear_Algebra": "Linear_Algebra_Notes.md", "Calculus": "Calculus_Notes.md",
-         "ML": "ML_Interview_Notes.md", "DL": "DL_Interview_Notes.md", "NLP": "NLP_LLM_Interview_Notes.md", "RL": "RL_Interview_Notes.md"}
+         "ML": "ML_Interview_Notes.md", "DL": "DL_Interview_Notes.md", "NLP": "NLP_LLM_Interview_Notes.md", "RL": "RL_Interview_Notes.md",
+         "Signal_Image": "Signal_and_Image_Processing_Notes.md",
+         "CV": "Computer_Vision_Notes.md",
+         "Adv": "Advanced_Topics_Notes.md"}
 SHORT_RE = re.compile(r"(?<![A-Za-z_])(" + "|".join(sorted(SHORT, key=len, reverse=True)) + r")(?=\s+(?:§|Parts? ))")
 REF = re.compile(r"(§\d+\.\d+|Parts? \d+(?:\s*(?:–|-|,|and|&)\s*\d+)*)", re.I)
 

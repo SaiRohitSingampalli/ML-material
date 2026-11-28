@@ -1,0 +1,539 @@
+%%md
+# 47 · Beyond Boxes: OCR, Pose Estimation, Tracking, Depth, 3-D Vision and Video
+
+Notebooks 45–46 covered classification, detection and segmentation. This one builds a small working version of each of the other major vision tasks, so you know the core idea, the standard model and the standard metric for each:
+
+| Section | Task | Core idea | Metric |
+|---|---|---|---|
+| 1 | **OCR** (reading text) | CNN features → sequence model → **CTC** loss (no character positions needed) | character error rate |
+| 2 | **Pose estimation** | predict a **heatmap** per keypoint, not coordinates | PCK |
+| 3 | **Multi-object tracking** | detections + **Kalman** motion model + **Hungarian** matching | MOTA, ID switches |
+| 4 | **Depth** | **stereo** disparity by block matching; **monocular** depth by learning | bad-pixel rate; abs-rel, δ<1.25 |
+| 5 | **3-D geometry and point clouds** | pinhole camera, triangulation; **PointNet** on unordered points | reprojection error; accuracy |
+| 6 | **Video** | motion needs **time**: 3-D convolutions or optical flow | accuracy |
+
+**Data.** All synthetic and generated in the notebook (digit strings, stick figures, moving objects, stereo pairs, point clouds, short clips), so the ground truth is exact and everything runs on a CPU. Prerequisites: notebooks 15–16 (CNNs, RNNs), 43 (Kalman filter), 44 (image processing), 45–46.
+
+%%code
+import math, time
+import numpy as np
+import matplotlib.pyplot as plt
+import torch
+from torch import nn
+import torch.nn.functional as F
+import cv2
+from scipy.optimize import linear_sum_assignment
+from scipy import ndimage
+plt.rcParams["figure.figsize"] = (6, 3.4); plt.rcParams["axes.grid"] = False
+torch.set_num_threads(2); torch.manual_seed(0); rng = np.random.default_rng(0)
+def conv_bn(ci, co, s=1): return nn.Sequential(nn.Conv2d(ci, co, 3, s, 1, bias=False), nn.BatchNorm2d(co), nn.ReLU())
+def train_loop(model, batch_fn, loss_fn, steps, lr=2e-3, seed=0):
+    torch.manual_seed(seed); r = np.random.default_rng(seed); opt = torch.optim.Adam(model.parameters(), lr)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, lr, total_steps=steps); losses = []
+    for _ in range(steps):
+        loss = loss_fn(model, *batch_fn(r)); opt.zero_grad(); loss.backward(); opt.step(); sched.step(); losses.append(loss.item())
+    model.eval(); return losses
+
+%%md
+## 1. OCR: reading text with a CRNN and CTC
+
+A text line is a sequence of characters of unknown length at unknown positions. Labelling where every character starts would be expensive, so the standard approach (CRNN, Shi et al., 2015) avoids it:
+1. a CNN turns the image into a sequence of feature columns (left to right);
+2. a bidirectional RNN (or a transformer) reads the sequence;
+3. each column predicts a distribution over characters **plus a "blank"**;
+4. the **CTC loss** (connectionist temporal classification, Graves et al., 2006) sums the probability of **every alignment** of the label to the columns that collapses to it — merge repeated characters, then delete blanks: `--33-0-7-` → `307`. A blank between two equal characters is how `33` is spelled.
+
+Decoding: take the best character per column and collapse (greedy), or beam search with a language model.
+
+%%code
+def render_text(text, r, w=128, h=32):
+    canvas = np.full((h, w), int(255 * r.uniform(0.0, 0.2)), np.uint8)                   # OpenCV draws text on 8-bit images
+    x = int(r.integers(2, 10)); scale = r.uniform(0.75, 0.95); thick = int(r.integers(1, 3))
+    cv2.putText(canvas, text, (x, int(h * 0.75)), cv2.FONT_HERSHEY_SIMPLEX, scale, int(255 * r.uniform(0.7, 1.0)), thick, cv2.LINE_AA)
+    img = cv2.GaussianBlur(canvas.astype(np.float32) / 255, (3, 3), r.uniform(0.3, 1.0))
+    return (img + 0.08 * r.normal(size=img.shape)).astype(np.float32)
+def text_batch(r, n=32):
+    texts = ["".join(map(str, r.integers(0, 10, r.integers(3, 8)))) for _ in range(n)]
+    return torch.tensor(np.stack([render_text(t, r) for t in texts]))[:, None], texts
+class CRNN(nn.Module):
+    def __init__(self, n_chars=10, c=32):
+        super().__init__()
+        self.cnn = nn.Sequential(conv_bn(1, c), nn.MaxPool2d(2), conv_bn(c, 2 * c), nn.MaxPool2d(2), conv_bn(2 * c, 2 * c), nn.MaxPool2d((2, 1)), conv_bn(2 * c, 2 * c))
+        self.rnn = nn.LSTM(2 * c * 4, 64, bidirectional=True, batch_first=True); self.out = nn.Linear(128, n_chars + 1)   # class 0 = blank
+    def forward(self, x):
+        f = self.cnn(x)                                                                    # (B, C, 4, 32): 32 columns
+        f = f.permute(0, 3, 1, 2).flatten(2)                                               # (B, 32 columns, C·4)
+        return self.out(self.rnn(f)[0]).log_softmax(-1)                                    # (B, T=32, 11)
+def ctc_loss(model, x, texts):
+    logp = model(x).transpose(0, 1)                                                        # (T, B, C) as nn.CTCLoss expects
+    targets = torch.tensor([int(ch) + 1 for t in texts for ch in t]); tl = torch.tensor([len(t) for t in texts])
+    return F.ctc_loss(logp, targets, torch.full((len(texts),), logp.shape[0], dtype=torch.long), tl, blank=0, zero_infinity=True)
+
+r_show = np.random.default_rng(3); fig, ax = plt.subplots(1, 3, figsize=(9, 1.4))
+for a in ax: t = "".join(map(str, r_show.integers(0, 10, 6))); a.imshow(render_text(t, r_show), cmap="gray"); a.set_title(t, fontsize=8); a.axis("off")
+plt.tight_layout(); plt.show()
+
+%%md
+### 🐍 The CTC forward algorithm
+To check we understand the loss, compute it from scratch for one example and compare with PyTorch. Extend the label with blanks between and around characters ($\ell' $ of length $2|\ell|+1$), then dynamic programming over columns: $\alpha_t(s)$ = probability of all alignments of the first $t$ columns that end at position $s$ of $\ell'$. A position can be reached from itself, from the previous one, or — when it's a character different from the one two back — skipping a blank.
+
+%%code
+def ctc_forward_py(logp, label, blank=0):
+    """🐍 −log P(label | per-column log-probabilities logp[t][c])."""
+    ext = [blank]
+    for ch in label: ext += [ch, blank]
+    T, S = len(logp), len(ext); NEG = -1e30
+    def lse(*xs):
+        m = max(xs); return m if m == NEG else m + math.log(sum(math.exp(x - m) for x in xs))
+    alpha = [NEG] * S; alpha[0] = logp[0][ext[0]]; alpha[1] = logp[0][ext[1]]
+    for t in range(1, T):
+        new = [NEG] * S
+        for s in range(S):
+            terms = [alpha[s]] + ([alpha[s - 1]] if s >= 1 else []) + ([alpha[s - 2]] if s >= 2 and ext[s] != blank and ext[s] != ext[s - 2] else [])
+            new[s] = lse(*terms) + logp[t][ext[s]]
+        alpha = new
+    return -lse(alpha[-1], alpha[-2])
+lp = torch.randn(12, 1, 11).log_softmax(-1); label = [4, 4, 2]                               # "33" + "1" in our +1 indexing, with a repeat
+ours = ctc_forward_py(lp[:, 0].tolist(), label)
+ref = F.ctc_loss(lp, torch.tensor(label), torch.tensor([12]), torch.tensor([3]), blank=0, reduction="sum").item()
+print(f"CTC loss — ours {ours:.5f} | torch {ref:.5f}")
+
+def greedy_decode(logp):
+    best = logp.argmax(-1).tolist(); out, prev = [], 0
+    for b in best:
+        if b != prev and b != 0: out.append(str(b - 1))
+        prev = b
+    return "".join(out)
+def edit_distance(a, b):
+    d = list(range(len(b) + 1))
+    for i in range(1, len(a) + 1):
+        prev, d[0] = d[0], i
+        for j in range(1, len(b) + 1): prev, d[j] = d[j], min(d[j] + 1, d[j - 1] + 1, prev + (a[i - 1] != b[j - 1]))
+    return d[-1]
+t0 = time.time(); crnn = CRNN(); losses = train_loop(crnn, text_batch, ctc_loss, steps=1500)
+xt, tt = text_batch(np.random.default_rng(99), 500)
+with torch.no_grad(): preds = [greedy_decode(lp_) for lp_ in crnn(xt)]
+cer = sum(edit_distance(p, t) for p, t in zip(preds, tt)) / sum(len(t) for t in tt)
+print(f"trained in {time.time() - t0:.0f} s | character error rate {cer:.2%} | whole strings exactly right {np.mean([p == t for p, t in zip(preds, tt)]):.1%}")
+print("examples:", [(t, p) for t, p in zip(tt[:6], preds[:6])])
+
+%%md
+The model reads strings of 3–7 digits it was never told the positions of. **Character error rate** (edit distance / number of characters) is the standard metric; exact-string accuracy is stricter. Real OCR adds text **detection** (find lines and words first), more characters, language models in the decoder, and — increasingly — transformer encoder–decoders (TrOCR) or end-to-end vision–language models that read documents directly.
+
+## 2. Pose estimation: heatmaps vs coordinates
+
+**Keypoint** (pose) estimation finds specific points — joints of a body, corners of a document, facial landmarks. Regressing the $(x, y)$ coordinates directly with a CNN + fully-connected head is the obvious approach; the approach that won (Tompson et al. 2014, Newell et al. 2016, HRNet) is to predict a **heatmap per keypoint** — a Gaussian bump at its location — and take the peak. Heatmaps keep the problem fully convolutional (translation-equivariant), give a dense training signal, and naturally represent uncertainty.
+
+Our "people": stick figures with a head, two hands and two feet, random position, size and limb angles. The metric is **PCK** (percentage of correct keypoints): a prediction is correct if within a distance threshold of the truth (here 3 pixels on 64×64 images).
+
+%%code
+KP = ["head", "left hand", "right hand", "left foot", "right foot"]
+def stick_figure(r, size=64, x_range=((26, 38),)):
+    canvas = np.full((size, size), int(255 * r.uniform(0, 0.2)), np.uint8); s = r.uniform(0.7, 1.1)
+    lo, hi = x_range[r.integers(0, len(x_range))]
+    hip = np.array([r.uniform(lo, hi), r.uniform(34, 42)]); neck = hip + np.array([r.uniform(-3, 3), -14 * s])
+    head = neck + np.array([0, -5 * s])
+    def limb(base, ang, L): return base + L * s * np.array([math.sin(ang), math.cos(ang)])
+    lh, rh = limb(neck, r.uniform(0.5, 2.6), 12), limb(neck, -r.uniform(0.5, 2.6), 12)
+    lf, rf = limb(hip, r.uniform(0.1, 0.8), 14), limb(hip, -r.uniform(0.1, 0.8), 14)
+    v = int(255 * r.uniform(0.7, 1.0)); P = lambda p: (int(round(p[0])), int(round(p[1])))
+    for a, b in [(hip, neck), (neck, lh), (neck, rh), (hip, lf), (hip, rf)]: cv2.line(canvas, P(a), P(b), v, 2, cv2.LINE_AA)
+    cv2.circle(canvas, P(head), int(4 * s), v, -1, cv2.LINE_AA)
+    img = canvas.astype(np.float32) / 255
+    pts = np.array([head, lh, rh, lf, rf]); return (img + 0.05 * r.normal(size=img.shape)).astype(np.float32), pts
+def pose_batch(r, n=32, x_range=((26, 38),)):
+    out = [stick_figure(r, x_range=x_range) for _ in range(n)]; return torch.tensor(np.stack([o[0] for o in out]))[:, None], torch.tensor(np.stack([o[1] for o in out]), dtype=torch.float32)
+class HeatmapNet(nn.Module):
+    def __init__(self, c=32, k=5):
+        super().__init__()
+        self.down = nn.Sequential(conv_bn(1, c), conv_bn(c, c, 2), conv_bn(c, 2 * c), conv_bn(2 * c, 2 * c, 2), conv_bn(2 * c, 2 * c))
+        self.up = nn.Sequential(nn.Upsample(scale_factor=2), conv_bn(2 * c, c), nn.Upsample(scale_factor=2), conv_bn(c, c), nn.Conv2d(c, k, 1))
+    def forward(self, x): return self.up(self.down(x))
+class RegressNet(nn.Module):
+    def __init__(self, c=32, k=5):
+        super().__init__(); self.f = nn.Sequential(conv_bn(1, c), conv_bn(c, c, 2), conv_bn(c, 2 * c), conv_bn(2 * c, 2 * c, 2), conv_bn(2 * c, 2 * c, 2))
+        self.head = nn.Sequential(nn.Flatten(), nn.Linear(2 * c * 8 * 8, 256), nn.ReLU(), nn.Linear(256, 2 * k))
+    def forward(self, x): return self.head(self.f(x)).view(-1, 5, 2) * 32 + 32
+yy, xx = torch.meshgrid(torch.arange(64.), torch.arange(64.), indexing="ij")
+def heat_target(pts, sigma=1.5): return torch.exp(-((xx - pts[..., 0, None, None]) ** 2 + (yy - pts[..., 1, None, None]) ** 2) / (2 * sigma ** 2))
+def heat_loss(m, x, p): return F.mse_loss(m(x), heat_target(p)) * 100
+def reg_loss(m, x, p): return F.smooth_l1_loss(m(x), p)
+def decode_heat(h):
+    B, K, H, W = h.shape; idx = h.flatten(2).argmax(-1); return torch.stack([idx % W, idx // W], -1).float()
+test_sets = {"positions seen in training": pose_batch(np.random.default_rng(77), 500),
+             "figures shifted to unseen positions": pose_batch(np.random.default_rng(78), 500, x_range=((14, 20), (44, 50)))}
+for name, model, lf in [("direct coordinate regression", RegressNet(), reg_loss), ("heatmaps", HeatmapNet(), heat_loss)]:
+    t0 = time.time(); train_loop(model, pose_batch, lf, steps=1200); line = []
+    for tname, (xt, pt) in test_sets.items():
+        with torch.no_grad(): pred = model(xt) if name.startswith("direct") else decode_heat(model(xt))
+        err = (pred - pt).norm(dim=-1); line.append(f"{tname}: PCK@3px {(err < 3).float().mean():.3f}, mean error {err.mean():.1f} px")
+    print(f"{name:>28} | " + " | ".join(line) + f" | {time.time() - t0:.0f} s")
+    if name == "heatmaps": heat_model = model
+
+%%md
+On figures placed where the training figures were, both approaches are precise — this task is easy. The difference appears when the same figures appear somewhere new: the heatmap network is fully convolutional, so a hand detected at a new position simply lights up a new position in the heatmap; the regression network's fully connected head has learned a mapping from feature positions to coordinates that only covers the positions it saw, and its predictions are pulled back towards them. Translation equivariance, plus a dense, per-pixel training signal, is why heatmaps became the standard. One failure mode to know: **left/right confusion** — the figure's "left hand" is defined here by its angle range, so an image of a symmetric pose can be ambiguous; real pose datasets have the same problem with people facing towards or away from the camera, and models use context (and flip-consistent training) to resolve it. Multi-person pose needs grouping: **top-down** (detect each person, then run single-person pose — e.g. HRNet, ViTPose) or **bottom-up** (detect all keypoints, then assemble people — OpenPose's part affinity fields).
+
+## 3. Multi-object tracking
+
+Tracking gives each object an **identity** that persists over frames. The dominant approach is **tracking-by-detection**:
+1. run a detector on each frame;
+2. **predict** where each existing track should be now with a motion model — a constant-velocity **Kalman filter** (notebook 43);
+3. **associate** detections with tracks by solving an assignment problem — the **Hungarian algorithm** minimises total cost (distance, or 1 − IoU, possibly plus appearance-embedding distance), with **gating** to forbid implausible matches;
+4. update matched tracks, start tracks for unmatched detections, delete tracks unmatched for too long.
+
+This is SORT (Bewley et al., 2016); DeepSORT adds appearance features, ByteTrack also uses low-score detections.
+
+**Metrics.** **MOTA** $= 1 - \frac{\text{FN} + \text{FP} + \text{ID switches}}{\text{ground-truth objects}}$ summarises misses, false alarms and identity errors; **ID switches** count how often a true object's assigned track changes. (IDF1 and HOTA are newer metrics that weight identity more.)
+
+The test: 10 objects moving at constant velocity (bouncing off the walls), crossing paths, observed by a noisy detector that misses 10% of objects and adds false alarms — once with slow objects, once with fast ones.
+
+%%code
+def simulate_tracks(T=80, n=10, seed=0, speed=1.2, miss=0.1):
+    r = np.random.default_rng(seed); pos = r.uniform(10, 90, (n, 2)); vel = r.normal(0, speed, (n, 2)); gt, dets = [], []
+    for t in range(T):
+        pos = pos + vel; bounce = (pos < 0) | (pos > 100); vel[bounce] *= -1; pos = np.clip(pos, 0, 100)
+        gt.append(pos.copy())
+        d = [p + r.normal(0, 1.0, 2) for p in pos if r.random() > miss] + [r.uniform(0, 100, 2) for _ in range(r.poisson(0.5))]
+        dets.append(np.array(d).reshape(-1, 2))
+    return gt, dets
+class KalmanTrack:
+    F_ = np.array([[1, 0, 1, 0], [0, 1, 0, 1], [0, 0, 1, 0], [0, 0, 0, 1]], float); H_ = np.array([[1, 0, 0, 0], [0, 1, 0, 0]], float)
+    def __init__(self, z, tid):
+        self.x = np.array([z[0], z[1], 0, 0], float); self.P = np.diag([4, 4, 25, 25.]); self.id = tid; self.missed = 0; self.hits = 1
+    def predict(self, q=0.05):
+        self.x = self.F_ @ self.x; self.P = self.F_ @ self.P @ self.F_.T + q * np.eye(4); return self.x[:2]
+    def update(self, z, r_=1.0):
+        S = self.H_ @ self.P @ self.H_.T + r_ * np.eye(2); K = self.P @ self.H_.T @ np.linalg.inv(S)
+        self.x = self.x + K @ (z - self.H_ @ self.x); self.P = (np.eye(4) - K @ self.H_) @ self.P; self.missed = 0; self.hits += 1
+def run_tracker(dets, use_kalman=True, use_hungarian=True, gate=6.0, max_missed=3):
+    tracks, next_id, out = [], 0, []
+    for D in dets:
+        preds = np.array([t.predict() if use_kalman else t.x[:2] for t in tracks]).reshape(-1, 2)
+        matches, used_t, used_d = [], set(), set()
+        if len(tracks) and len(D):
+            cost = np.linalg.norm(preds[:, None] - D[None], axis=-1)
+            if use_hungarian:
+                rows, cols = linear_sum_assignment(cost); matches = [(i, j) for i, j in zip(rows, cols) if cost[i, j] < gate]
+            else:                                                                           # greedy: each track grabs its nearest free detection
+                for i in np.argsort(cost.min(1)):
+                    j = int(np.argmin(np.where(np.isin(np.arange(len(D)), list(used_d)), np.inf, cost[i])))
+                    if cost[i, j] < gate and j not in used_d: matches.append((i, j)); used_d.add(j)
+        used_t = {i for i, _ in matches}; used_d = {j for _, j in matches}
+        for i, j in matches:
+            if use_kalman: tracks[i].update(D[j])
+            else: tracks[i].x[:2] = D[j]; tracks[i].missed = 0; tracks[i].hits += 1
+        for i, t in enumerate(tracks):
+            if i not in used_t: t.missed += 1
+        tracks = [t for t in tracks if t.missed <= max_missed]
+        for j in range(len(D)):
+            if j not in used_d: tracks.append(KalmanTrack(D[j], next_id)); next_id += 1
+        out.append([(t.id, t.x[:2].copy()) for t in tracks if t.hits >= 2 and t.missed == 0])  # report confirmed, currently-seen tracks
+    return out
+def mota(gt, out, thr=4.0):
+    fn = fp = idsw = 0; last = {}
+    for G, O in zip(gt, out):
+        if len(O) == 0: fn += len(G); continue
+        P = np.array([p for _, p in O]); cost = np.linalg.norm(G[:, None] - P[None], axis=-1); rows, cols = linear_sum_assignment(cost)
+        ok = [(i, j) for i, j in zip(rows, cols) if cost[i, j] < thr]
+        fn += len(G) - len(ok); fp += len(O) - len(ok)
+        for i, j in ok:
+            tid = O[j][0]
+            if i in last and last[i] != tid: idsw += 1
+            last[i] = tid
+    total = sum(len(G) for G in gt); return 1 - (fn + fp + idsw) / total, fn, fp, idsw
+results = {"greedy nearest detection, no motion model": dict(use_kalman=False, use_hungarian=False),
+           "Hungarian matching, no motion model": dict(use_kalman=False, use_hungarian=True),
+           "Kalman prediction + Hungarian (SORT-style)": dict(use_kalman=True, use_hungarian=True)}
+for speed in [1.2, 2.5]:
+    print(f"objects moving ~{speed} units per frame (detection noise σ = 1, matching gate 6):")
+    for name, kw in results.items():
+        agg = np.zeros(4)
+        for seed in range(20):
+            gt, dets = simulate_tracks(seed=seed, speed=speed); agg += np.array(mota(gt, run_tracker(dets, **kw)))
+        m_, fn, fp, idsw = agg / 20
+        print(f"   {name:>42}: MOTA {m_:.3f} | per sequence: misses {fn:.0f}, false positives {fp:.0f}, ID switches {idsw:.1f}")
+
+%%md
+When objects move little between frames compared with their spacing and the matching gate, matching each track to the nearest detection near its last position works fine, and the motion model adds nothing. When they move fast, the last position is often outside the gate or closer to another object: tracks are lost and restarted (misses and ID switches). The Kalman filter compares detections with where each object *should be now*, and its velocity estimate carries tracks through missed detections — it is clearly ahead in the fast scenario. The Hungarian algorithm finds the best *joint* assignment instead of letting tracks grab detections one at a time; with few close calls, as here, greedy matching does about as well — Hungarian matters in crowded scenes where detections are genuinely ambiguous.
+
+## 4. Depth
+
+### Stereo: depth from two cameras
+Two cameras a distance $B$ apart (the **baseline**) see a point at horizontal positions differing by the **disparity** $d$; with focal length $f$ (in pixels), depth is
+$$ Z = \frac{f B}{d}. $$
+After **rectification** (warping both images so matching points lie on the same row), finding depth is a 1-D search along rows. **Block matching**: for each pixel, compare a small window in the left image with windows shifted by $d = 0, 1, \dots, d_{max}$ in the right image, and take the shift with the smallest **sum of absolute differences**. Semi-global matching (SGM) adds smoothness constraints along several directions. Textureless regions and occlusions are the classic failure cases.
+
+%%code
+def make_stereo_pair(seed=0, H=96, W=128):
+    """A textured background plus textured rectangles at different depths; the right view is rendered by shifting each layer by its disparity."""
+    r = np.random.default_rng(seed); tex = lambda h, w: ndimage.gaussian_filter(r.random((h, w)), 1.0)
+    layers = [(4, np.ones((H, W), bool), tex(H, W + 40))]                                   # background: disparity 4
+    for d in [8, 12, 16]:
+        y0, x0 = r.integers(5, H - 35), r.integers(25, W - 45); m = np.zeros((H, W), bool); m[y0:y0 + 30, x0:x0 + 35] = True
+        layers.append((d, m, tex(H, W + 40)))
+    L = np.zeros((H, W)); R = np.zeros((H, W)); disp = np.zeros((H, W)); Rdisp = np.zeros((H, W))
+    for d, m, t in layers:                                                                  # back to front: nearer layers overwrite
+        L[m] = t[:, 20:20 + W][m]; disp[m] = d
+        mR = np.roll(m, -d, axis=1); mR[:, W - d:] = False                                  # a point at x in the left view is at x − d in the right
+        R[mR] = t[:, 20 + d:20 + d + W][mR]; Rdisp[mR] = d
+    occluded = np.zeros((H, W), bool)                                                       # left pixels whose match is hidden in the right view
+    xs = np.arange(W)[None, :] - disp.astype(int); valid = xs >= 0
+    occluded[valid] = Rdisp[np.nonzero(valid)[0], xs[valid]] != disp[valid]; occluded[~valid] = True
+    return L.astype(np.float32), R.astype(np.float32), disp, occluded
+def block_match(L, R, max_d=24, win=7):
+    """🔢 SAD block matching: cost volume over disparities, box-filtered, then argmin."""
+    H, W = L.shape; costs = np.full((max_d + 1, H, W), np.inf)
+    for d in range(max_d + 1):
+        diff = np.full((H, W), 1.0); diff[:, d:] = np.abs(L[:, d:] - R[:, :W - d])
+        costs[d] = ndimage.uniform_filter(diff, win)
+    return costs.argmin(0).astype(float)
+L, R, true_disp, occ = make_stereo_pair()
+valid = ~occ; valid[:, :24] = False
+def bad_pixels(est, thr=1.0): return np.mean(np.abs(est[valid] - true_disp[valid]) > thr)
+ours = block_match(L, R)
+u8 = lambda a: (np.clip(a, 0, 1) * 255).astype(np.uint8)
+bm = cv2.StereoBM_create(numDisparities=32, blockSize=9).compute(u8(L), u8(R)).astype(float) / 16
+sgbm = cv2.StereoSGBM_create(minDisparity=0, numDisparities=32, blockSize=5, P1=8 * 25, P2=32 * 25, uniquenessRatio=5).compute(u8(L), u8(R)).astype(float) / 16
+def report(name, est):
+    has = valid & (est >= 0)                                                                # OpenCV marks pixels it refuses to estimate as negative
+    print(f"{name:>22}: estimate for {has.sum() / valid.sum():6.1%} of evaluable pixels | of those, error > 1 px: {np.mean(np.abs(est[has] - true_disp[has]) > 1):.1%}")
+for name, est in [("ours (SAD, 7×7)", ours), ("OpenCV StereoBM", bm), ("OpenCV StereoSGBM", sgbm)]: report(name, est)
+print(f"occluded pixels (no correct match exists): {occ.mean():.1%}")
+f_px, B_m = 500.0, 0.12
+for d in [4, 8, 16]:
+    Z = f_px * B_m / d; dZ = f_px * B_m / (d - 1) - Z
+    print(f"disparity {d:>2} px → depth {Z:5.2f} m; a 1-pixel disparity error changes depth by {dZ:4.2f} m")
+fig, ax = plt.subplots(1, 4, figsize=(10, 2.4))
+for a, im, t in zip(ax, [L, true_disp, ours, sgbm], ["left image", "true disparity", "our block matching", "OpenCV SGBM"]):
+    a.imshow(im, cmap="gray" if t == "left image" else "viridis", vmin=None if t == "left image" else 0, vmax=None if t == "left image" else 18); a.set_title(t, fontsize=8); a.axis("off")
+plt.tight_layout(); plt.show()
+
+%%md
+Block matching recovers the layered depth; errors concentrate at depth edges, where the window straddles two depths, and next to the occluded strips. OpenCV's matchers are more conservative: they **refuse** to estimate pixels that fail texture, uniqueness or left–right consistency checks (marked invalid, shown dark), trading coverage for reliability — always report both coverage and accuracy for a stereo method. (Their default parameters are also tuned for real camera images, not our synthetic textures.) Note the geometry: **depth error grows with the square of depth** ($\partial Z / \partial d = -fB/d^2$), so stereo is accurate close up and poor far away — a wider baseline helps. Learned stereo networks (cost volumes + 3-D convolutions, RAFT-Stereo) are now the most accurate.
+
+### Monocular depth: learning depth from a single image
+One image has no disparity, so depth must come from learned **cues**: perspective (parallel lines converge), position relative to the horizon, the known size of familiar objects, texture gradients, occlusion. A network learns them from data with depth labels (or from video and stereo by self-supervision). Single-image depth is only defined up to scale unless the scene contains objects of known size — which is why many models predict **relative** depth.
+
+Our scenes: a textured ground plane, receding to a horizon, with upright boxes standing on it. The depth of each ground pixel is $Z = f h / (y - y_{horizon})$; a box takes the depth of the ground where it stands.
+
+%%code
+def ground_scene(r, size=48):
+    f, cam_h, horizon = 40.0, 1.5, 12
+    yy_, xx_ = np.mgrid[:size, :size].astype(float); below = yy_ > horizon + 0.5
+    Z = np.where(below, f * cam_h / np.maximum(yy_ - horizon, 0.5), 60.0); Z = np.minimum(Z, 60.0)
+    X = (xx_ - size / 2) * Z / f; checker = ((np.floor(X / 1.0) + np.floor(Z / 1.0)) % 2).astype(float)
+    img = np.where(below, 0.3 + 0.4 * checker, 0.85).astype(np.float32)                        # sky above the horizon
+    for _ in range(r.integers(1, 4)):
+        zb = r.uniform(3, 20); yb = horizon + f * cam_h / zb; hb = r.uniform(0.8, 2.0) * f / zb; wb = r.uniform(0.5, 1.5) * f / zb; xb = r.uniform(5, size - 5)
+        y0, y1, x0, x1 = int(max(0, yb - hb)), int(min(size, yb)), int(max(0, xb - wb / 2)), int(min(size, xb + wb / 2))
+        if y1 > y0 and x1 > x0:
+            region = Z[y0:y1, x0:x1] > zb * 0.98; Z[y0:y1, x0:x1][region] = zb; img[y0:y1, x0:x1][region] = r.uniform(0.0, 0.25)
+    return (img + 0.03 * r.normal(size=img.shape)).astype(np.float32), Z.astype(np.float32)
+def depth_batch(r, n=32):
+    out = [ground_scene(r) for _ in range(n)]; return torch.tensor(np.stack([o[0] for o in out]))[:, None], torch.tensor(np.log(np.stack([o[1] for o in out])))
+def depth_loss(m, x, logz): return F.l1_loss(m(x)[:, 0], logz)
+class DepthNet(nn.Module):
+    def __init__(self, c=24):
+        super().__init__(); self.enc = nn.Sequential(conv_bn(1, c), conv_bn(c, c, 2), conv_bn(c, 2 * c), conv_bn(2 * c, 2 * c, 2), conv_bn(2 * c, 2 * c))
+        self.dec = nn.Sequential(nn.Upsample(scale_factor=2), conv_bn(2 * c, c), nn.Upsample(scale_factor=2), conv_bn(c + 0, c), nn.Conv2d(c, 1, 1))
+        self.coord = None
+    def forward(self, x): return self.dec(self.enc(x)) + 2.0
+t0 = time.time(); dnet = DepthNet(); train_loop(dnet, depth_batch, depth_loss, steps=1000)
+xd, logzd = depth_batch(np.random.default_rng(5), 200)
+with torch.no_grad(): pred_z = dnet(xd)[:, 0].exp().numpy()
+true_z = logzd.exp().numpy(); ground = true_z < 59
+def depth_metrics(p, t):
+    return np.mean(np.abs(p - t) / t), np.mean(np.maximum(p / t, t / p) < 1.25)
+absrel, d125 = depth_metrics(pred_z[ground], true_z[ground])
+base_absrel, base_d125 = depth_metrics(np.full_like(true_z[ground], np.median(true_z[ground])), true_z[ground])
+row_mean = np.array([np.median(true_z[:, i][ground[:, i]]) if ground[:, i].any() else 60 for i in range(48)])
+rb_absrel, rb_d125 = depth_metrics(np.broadcast_to(row_mean[None, :, None], true_z.shape)[ground], true_z[ground])
+print(f"trained in {time.time() - t0:.0f} s | network: abs-rel {absrel:.3f}, δ<1.25 {d125:.1%} | "
+      f"'median depth everywhere' {base_absrel:.3f}, {base_d125:.1%} | 'median depth of each image row' {rb_absrel:.3f}, {rb_d125:.1%}")
+box_px = ground & (np.abs(true_z - np.broadcast_to(row_mean[None, :, None], true_z.shape)) / true_z > 0.3)
+print(f"on box pixels (where depth differs from the ground at that row): network abs-rel {depth_metrics(pred_z[box_px], true_z[box_px])[0]:.3f} | "
+      f"row baseline {depth_metrics(np.broadcast_to(row_mean[None, :, None], true_z.shape)[box_px], true_z[box_px])[0]:.3f}")
+
+%%md
+The network beats a constant guess by a wide margin. A stronger baseline — "depth depends on the image row" — already captures the ground plane, so the interesting part is the **boxes**: the network learns that a box takes the depth of the ground where it *stands*, which a row-based rule can't know. Standard metrics: **abs-rel** (mean $|\hat Z - Z|/Z$) and **δ < 1.25** (share of pixels within 25% of the truth). Modern monocular models (MiDaS, Depth Anything) train on millions of images and predict relative depth that is then scaled.
+
+## 5. 3-D geometry and point clouds
+
+### The pinhole camera, projection and triangulation
+A 3-D point $\mathbf X$ (world coordinates) appears at pixel $\mathbf x \sim K\,[R \mid \mathbf t]\,\mathbf X$: the **extrinsics** $[R \mid \mathbf t]$ move it into camera coordinates, the **intrinsics** $K = \begin{bmatrix} f_x & 0 & c_x \\ 0 & f_y & c_y \\ 0 & 0 & 1\end{bmatrix}$ project and convert to pixels, and "∼" means divide by the last coordinate (depth). **Calibration** estimates $K$ (and lens distortion) from images of a known pattern. With two calibrated views of the same point, **triangulation** recovers it: each view gives two linear equations in $\mathbf X$ (the **DLT**), solved by SVD. This is the core of stereo, structure-from-motion and SLAM.
+
+%%code
+K = np.array([[500.0, 0, 320], [0, 500.0, 240], [0, 0, 1]])
+def rot_y(a): return np.array([[math.cos(a), 0, math.sin(a)], [0, 1, 0], [-math.sin(a), 0, math.cos(a)]])
+P1 = K @ np.hstack([np.eye(3), np.zeros((3, 1))])                                       # camera 1 at the origin
+R2, t2 = rot_y(-0.15), np.array([[-0.5], [0], [0.05]]); P2 = K @ np.hstack([R2, t2])      # camera 2: 0.5 m to the right, turned slightly
+def project(P, X): x = P @ np.c_[X, np.ones(len(X))].T; return (x[:2] / x[2]).T
+def triangulate_dlt(P1, P2, x1, x2):
+    """🔢 Linear triangulation: stack x × (P X) = 0 for both views and take the SVD null vector."""
+    out = []
+    for (u1, v1), (u2, v2) in zip(x1, x2):
+        A = np.stack([u1 * P1[2] - P1[0], v1 * P1[2] - P1[1], u2 * P2[2] - P2[0], v2 * P2[2] - P2[1]])
+        X = np.linalg.svd(A)[2][-1]; out.append(X[:3] / X[3])
+    return np.array(out)
+Xw = np.c_[rng.uniform(-1, 1, 2000), rng.uniform(-1, 1, 2000), rng.uniform(3, 9, 2000)]
+x1 = project(P1, Xw) + rng.normal(0, 0.5, (2000, 2)); x2 = project(P2, Xw) + rng.normal(0, 0.5, (2000, 2))      # half-pixel noise
+X_ours = triangulate_dlt(P1, P2, x1, x2)
+Xh = cv2.triangulatePoints(P1, P2, x1.T, x2.T); X_cv = (Xh[:3] / Xh[3]).T
+print(f"triangulation from two views with 0.5 px noise: mean 3-D error ours {np.linalg.norm(X_ours - Xw, axis=1).mean() * 100:.1f} cm | "
+      f"OpenCV {np.linalg.norm(X_cv - Xw, axis=1).mean() * 100:.1f} cm | same result: {np.allclose(X_ours, X_cv, atol=1e-6)}")
+print(f"reprojection error of our points: {np.linalg.norm(project(P1, X_ours) - x1, axis=1).mean():.2f} px (view 1), {np.linalg.norm(project(P2, X_ours) - x2, axis=1).mean():.2f} px (view 2)")
+err3d = np.linalg.norm(X_ours - Xw, axis=1)
+print("error grows with distance (≈ Z²): " + " | ".join(f"{lo}–{lo + 2} m: {err3d[(Xw[:, 2] >= lo) & (Xw[:, 2] < lo + 2)].mean() * 100:.1f} cm" for lo in (3, 5, 7)))
+
+%%md
+### Learning on point clouds: PointNet
+LiDAR and depth sensors produce **point clouds**: unordered sets of $(x, y, z)$ points. A network for sets must give the same answer for any ordering of its input. **PointNet** (Qi et al., 2017) applies the **same small MLP to every point** independently, then combines them with a **symmetric function** (max-pooling over points), then classifies the pooled vector. Shared per-point weights + a symmetric pool = **permutation invariance** by construction. (PointNet++ adds local neighbourhoods; point transformers use attention; voxel and range-image methods convert to grids instead.)
+
+Classes: sphere, cube, cylinder, cone, torus — 256 points sampled on each surface, randomly rotated, scaled and jittered.
+
+%%code
+SHAPES3D = ["sphere", "cube", "cylinder", "cone", "torus"]
+def sample_shape(k, r, n=256):
+    if k == 0: p = r.normal(size=(n, 3)); p /= np.linalg.norm(p, axis=1, keepdims=True)
+    elif k == 1: p = r.uniform(-1, 1, (n, 3)); ax_ = r.integers(0, 3, n); p[np.arange(n), ax_] = r.choice([-1, 1], n)
+    elif k == 2:
+        th, z = r.uniform(0, 2 * np.pi, n), r.uniform(-1, 1, n); p = np.c_[np.cos(th), np.sin(th), z]
+    elif k == 3:
+        th, h = r.uniform(0, 2 * np.pi, n), np.sqrt(r.uniform(0, 1, n)); p = np.c_[h * np.cos(th), h * np.sin(th), 1 - 2 * h]
+    else:
+        u, v = r.uniform(0, 2 * np.pi, (2, n)); p = np.c_[(1 + 0.4 * np.cos(v)) * np.cos(u), (1 + 0.4 * np.cos(v)) * np.sin(u), 0.4 * np.sin(v)]
+    Q = np.linalg.qr(r.normal(size=(3, 3)))[0]                                               # random rotation
+    return (p @ Q.T * r.uniform(0.7, 1.3) + r.normal(0, 0.02, p.shape)).astype(np.float32)
+def cloud_batch(r, n=32):
+    y = r.integers(0, 5, n); return torch.tensor(np.stack([sample_shape(k, r) for k in y])), torch.tensor(y)
+class PointNet(nn.Module):
+    def __init__(self, n_classes=5):
+        super().__init__()
+        self.mlp = nn.Sequential(nn.Linear(3, 64), nn.ReLU(), nn.Linear(64, 128), nn.ReLU(), nn.Linear(128, 256))   # shared across points
+        self.head = nn.Sequential(nn.ReLU(), nn.Linear(256, 128), nn.ReLU(), nn.Linear(128, n_classes))
+    def forward(self, pts): return self.head(self.mlp(pts).max(dim=1).values)                  # max over points: order doesn't matter
+class FlatMLP(nn.Module):
+    """A non-invariant baseline: concatenate the points in the given order."""
+    def __init__(self, n_classes=5, n=256):
+        super().__init__(); self.f = nn.Sequential(nn.Flatten(), nn.Linear(3 * n, 256), nn.ReLU(), nn.Linear(256, 128), nn.ReLU(), nn.Linear(128, n_classes))
+    def forward(self, pts): return self.f(pts)
+xc, yc = cloud_batch(np.random.default_rng(9), 500); perm = torch.randperm(256)
+for name, model in [("MLP on concatenated points", FlatMLP()), ("PointNet", PointNet())]:
+    t0 = time.time(); train_loop(model, cloud_batch, lambda m, x, y: F.cross_entropy(m(x), y), steps=1000, lr=1e-3)
+    with torch.no_grad():
+        acc = (model(xc).argmax(1) == yc).float().mean(); acc_p = (model(xc[:, perm]).argmax(1) == yc).float().mean()
+        same = torch.allclose(model(xc[:8]), model(xc[:8, perm]), atol=1e-5)
+    print(f"{name:>27}: accuracy {acc:.3f} | after shuffling point order {acc_p:.3f} | outputs identical under shuffling: {same} | {time.time() - t0:.0f} s")
+
+%%md
+PointNet's output is exactly unchanged when the points are shuffled — invariance by construction, not by learning — and it classifies the rotated shapes well. The flat MLP has no notion that the input is a set; it can't learn much from points in arbitrary order. The same idea (shared encoder + symmetric pooling) is the basis of "deep sets" and appears in attention-based set models.
+
+## 6. Video: motion needs time
+
+A video classifier that looks at frames independently and averages their features (a **2-D CNN + temporal pooling**) can recognise *what* is in a clip but not *how it moves*: averaging frames of an object moving left gives the same summary as moving right. To see motion, a model must combine information **across time** early:
+- **3-D convolutions** (C3D, I3D): kernels span time as well as space; (2+1)-D factorises them into a spatial and a temporal convolution;
+- **two-stream networks**: one stream on frames, one on **optical flow** (per-pixel motion vectors);
+- **video transformers** (TimeSformer, ViViT, VideoMAE): attention over space–time patches.
+
+Classes: a textured blob moving left, right, up or down, growing, or shrinking — 8 frames of 32×32. Appearance is identical across classes; only motion differs.
+
+%%code
+MOTIONS = ["left", "right", "up", "down", "grow", "shrink"]
+def make_clip(k, r, T=8, S=32):
+    cx, cy = r.uniform(12, 20, 2); rad = r.uniform(4, 6); v = r.uniform(1.2, 1.8); frames = []
+    tex = ndimage.gaussian_filter(r.random((S, S)), 1)
+    for t in range(T):
+        dx, dy = {"left": (-v, 0), "right": (v, 0), "up": (0, -v), "down": (0, v)}.get(MOTIONS[k], (0, 0)); g = {"grow": 0.6, "shrink": -0.6}.get(MOTIONS[k], 0)
+        yy_, xx_ = np.mgrid[:S, :S]; rr_ = rad + g * (t - T / 2)
+        m = (xx_ - (cx + dx * (t - T / 2))) ** 2 + (yy_ - (cy + dy * (t - T / 2))) ** 2 < max(rr_, 1.5) ** 2
+        frames.append(np.where(m, 0.6 + 0.4 * tex, 0.1) + 0.05 * r.normal(size=(S, S)))
+    return np.array(frames, np.float32)
+def clip_batch(r, n=32):
+    y = r.integers(0, 6, n); return torch.tensor(np.stack([make_clip(k, r) for k in y]))[:, None], torch.tensor(y)   # (B, 1, T, H, W)
+class FrameAverage(nn.Module):
+    """2-D CNN on each frame, features averaged over time."""
+    def __init__(self, c=16):
+        super().__init__(); self.cnn = nn.Sequential(conv_bn(1, c), conv_bn(c, c, 2), conv_bn(c, 2 * c, 2)); self.head = nn.Linear(2 * c, 6)
+    def forward(self, x):
+        B, _, T, H, W = x.shape; f = self.cnn(x.transpose(1, 2).reshape(B * T, 1, H, W)).mean((2, 3)).view(B, T, -1)
+        return self.head(f.mean(1))
+class C3D(nn.Module):
+    """3-D convolutions over (time, height, width)."""
+    def __init__(self, c=16):
+        super().__init__()
+        self.f = nn.Sequential(nn.Conv3d(1, c, 3, 1, 1), nn.BatchNorm3d(c), nn.ReLU(), nn.Conv3d(c, c, 3, (1, 2, 2), 1), nn.BatchNorm3d(c), nn.ReLU(),
+                               nn.Conv3d(c, 2 * c, 3, 2, 1), nn.BatchNorm3d(2 * c), nn.ReLU()); self.head = nn.Linear(2 * c, 6)
+    def forward(self, x): return self.head(self.f(x).mean((2, 3, 4)))
+xv, yv = clip_batch(np.random.default_rng(21), 300)
+for name, model in [("2-D CNN per frame + average over time", FrameAverage()), ("3-D CNN", C3D())]:
+    t0 = time.time(); train_loop(model, clip_batch, lambda m, x, y: F.cross_entropy(m(x), y), steps=600)
+    with torch.no_grad(): pred = model(xv).argmax(1)
+    per = {MOTIONS[k]: (pred[yv == k] == k).float().mean().item() for k in range(6)}
+    print(f"{name:>38}: accuracy {(pred == yv).float().mean():.3f} (chance {1 / 6:.3f}) | " + ", ".join(f"{k} {v:.2f}" for k, v in per.items()) + f" | {time.time() - t0:.0f} s")
+
+def flow_features(clip):
+    """Classical motion features: mean Farnebäck optical flow (dx, dy) and its mean divergence (growth), over the clip."""
+    fx = fy = div = 0.0
+    for a, b in zip(clip[:-1], clip[1:]):
+        fl = cv2.calcOpticalFlowFarneback(np.uint8(np.clip(a, 0, 1) * 255), np.uint8(np.clip(b, 0, 1) * 255), None, 0.5, 2, 9, 3, 5, 1.1, 0)
+        mag = np.linalg.norm(fl, axis=-1) > 0.2; fx += fl[..., 0][mag].mean() if mag.any() else 0; fy += fl[..., 1][mag].mean() if mag.any() else 0
+        div += (np.gradient(fl[..., 0], axis=1) + np.gradient(fl[..., 1], axis=0))[mag].mean() if mag.any() else 0
+    return np.array([fx, fy, div])
+from sklearn.linear_model import LogisticRegression
+tr_x, tr_y = clip_batch(np.random.default_rng(30), 300)
+Ftr = np.stack([flow_features(c[0].numpy()) for c in tr_x]); Fte = np.stack([flow_features(c[0].numpy()) for c in xv])
+clf = LogisticRegression(max_iter=2000).fit(Ftr, tr_y.numpy())
+print(f"{'optical flow (3 numbers per clip) + logistic regression':>38}: accuracy {clf.score(Fte, yv.numpy()):.3f}")
+
+%%md
+The per-frame model can tell "something is changing size" from "something is moving" only weakly and can't tell left from right — the averaged appearance is the same. The 3-D CNN, which sees neighbouring frames together, recognises the motions. And three hand-computed optical-flow numbers (mean horizontal and vertical motion, and divergence for growth) with a linear classifier get most of the way there — far above the per-frame model, though below the trained 3-D CNN (the growth/shrink signal from mean divergence is the noisiest). Motion is exactly what optical flow measures, which is why two-stream networks fed flow worked so well before end-to-end video models matured.
+
+## Pitfalls
+- **OCR**: forgetting the CTC blank, or a sequence shorter than twice the label length when characters repeat (CTC needs a blank between repeats); evaluate with CER, not just exact match.
+- **Pose**: regressing coordinates directly; left/right ambiguity; reporting PCK without its threshold.
+- **Tracking**: comparing to the last position instead of a motion prediction; no gating; judging a tracker by detection accuracy alone (count ID switches).
+- **Stereo**: unrectified images; textureless regions; forgetting that depth error grows with $Z^2$.
+- **Monocular depth**: scale ambiguity — absolute metres need known sizes or another sensor.
+- **3-D**: mixing camera conventions (OpenCV: $x$ right, $y$ down, $z$ forward); triangulating with a tiny baseline.
+- **Point clouds**: architectures that depend on point order.
+- **Video**: per-frame models with late averaging can't see motion direction.
+
+## Exercises
+
+**1.** Make the OCR task harder: train on strings of 3–7 digits, test on strings of **10** digits. Does CTC generalise to longer sequences?
+
+**2.** In the tracker, raise the detector's miss rate to 30%. Which tracker degrades most, and why does `max_missed` matter?
+
+**3.** In the stereo example, block-match with windows of 3×3 and 15×15. What happens to errors at depth edges and in flat-texture areas?
+
+%%code
+# Exercise 1
+r_long = np.random.default_rng(123); longs = ["".join(map(str, r_long.integers(0, 10, 10))) for _ in range(200)]
+xl = torch.tensor(np.stack([render_text(t, r_long, w=128) for t in longs]))[:, None]
+with torch.no_grad(): pl = [greedy_decode(lp_) for lp_ in crnn(xl)]
+print(f"Ex 1: 10-digit strings — CER {sum(edit_distance(p, t) for p, t in zip(pl, longs)) / sum(map(len, longs)):.2%} "
+      f"(trained on 3–7 digits; the text is also squeezed into the same 128-px width)")
+
+# Exercise 2
+for name, kw in results.items():
+    for mm in [1, 5]:
+        agg = np.zeros(4)
+        for seed in range(20): gt, dets = simulate_tracks(seed=seed, speed=2.5, miss=0.3); agg += np.array(mota(gt, run_tracker(dets, max_missed=mm, **kw)))
+        print(f"Ex 2: fast objects, 30% misses, max_missed={mm} | {name:>42}: MOTA {agg[0] / 20:.3f}, ID switches {agg[3] / 20:.1f}")
+
+# Exercise 3
+edge = ndimage.morphological_gradient(true_disp, size=5) > 0
+for w in [3, 7, 15]:
+    est = block_match(L, R, win=w); err = np.abs(est - true_disp) > 1
+    print(f"Ex 3: window {w:>2}×{w:<2}: bad pixels near depth edges {err[valid & edge].mean():.1%} | elsewhere {err[valid & ~edge].mean():.1%}")
+
+%%md
+## Key takeaways
+- **OCR**: CNN → sequence model → **CTC**, which sums over all alignments, so no character positions are needed; measure **CER**.
+- **Pose**: predict **heatmaps** (fully convolutional, precise); PCK at a stated threshold; top-down vs bottom-up for many people.
+- **Tracking-by-detection**: **Kalman** prediction + **Hungarian** assignment + gating + track management (SORT); measure **MOTA** and **ID switches**.
+- **Stereo depth**: $Z = fB/d$, block matching / SGM on rectified images; error grows with $Z^2$. **Monocular depth** is learned from cues and is scale-ambiguous; abs-rel and δ<1.25.
+- **3-D**: $\mathbf x \sim K[R|\mathbf t]\mathbf X$; triangulate with DLT; **PointNet** = shared per-point MLP + max-pool → permutation invariance.
+- **Video**: motion needs temporal modelling early — **3-D convolutions**, **optical flow** (two-stream) or space–time attention.
+
+**Interview track:** `Computer_Vision_Notes.md` Part 3 · next batch: deep reinforcement learning, Bayesian ML and trustworthy ML.

@@ -1,0 +1,532 @@
+%%md
+# 46 · Object Detection and Segmentation — IoU, NMS, mAP, Anchors, a CenterNet-Style Detector, U-Net and Instance Masks
+
+Classification answers "what is in this image?". Most real vision tasks need more:
+
+| Task | Output | Example |
+|---|---|---|
+| **Object detection** | a box + class + score per object | pedestrians, products on a shelf, defects |
+| **Semantic segmentation** | a class for every pixel | road / sidewalk / sky; tumour vs tissue |
+| **Instance segmentation** | a separate mask per object | counting cells that touch; robot picking |
+| (panoptic segmentation) | both: every pixel gets a class, every object an identity | autonomous driving |
+
+| Section | Topic |
+|---|---|
+| 1 | The data: synthetic scenes with ground-truth boxes and masks |
+| 2 | Boxes and **IoU** |
+| 3 | **Non-maximum suppression** |
+| 4 | Evaluating detectors: precision–recall, **AP, mAP@0.5, COCO mAP** (checked against `pycocotools`) |
+| 5 | **Anchors**: what they are, how matching works, k-means anchors |
+| 6 | A one-stage detector (CenterNet-style), trained and evaluated |
+| 7 | **Semantic segmentation** with a **U-Net**; pixel accuracy, IoU, **Dice** |
+| 8 | **Instance segmentation**: separating touching objects of the same class |
+| 9 | The landscape: R-CNN family, YOLO, DETR, Mask R-CNN, SAM |
+
+**Data.** COCO and pretrained detectors can't be downloaded here, so we generate scenes: 64×64 images with 2–5 overlapping circles, squares and triangles, with exact boxes and masks. Small models train on a CPU in a few minutes. Prerequisites: notebooks 15 (CNNs), 45 (ResNets), 44 (connected components, watershed).
+
+%%code
+import math, time, json
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+import torch
+from torch import nn
+import torch.nn.functional as F
+from skimage import draw, measure
+from scipy import ndimage
+import cv2
+plt.rcParams["figure.figsize"] = (6, 3.4); plt.rcParams["axes.grid"] = False
+torch.set_num_threads(2); torch.manual_seed(0); rng = np.random.default_rng(0)
+CLASSES = ["circle", "square", "triangle"]; SIZE = 64
+
+%%md
+## 1. The data
+
+Each scene has a random background (shading + noise) and 2–5 objects. Objects are drawn in order, so later ones can **occlude** earlier ones; each object's mask is its *visible* part and its box is the visible part's tight bounding box. We keep a few scenes where objects of the same class touch, because those are hard for segmentation.
+
+%%code
+def render_object(cls, cx, cy, r, rot):
+    m = np.zeros((SIZE, SIZE), bool)
+    if cls == "circle": rr, cc = draw.disk((cy, cx), r, shape=m.shape)
+    else:
+        P = np.array([(-1, -1), (1, -1), (1, 1), (-1, 1)] if cls == "square" else [(0, -1.15), (1.1, 0.85), (-1.1, 0.85)], float)
+        ang = np.arctan2(P[:, 1], P[:, 0]) + rot; rad = np.hypot(P[:, 0], P[:, 1])
+        rr, cc = draw.polygon(cy + r * 0.85 * rad * np.sin(ang), cx + r * 0.85 * rad * np.cos(ang), shape=m.shape)
+    m[rr, cc] = True; return m
+
+def make_scene(r):
+    img = r.uniform(0, 0.25) * np.linspace(0, 1, SIZE)[None, :] * np.ones((SIZE, SIZE))
+    n_obj = r.integers(2, 6); masks, labels = [], []
+    for _ in range(n_obj):
+        cls = r.integers(0, 3); rad = r.uniform(5, 12); cx, cy = r.uniform(rad, SIZE - rad, 2)
+        m = render_object(CLASSES[cls], cx, cy, rad, r.uniform(-0.5, 0.5))
+        for prev in masks: prev &= ~m                                                     # occlusion: later objects cover earlier ones
+        masks.append(m); labels.append(cls); img[m] = r.uniform(0.5, 1.0)
+    keep = [i for i, m in enumerate(masks) if m.sum() >= 20]                              # drop objects that are almost fully hidden
+    masks, labels = [masks[i] for i in keep], [labels[i] for i in keep]
+    boxes = [(np.nonzero(m)[1].min(), np.nonzero(m)[0].min(), np.nonzero(m)[1].max() + 1, np.nonzero(m)[0].max() + 1) for m in masks]  # x1, y1, x2, y2
+    img = (img + 0.08 * r.normal(size=img.shape)).astype(np.float32)
+    return img, np.array(boxes, float).reshape(-1, 4), np.array(labels, int), np.array(masks).reshape(-1, SIZE, SIZE)
+
+def make_set(n, seed):
+    r = np.random.default_rng(seed); return [make_scene(r) for _ in range(n)]
+train_scenes, test_scenes = make_set(3000, 0), make_set(400, 1)
+print(f"{len(train_scenes)} training and {len(test_scenes)} test scenes | objects per scene: {np.mean([len(s[2]) for s in train_scenes]):.1f} on average")
+def draw_boxes(ax, boxes, labels, color="lime", scores=None):
+    for i, (b, l) in enumerate(zip(boxes, labels)):
+        ax.add_patch(mpatches.Rectangle((b[0] - 0.5, b[1] - 0.5), b[2] - b[0], b[3] - b[1], fill=False, ec=color, lw=1))
+        ax.text(b[0], b[1] - 1, CLASSES[l][0] + (f" {scores[i]:.2f}" if scores is not None else ""), color=color, fontsize=6)
+fig, ax = plt.subplots(1, 4, figsize=(9, 2.5))
+for a, s in zip(ax, train_scenes[:4]): a.imshow(s[0], cmap="gray"); draw_boxes(a, s[1], s[2]); a.axis("off")
+plt.tight_layout(); plt.show()
+
+%%md
+## 2. Boxes and IoU
+
+A box is usually stored as corners $(x_1, y_1, x_2, y_2)$ (or centre and size $(c_x, c_y, w, h)$ — mixing the two conventions is a classic bug). **Intersection over union**
+$$ \text{IoU}(A, B) = \frac{|A \cap B|}{|A \cup B|} $$
+measures overlap from 0 (disjoint) to 1 (identical). It defines whether a prediction "hits" a ground-truth object (usually IoU ≥ 0.5), drives NMS and anchor matching, and variants (GIoU, DIoU, CIoU) are used directly as regression losses.
+
+%%code
+def iou_py(a, b):
+    """🐍 IoU of two boxes (x1, y1, x2, y2)."""
+    iw = max(0.0, min(a[2], b[2]) - max(a[0], b[0])); ih = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = iw * ih; union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+def iou_matrix(A, B):
+    """🔢 Pairwise IoU, (N, 4) × (M, 4) → (N, M), by broadcasting."""
+    A, B = np.asarray(A, float)[:, None, :], np.asarray(B, float)[None, :, :]
+    iw = np.clip(np.minimum(A[..., 2], B[..., 2]) - np.maximum(A[..., 0], B[..., 0]), 0, None)
+    ih = np.clip(np.minimum(A[..., 3], B[..., 3]) - np.maximum(A[..., 1], B[..., 1]), 0, None)
+    inter = iw * ih; area = lambda X: (X[..., 2] - X[..., 0]) * (X[..., 3] - X[..., 1])
+    return inter / (area(A) + area(B) - inter)
+def giou_py(a, b):
+    """Generalised IoU: subtracts the share of the smallest enclosing box not covered by the union — informative even when boxes don't overlap."""
+    cw = max(a[2], b[2]) - min(a[0], b[0]); ch = max(a[3], b[3]) - min(a[1], b[1])
+    iw = max(0.0, min(a[2], b[2]) - max(a[0], b[0])); ih = max(0.0, min(a[3], b[3]) - max(a[1], b[1])); inter = iw * ih
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union - (cw * ch - union) / (cw * ch)
+A_ = rng.uniform(0, 50, (200, 2)); A_ = np.c_[A_, A_ + rng.uniform(2, 20, (200, 2))]
+B_ = rng.uniform(0, 50, (150, 2)); B_ = np.c_[B_, B_ + rng.uniform(2, 20, (150, 2))]
+M_ = iou_matrix(A_, B_)
+print("🐍 = 🔢 on 30,000 box pairs:", np.allclose(M_, [[iou_py(a, b) for b in B_] for a in A_]))
+for b in [(10, 10, 30, 30), (20, 20, 40, 40), (40, 40, 60, 60), (60, 60, 80, 80)]:
+    print(f"box (10,10,30,30) vs {b}: IoU {iou_py((10, 10, 30, 30), b):.3f} | GIoU {giou_py((10, 10, 30, 30), b):+.3f}")
+
+%%md
+IoU is 0 for every non-overlapping pair, so as a loss it gives no gradient telling a far-away prediction which way to move; GIoU keeps decreasing as boxes move apart.
+
+## 3. Non-maximum suppression
+
+Detectors fire several times on the same object (neighbouring positions, several anchors). **Greedy NMS**: sort detections by score; keep the best; discard every remaining detection of the same class whose IoU with it exceeds a threshold (e.g. 0.5); repeat. Variants: **Soft-NMS** lowers neighbours' scores instead of deleting them (helps with crowded scenes), and some detectors avoid NMS altogether (CenterNet's peak extraction, section 6; DETR's set prediction, section 9).
+
+%%code
+def nms_py(boxes, scores, thr=0.5):
+    """🐍 Greedy NMS. Returns indices of kept boxes, best first."""
+    order = sorted(range(len(scores)), key=lambda i: -scores[i]); keep = []
+    while order:
+        i = order.pop(0); keep.append(i)
+        order = [j for j in order if iou_py(boxes[i], boxes[j]) <= thr]
+    return keep
+def nms_np(boxes, scores, thr=0.5):
+    """🔢 Same, using one row of the IoU matrix per kept box."""
+    order = np.argsort(-scores); keep = []
+    while order.size:
+        i = order[0]; keep.append(i)
+        order = order[1:][iou_matrix(boxes[i:i + 1], boxes[order[1:]])[0] <= thr]
+    return np.array(keep, int)
+# duplicates: jitter each ground-truth box of a scene 8 times
+gt = test_scenes[0][1]; dup_boxes = np.concatenate([g + rng.normal(0, 1.5, (8, 4)) for g in gt]); dup_scores = rng.uniform(0.3, 1.0, len(dup_boxes))
+k_py, k_np = nms_py(dup_boxes.tolist(), dup_scores.tolist()), nms_np(dup_boxes, dup_scores)
+k_cv = cv2.dnn.NMSBoxes([[float(b[0]), float(b[1]), float(b[2] - b[0]), float(b[3] - b[1])] for b in dup_boxes], dup_scores.tolist(), 0.0, 0.5)   # OpenCV uses (x, y, w, h)
+print(f"{len(gt)} objects × 8 jittered detections = {len(dup_boxes)} boxes → NMS keeps 🐍 {len(k_py)}, 🔢 {len(k_np)}, OpenCV {len(k_cv)} | "
+      f"same set: {set(k_py) == set(k_np.tolist()) == set(np.array(k_cv).ravel().tolist())}")
+
+%%md
+## 4. Evaluating detectors: precision–recall and mAP
+
+A detection is a **true positive** if it matches a not-yet-matched ground-truth box of the same class with IoU ≥ threshold; otherwise it's a **false positive** (including duplicates of an already-matched object). Unmatched ground-truth boxes are **false negatives**. Sorting all detections of a class by score and sweeping the threshold traces a **precision–recall curve**; **average precision (AP)** is the area under its precision envelope (COCO samples it at 101 recall points). Then:
+- **mAP@0.5** (PASCAL VOC style): mean AP over classes at IoU 0.5;
+- **COCO mAP** (AP@[.5:.95]): also averaged over IoU thresholds 0.50, 0.55, …, 0.95 — rewards precise localisation.
+
+%%code
+def average_precision(dets, gts, cls, iou_thr):
+    """dets: list of (image_id, cls, score, box); gts: dict image_id → (boxes, labels). COCO-style 101-point interpolated AP for one class."""
+    D = sorted([d for d in dets if d[1] == cls], key=lambda d: -d[2])
+    n_gt = sum(int((labels == cls).sum()) for _, labels in gts.values())
+    matched = {img_id: np.zeros(len(labels), bool) for img_id, (_, labels) in gts.items()}
+    tp = np.zeros(len(D)); fp = np.zeros(len(D))
+    for k, (img_id, _, _, box) in enumerate(D):
+        g_boxes, g_labels = gts[img_id]; cand = np.flatnonzero(g_labels == cls)
+        if len(cand):
+            ious = iou_matrix(np.array([box]), g_boxes[cand])[0]; ious[matched[img_id][cand]] = -1   # each object can be matched once
+            j = int(np.argmax(ious))
+            if ious[j] >= iou_thr: tp[k] = 1; matched[img_id][cand[j]] = True; continue
+        fp[k] = 1
+    if n_gt == 0: return float("nan")
+    rec = np.cumsum(tp) / n_gt; prec = np.cumsum(tp) / np.maximum(np.cumsum(tp) + np.cumsum(fp), 1e-9)
+    prec = np.maximum.accumulate(prec[::-1])[::-1] if len(prec) else prec                 # precision envelope
+    return float(np.mean([prec[rec >= t].max() if np.any(rec >= t) else 0.0 for t in np.linspace(0, 1, 101)]))
+def evaluate(dets, scenes):
+    gts = {i: (s[1], s[2]) for i, s in enumerate(scenes)}
+    ap50 = np.mean([average_precision(dets, gts, c, 0.5) for c in range(3)])
+    coco = np.mean([[average_precision(dets, gts, c, t) for c in range(3)] for t in np.arange(0.5, 0.96, 0.05)])
+    return ap50, coco
+
+from pycocotools.coco import COCO
+from pycocotools.cocoeval import COCOeval
+import contextlib, io
+def coco_eval(dets, scenes, iou_type="bbox", masks=None):
+    """The official COCO evaluator on the same detections (boxes converted to x, y, w, h; masks to RLE)."""
+    from pycocotools import mask as mask_utils
+    images, anns, k = [], [], 1
+    for i, s in enumerate(scenes):
+        images.append({"id": i, "width": SIZE, "height": SIZE})
+        for b, l, m in zip(s[1], s[2], s[3]):
+            rle = mask_utils.encode(np.asfortranarray(m.astype(np.uint8))); rle["counts"] = rle["counts"].decode()
+            anns.append({"id": k, "image_id": i, "category_id": int(l) + 1, "bbox": [float(b[0]), float(b[1]), float(b[2] - b[0]), float(b[3] - b[1])],
+                         "area": float(m.sum()), "iscrowd": 0, "segmentation": rle}); k += 1
+    gt = COCO(); gt.dataset = {"images": images, "annotations": anns, "categories": [{"id": c + 1, "name": n} for c, n in enumerate(CLASSES)]}
+    with contextlib.redirect_stdout(io.StringIO()): gt.createIndex()
+    res = []
+    for n, (img_id, c, sc, b) in enumerate(dets):
+        r_ = {"image_id": int(img_id), "category_id": int(c) + 1, "score": float(sc), "bbox": [float(b[0]), float(b[1]), float(b[2] - b[0]), float(b[3] - b[1])]}
+        if iou_type == "segm":
+            rle = mask_utils.encode(np.asfortranarray(masks[n].astype(np.uint8))); rle["counts"] = rle["counts"].decode(); r_["segmentation"] = rle
+        res.append(r_)
+    with contextlib.redirect_stdout(io.StringIO()):
+        dt = gt.loadRes(res); E = COCOeval(gt, dt, iou_type); E.params.areaRng = [[0, 1e5]] * 4; E.evaluate(); E.accumulate(); E.summarize()
+    return E.stats[1], E.stats[0]                                                          # AP@0.5, AP@[.5:.95]
+
+# sanity check the evaluators with synthetic "detections": ground truth with noise, some misses, some false positives
+sim = []
+for i, s in enumerate(test_scenes):
+    for b, l in zip(s[1], s[2]):
+        if rng.random() < 0.9: sim.append((i, l, rng.uniform(0.5, 1), b + rng.normal(0, 1.2, 4)))
+    for _ in range(rng.integers(0, 2)):
+        x, y = rng.uniform(0, 50, 2); sim.append((i, rng.integers(0, 3), rng.uniform(0, 0.8), np.array([x, y, x + 10, y + 10])))
+ours, official = evaluate(sim, test_scenes), coco_eval(sim, test_scenes)
+print(f"simulated detections — ours: mAP@0.5 {ours[0]:.3f}, COCO mAP {ours[1]:.3f} | pycocotools: mAP@0.5 {official[0]:.3f}, COCO mAP {official[1]:.3f}")
+
+%%md
+Our implementation and the official evaluator agree. Note how much lower COCO mAP is than mAP@0.5 for the same detections: boxes jittered by ~1 pixel on objects 10–24 pixels wide often fail the stricter thresholds. Report which mAP you mean.
+
+## 5. Anchors
+
+Early detectors (Faster R-CNN, SSD, YOLOv2–v5, RetinaNet) predict boxes **relative to anchors**: a fixed set of reference boxes of several sizes and aspect ratios placed at every position of a feature map. For each anchor the network predicts (a) an objectness/class score and (b) offsets $(t_x, t_y, t_w, t_h)$ that turn the anchor into a box: $c_x = a_x + t_x a_w$, $w = a_w e^{t_w}$, and so on. During training each ground-truth box is **matched** to anchors with high IoU (e.g. ≥ 0.5 = positive, < 0.4 = negative, in between ignored).
+
+The anchor set matters: if no anchor overlaps an object well, it's hard to learn. YOLOv2 chose anchors by **k-means on the training boxes' sizes, with $1 - \text{IoU}$ as the distance**.
+
+%%code
+all_wh = np.concatenate([s[1][:, 2:] - s[1][:, :2] for s in train_scenes])
+def best_anchor_iou(wh, anchors):
+    """IoU between each box and its best anchor, comparing shapes only (both centred at the origin)."""
+    inter = np.minimum(wh[:, None, 0], anchors[None, :, 0]) * np.minimum(wh[:, None, 1], anchors[None, :, 1])
+    return (inter / (wh[:, None].prod(-1) + anchors[None].prod(-1) - inter)).max(1)
+def kmeans_anchors(wh, k, iters=50, seed=0):
+    r = np.random.default_rng(seed); C = wh[r.choice(len(wh), k, replace=False)]
+    for _ in range(iters):
+        inter = np.minimum(wh[:, None, 0], C[None, :, 0]) * np.minimum(wh[:, None, 1], C[None, :, 1])
+        assign = (inter / (wh[:, None].prod(-1) + C[None].prod(-1) - inter)).argmax(1)
+        C = np.array([np.median(wh[assign == j], 0) if np.any(assign == j) else C[j] for j in range(k)])
+    return C[np.argsort(C.prod(1))]
+hand = np.array([[s * math.sqrt(ar), s / math.sqrt(ar)] for s in (8, 16, 32) for ar in (0.5, 1, 2)])   # 3 scales × 3 aspect ratios
+print(f"{len(all_wh)} training boxes; widths {all_wh[:, 0].min():.0f}–{all_wh[:, 0].max():.0f} px")
+print(f"hand-designed 9 anchors (3 scales × 3 ratios): mean best IoU {best_anchor_iou(all_wh, hand).mean():.3f} | boxes with best IoU < 0.5: {np.mean(best_anchor_iou(all_wh, hand) < 0.5):.1%}")
+for k in [3, 5, 9]:
+    km = kmeans_anchors(all_wh, k)
+    print(f"k-means {k} anchors: mean best IoU {best_anchor_iou(all_wh, km).mean():.3f} | boxes with best IoU < 0.5: {np.mean(best_anchor_iou(all_wh, km) < 0.5):.1%}")
+
+%%md
+Anchors fitted to the data give a much higher average overlap with fewer anchors than the generic 3 × 3 grid (3 k-means anchors beat 9 hand-designed ones). The generic grid's spread of shapes still catches a few odd boxes — thin slivers left by occlusion — that the k-means sets cover less well, which is why the two numbers are worth reading together. But anchors bring many hyperparameters (sizes, ratios, matching thresholds) and a lot of negatives. Since ~2019 many detectors are **anchor-free**: FCOS predicts distances to the four box sides from each location; **CenterNet** (Zhou et al., 2019) predicts a heatmap of object **centres** plus each object's size — which is what we build next. Recent YOLO versions are anchor-free too.
+
+## 6. A one-stage detector (CenterNet-style)
+
+The network outputs, at ¼ of the input resolution (16×16 here):
+- a **heatmap** per class: a Gaussian bump at each object's centre, trained with a **focal loss** (most locations are background; the focal loss down-weights the easy ones);
+- the box **size** $(w, h)$ at each centre location, and a sub-cell **offset** to recover the exact centre, trained with L1 loss only at object centres.
+
+Decoding: find local maxima of the heatmap with a 3×3 max-pool (a cheap NMS), keep the top scores, read off size and offset.
+
+%%code
+STRIDE = 4; OUT = SIZE // STRIDE
+def targets_for(scene):
+    img, boxes, labels, _ = scene
+    heat = np.zeros((3, OUT, OUT), np.float32); wh = np.zeros((2, OUT, OUT), np.float32); off = np.zeros((2, OUT, OUT), np.float32); mask = np.zeros((OUT, OUT), np.float32)
+    yy, xx = np.mgrid[:OUT, :OUT]
+    for b, l in zip(boxes, labels):
+        cx, cy = (b[0] + b[2]) / 2 / STRIDE, (b[1] + b[3]) / 2 / STRIDE; ix, iy = min(int(cx), OUT - 1), min(int(cy), OUT - 1)
+        sigma = max(0.5, (b[2] - b[0] + b[3] - b[1]) / 2 / STRIDE / 6)                       # bump width grows with object size
+        heat[l] = np.maximum(heat[l], np.exp(-((xx - ix) ** 2 + (yy - iy) ** 2) / (2 * sigma ** 2)))
+        wh[:, iy, ix] = (b[2] - b[0], b[3] - b[1]); off[:, iy, ix] = (cx - ix, cy - iy); mask[iy, ix] = 1
+    return img, heat, wh, off, mask
+def conv_bn(ci, co, s=1): return nn.Sequential(nn.Conv2d(ci, co, 3, s, 1, bias=False), nn.BatchNorm2d(co), nn.ReLU())
+class CenterNet(nn.Module):
+    def __init__(self, c=32):
+        super().__init__()
+        self.body = nn.Sequential(conv_bn(1, c), conv_bn(c, c, 2), conv_bn(c, 2 * c), conv_bn(2 * c, 2 * c, 2), conv_bn(2 * c, 2 * c), conv_bn(2 * c, 2 * c))
+        self.heat = nn.Sequential(conv_bn(2 * c, c), nn.Conv2d(c, 3, 1)); self.wh = nn.Sequential(conv_bn(2 * c, c), nn.Conv2d(c, 2, 1)); self.off = nn.Sequential(conv_bn(2 * c, c), nn.Conv2d(c, 2, 1))
+        self.heat[-1].bias.data.fill_(-2.2)                                                 # start with low scores everywhere (sigmoid ≈ 0.1)
+    def forward(self, x): f = self.body(x); return self.heat(f), self.wh(f), self.off(f)
+def focal_loss(logits, target, alpha=2, beta=4):
+    """CenterNet's penalty-reduced focal loss: positives at the bump peaks, negatives down-weighted near them."""
+    p = torch.sigmoid(logits).clamp(1e-4, 1 - 1e-4); pos = target.eq(1).float()
+    pos_loss = -((1 - p) ** alpha * torch.log(p) * pos).sum(); neg_loss = -((1 - target) ** beta * p ** alpha * torch.log(1 - p) * (1 - pos)).sum()
+    return (pos_loss + neg_loss) / pos.sum().clamp(min=1)
+def batches(scenes, bs, seed):
+    T = [targets_for(s) for s in scenes]; r = np.random.default_rng(seed)
+    while True:
+        idx = r.integers(0, len(T), bs); yield [torch.tensor(np.stack([T[i][k] for i in idx])) for k in range(5)]
+t0 = time.time(); torch.manual_seed(0); det = CenterNet(); opt = torch.optim.Adam(det.parameters(), 2e-3)
+sched = torch.optim.lr_scheduler.OneCycleLR(opt, 2e-3, total_steps=1500); gen = batches(train_scenes, 32, 0); log = []
+for step in range(1500):
+    img, heat, wh, off, mask = next(gen)
+    ph, pwh, poff = det(img[:, None])
+    l_heat = focal_loss(ph, heat); m = mask[:, None]
+    l_wh = (F.l1_loss(pwh * m, wh * m, reduction="sum") / m.sum().clamp(min=1)); l_off = (F.l1_loss(poff * m, off * m, reduction="sum") / m.sum().clamp(min=1))
+    loss = l_heat + 0.1 * l_wh + l_off; opt.zero_grad(); loss.backward(); opt.step(); sched.step(); log.append((l_heat.item(), l_wh.item()))
+print(f"trained the detector ({sum(p.numel() for p in det.parameters()):,} parameters) in {time.time() - t0:.0f} s | final heatmap loss {np.mean([l[0] for l in log[-100:]]):.3f}, size L1 {np.mean([l[1] for l in log[-100:]]):.2f} px")
+
+%%code
+@torch.no_grad()
+def detect(model, scenes, k=20, peak_nms=True, min_score=0.05):
+    model.eval(); imgs = torch.tensor(np.stack([s[0] for s in scenes]))[:, None]; ph, pwh, poff = model(imgs); model.train()
+    heat = torch.sigmoid(ph)
+    if peak_nms: heat = heat * (F.max_pool2d(heat, 3, 1, 1) == heat).float()                 # keep only local maxima
+    dets = []
+    for i in range(len(scenes)):
+        scores, idx = heat[i].flatten().topk(k)
+        for s_, j in zip(scores.tolist(), idx.tolist()):
+            if s_ < min_score: continue
+            c, rem = divmod(j, OUT * OUT); y_, x_ = divmod(rem, OUT)
+            cx = (x_ + poff[i, 0, y_, x_].item()) * STRIDE; cy = (y_ + poff[i, 1, y_, x_].item()) * STRIDE; w, h = pwh[i, :, y_, x_].tolist()
+            dets.append((i, c, s_, np.array([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2])))
+    return dets
+dets = detect(det, test_scenes); dets_raw = detect(det, test_scenes, peak_nms=False)
+ours, official = evaluate(dets, test_scenes), coco_eval(dets, test_scenes)
+print(f"with peak extraction: mAP@0.5 {ours[0]:.3f}, COCO mAP {ours[1]:.3f} (pycocotools {official[0]:.3f} / {official[1]:.3f}) | {len(dets) / len(test_scenes):.1f} detections per image")
+raw = evaluate(dets_raw, test_scenes)
+print(f"without peak extraction (no NMS): mAP@0.5 {raw[0]:.3f}, COCO mAP {raw[1]:.3f} — duplicates around each centre become false positives")
+by_raw = {}
+for d in dets_raw: by_raw.setdefault(d[0], []).append(d)
+kept = []
+for i, ds in by_raw.items():
+    for c in range(3):
+        dc = [d for d in ds if d[1] == c]
+        if dc: kept += [dc[j] for j in nms_np(np.array([d[3] for d in dc]), np.array([d[2] for d in dc]), 0.5)]
+print(f"no peak extraction, then box NMS at IoU 0.5: mAP@0.5 {evaluate(kept, test_scenes)[0]:.3f}")
+fig, ax = plt.subplots(1, 4, figsize=(9, 2.5))
+for a, i in zip(ax, range(4)):
+    a.imshow(test_scenes[i][0], cmap="gray"); a.axis("off"); draw_boxes(a, test_scenes[i][1], test_scenes[i][2], "lime")
+    ds = [d for d in dets if d[0] == i and d[2] > 0.3]; draw_boxes(a, [d[3] for d in ds], [d[1] for d in ds], "red", [d[2] for d in ds])
+plt.suptitle("green: ground truth, red: detections with score > 0.3", fontsize=8); plt.tight_layout(); plt.show()
+
+%%md
+The detector finds most objects with well-placed boxes, and our mAP agrees exactly with `pycocotools`. Without suppression, neighbouring heatmap cells around each centre also fire, and every extra copy is a false positive. Here the mAP cost is small (0.926 → 0.910), because duplicates score lower than the peak, so they rank after the true detections and AP — computed over the ranking — is fairly forgiving. At a fixed score threshold, which is how a deployed detector is used, they would show up as many false alarms. Classic box NMS on the raw outputs does slightly better still (0.939). Suppression is part of the detector, not an afterthought. Where it fails: heavily occluded objects (the visible part's box is small and oddly shaped) and touching objects whose centres fall in the same 4×4 cell.
+
+**How YOLO fits in.** YOLO (2016 onwards) is the best-known one-stage family: one network predicts boxes and classes densely over a grid in a single pass, built for speed. Modern versions combine a CNN backbone, a feature pyramid (several strides for small and large objects), anchor-free heads like the one above, IoU-based box losses and heavy augmentation (mosaic, mix-up).
+
+## 7. Semantic segmentation with a U-Net
+
+Semantic segmentation predicts a class for **every pixel** (here: background, circle, square, triangle). The **U-Net** (Ronneberger et al., 2015) is the standard architecture: an **encoder** that downsamples to capture context, a **decoder** that upsamples back to full resolution, and **skip connections** that copy encoder features to the decoder at each scale so fine spatial detail isn't lost. We compare it with the same encoder–decoder **without** skips.
+
+Metrics: **pixel accuracy** is misleading when the background dominates; use per-class **IoU** (= Jaccard, intersection over union of predicted and true masks) and its mean (**mIoU**), or the **Dice** coefficient $2|A\cap B|/(|A|+|B|)$ (= F1 on pixels; widely used in medical imaging, and as a loss for imbalanced masks).
+
+%%code
+def semantic_target(scene):
+    t = np.zeros((SIZE, SIZE), np.int64)
+    for m, l in zip(scene[3], scene[2]): t[m] = l + 1
+    return t
+class UNet(nn.Module):
+    def __init__(self, c=16, n_out=4, skips=True):
+        super().__init__(); self.skips = skips; k = 2 if skips else 1
+        self.e1, self.e2, self.e3 = nn.Sequential(conv_bn(1, c), conv_bn(c, c)), nn.Sequential(conv_bn(c, 2 * c), conv_bn(2 * c, 2 * c)), nn.Sequential(conv_bn(2 * c, 4 * c), conv_bn(4 * c, 4 * c))
+        self.up2, self.up1 = nn.ConvTranspose2d(4 * c, 2 * c, 2, 2), nn.ConvTranspose2d(2 * c, c, 2, 2)
+        self.d2, self.d1 = nn.Sequential(conv_bn(2 * c * k, 2 * c), conv_bn(2 * c, 2 * c)), nn.Sequential(conv_bn(c * k, c), conv_bn(c, c))
+        self.out = nn.Conv2d(c, n_out, 1)
+    def forward(self, x):
+        f1 = self.e1(x); f2 = self.e2(F.max_pool2d(f1, 2)); f3 = self.e3(F.max_pool2d(f2, 2))      # 64 → 32 → 16
+        u2 = self.up2(f3); u2 = self.d2(torch.cat([u2, f2], 1) if self.skips else u2)
+        u1 = self.up1(u2); u1 = self.d1(torch.cat([u1, f1], 1) if self.skips else u1)
+        return self.out(u1)
+def dice_loss(logits, target, n=4, eps=1.0):
+    p = logits.softmax(1); oh = F.one_hot(target, n).permute(0, 3, 1, 2).float()
+    inter = (p * oh).sum((0, 2, 3)); return 1 - ((2 * inter + eps) / (p.sum((0, 2, 3)) + oh.sum((0, 2, 3)) + eps))[1:].mean()
+def train_seg(model, extra_targets=None, steps=1200, seed=0, loss_fn=None):
+    torch.manual_seed(seed); r = np.random.default_rng(seed); opt = torch.optim.Adam(model.parameters(), 2e-3)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, 2e-3, total_steps=steps)
+    X = torch.tensor(np.stack([s[0] for s in train_scenes]))[:, None]; Y = torch.tensor(np.stack([semantic_target(s) for s in train_scenes]))
+    for _ in range(steps):
+        idx = torch.tensor(r.integers(0, len(X), 32)); out = model(X[idx])
+        loss = loss_fn(out, Y[idx], idx) if loss_fn else F.cross_entropy(out, Y[idx])
+        opt.zero_grad(); loss.backward(); opt.step(); sched.step()
+    return model
+def seg_metrics(pred, true, n=4):
+    ious = [((pred == c) & (true == c)).sum() / max(((pred == c) | (true == c)).sum(), 1) for c in range(1, n)]
+    dice = [2 * ((pred == c) & (true == c)).sum() / max((pred == c).sum() + (true == c).sum(), 1) for c in range(1, n)]
+    edge = ndimage.morphological_gradient(true, size=3) > 0                                  # pixels at object boundaries
+    return dict(pixel_acc=(pred == true).mean(), mIoU=np.mean(ious), dice=np.mean(dice), boundary_acc=(pred[edge] == true[edge]).mean(), bg_share=(true == 0).mean())
+X_test = torch.tensor(np.stack([s[0] for s in test_scenes]))[:, None]; Y_test = np.stack([semantic_target(s) for s in test_scenes])
+seg_models = {}
+for name, model in [("U-Net (with skips)", UNet()), ("encoder–decoder without skips", UNet(skips=False))]:
+    t0 = time.time(); train_seg(model); model.eval()
+    with torch.no_grad(): pred = model(X_test).argmax(1).numpy()
+    seg_models[name] = model; m_ = seg_metrics(pred, Y_test)
+    print(f"{name:>31}: pixel accuracy {m_['pixel_acc']:.3f} | mIoU {m_['mIoU']:.3f} | Dice {m_['dice']:.3f} | accuracy on boundary pixels {m_['boundary_acc']:.3f} | {time.time() - t0:.0f} s")
+print(f"(predicting 'background' everywhere would already give pixel accuracy {(Y_test == 0).mean():.3f})")
+
+%%md
+Both models classify most pixels right — and "all background" alone would score high pixel accuracy, which is why mIoU and Dice are the metrics to report. The skip connections help where expected — mIoU and the boundary pixels — though the gap is modest at this small scale (64×64 images, only two downsamplings): the decoder without skips has to reconstruct edges from a 16×16 summary, while with skips it gets the full-resolution encoder features back. The gap widens with deeper encoders and larger images, which is why every segmentation network since FCN has some form of skip or multi-scale fusion.
+
+## 8. Instance segmentation: separating touching objects
+
+Semantic segmentation can't tell two touching circles apart — they're one blob of "circle" pixels. Instance segmentation gives each object its own mask. Two families:
+- **detect, then segment** (Mask R-CNN, He et al., 2017): a detector proposes boxes; a small head predicts a mask inside each box;
+- **bottom-up / grouping** (e.g. Panoptic-DeepLab): predict, for every pixel, the class *and* a vector pointing to its object's **centre**; pixels are grouped by the centre they point to.
+
+We implement the second on top of the U-Net: two extra outputs — a centre heatmap and a per-pixel offset $(\Delta x, \Delta y)$ to the object's centre. Then compare with the obvious baseline: connected components of the semantic mask (notebook 44).
+
+%%code
+def instance_targets(scene):
+    heat = np.zeros((SIZE, SIZE), np.float32); offs = np.zeros((2, SIZE, SIZE), np.float32); yy, xx = np.mgrid[:SIZE, :SIZE]
+    for m in scene[3]:
+        cy, cx = np.argwhere(m).mean(0); heat = np.maximum(heat, np.exp(-((xx - cx) ** 2 + (yy - cy) ** 2) / (2 * 2.0 ** 2)))
+        offs[0][m] = cx - xx[m]; offs[1][m] = cy - yy[m]
+    return heat, offs
+INST = [instance_targets(s) for s in train_scenes]
+H_tr = torch.tensor(np.stack([h for h, _ in INST])); O_tr = torch.tensor(np.stack([o for _, o in INST]))
+def panoptic_loss(out, y, idx):
+    sem, heat, off = out[:, :4], out[:, 4], out[:, 5:7]; fg = (y > 0).float()[:, None]
+    return F.cross_entropy(sem, y) + 5 * F.mse_loss(torch.sigmoid(heat), H_tr[idx]) + 0.05 * (F.l1_loss(off * fg, O_tr[idx] * fg, reduction="sum") / fg.sum().clamp(min=1))
+t0 = time.time(); pan = train_seg(UNet(n_out=7), loss_fn=panoptic_loss, steps=1500); pan.eval()
+print(f"trained the instance model in {time.time() - t0:.0f} s")
+
+@torch.no_grad()
+def instances_from_model(model, scene, thr=0.3):
+    out = model(torch.tensor(scene[0])[None, None])[0]; sem = out[:4].argmax(0).numpy(); heat = torch.sigmoid(out[4]); off = out[5:7].numpy()
+    peaks = ((F.max_pool2d(heat[None, None], 7, 1, 3)[0, 0] == heat) & (heat > thr)).nonzero().numpy()   # object centres
+    fg = sem > 0
+    if len(peaks) == 0 or not fg.any(): return []
+    yy, xx = np.nonzero(fg); vx, vy = xx + off[0, yy, xx], yy + off[1, yy, xx]                   # where each pixel thinks its centre is
+    owner = np.argmin((vx[:, None] - peaks[None, :, 1]) ** 2 + (vy[:, None] - peaks[None, :, 0]) ** 2, axis=1)
+    insts = []
+    for k, (py, px) in enumerate(peaks):
+        m = np.zeros((SIZE, SIZE), bool); m[yy[owner == k], xx[owner == k]] = True
+        if m.sum() < 10: continue
+        cls = np.bincount(sem[m], minlength=4)[1:].argmax(); insts.append((m, int(cls), float(heat[py, px])))
+    return insts
+@torch.no_grad()
+def instances_from_components(model, scene):
+    sem = model(torch.tensor(scene[0])[None, None])[0, :4].argmax(0).numpy(); insts = []
+    for c in range(1, 4):
+        lab = measure.label(sem == c)
+        for r_ in measure.regionprops(lab):
+            if r_.area >= 10: insts.append((lab == r_.label, c - 1, 1.0))
+    return insts
+def mask_iou(a, b): return (a & b).sum() / max((a | b).sum(), 1)
+def match_rate(method, scenes, model, thr=0.5):
+    """Share of true objects recovered as a separate predicted mask with mask IoU ≥ thr; also the mask-AP inputs."""
+    hits = total = 0; dets, masks = [], []
+    for i, s in enumerate(scenes):
+        insts = method(model, s)
+        for m, c, sc in insts:
+            ys, xs = np.nonzero(m); dets.append((i, c, sc, np.array([xs.min(), ys.min(), xs.max() + 1, ys.max() + 1], float))); masks.append(m)
+        for gm in s[3]:
+            total += 1; hits += any(mask_iou(gm, m) >= thr for m, _, _ in insts)
+    return hits / total, dets, masks
+def touching_same_class(s):
+    for i in range(len(s[2])):
+        for j in range(i + 1, len(s[2])):
+            if s[2][i] == s[2][j] and (ndimage.binary_dilation(s[3][i]) & s[3][j]).any(): return True
+    return False
+hard = [s for s in test_scenes if touching_same_class(s)]
+print(f"{len(hard)} of {len(test_scenes)} test scenes contain touching objects of the same class")
+for name, method, model in [("connected components of the semantic mask", instances_from_components, seg_models["U-Net (with skips)"]),
+                            ("centre + offset grouping", instances_from_model, pan)]:
+    all_rate, dets_m, masks_m = match_rate(method, test_scenes, model); hard_rate, _, _ = match_rate(method, hard, model)
+    ap50, ap = coco_eval(dets_m, test_scenes, "segm", masks_m)
+    print(f"{name:>42}: objects recovered (mask IoU ≥ 0.5) — all scenes {all_rate:.3f}, touching-same-class scenes {hard_rate:.3f} | mask AP@0.5 {ap50:.3f}, COCO mask AP {ap:.3f}")
+
+s_show = hard[:3]
+fig, ax = plt.subplots(3, 3, figsize=(7, 7))
+for j, s in enumerate(s_show):
+    ax[0, j].imshow(s[0], cmap="gray")
+    for row, method, model in [(1, instances_from_components, seg_models["U-Net (with skips)"]), (2, instances_from_model, pan)]:
+        canvas = np.zeros((SIZE, SIZE))
+        for k, (m, _, _) in enumerate(method(model, s)): canvas[m] = k + 1
+        ax[row, j].imshow(np.ma.masked_equal(canvas, 0), cmap="tab10", vmin=1, vmax=10)
+for a in ax.ravel(): a.axis("off")
+ax[0, 0].set_title("input", fontsize=8, loc="left"); ax[1, 0].set_title("connected components", fontsize=8, loc="left"); ax[2, 0].set_title("centre + offset grouping", fontsize=8, loc="left")
+plt.tight_layout(); plt.show()
+
+%%md
+Connected components merge touching objects of the same class into one instance, so they lose exactly the cases instance segmentation exists for; the centre-and-offset model separates most of them, because each pixel "votes" for its own object's centre. Mask AP (computed by `pycocotools` on masks instead of boxes) summarises both detection and mask quality.
+
+## 9. The landscape
+
+| Family | Idea | Examples |
+|---|---|---|
+| **Two-stage** detectors | propose regions, then classify and refine each | R-CNN (2014) → Fast → **Faster R-CNN** (2015, region proposal network + anchors) |
+| **One-stage** detectors | dense predictions in one pass | SSD, **YOLO** family, **RetinaNet** (focal loss, 2017) |
+| **Anchor-free** | predict centres / distances to box sides | FCOS, **CenterNet** (2019), recent YOLOs |
+| **Set prediction** | a transformer outputs a fixed set of boxes, matched to ground truth by the Hungarian algorithm — no anchors, no NMS | **DETR** (2020), Deformable DETR, RT-DETR |
+| **Instance segmentation** | mask head on detections / grouping | **Mask R-CNN** (2017), Panoptic-DeepLab, Mask2Former |
+| **Semantic segmentation** | encoder–decoder with multi-scale context | FCN, **U-Net**, DeepLab (atrous convs), SegFormer |
+| **Foundation / open-vocabulary** | prompt with points, boxes or text | **SAM** (Segment Anything, 2023), Grounding DINO, OWL-ViT |
+
+Practical defaults: start from a pretrained detector or segmenter and fine-tune (notebook 45); evaluate with COCO-style mAP and per-class results; check small and occluded objects separately; and measure latency on the target hardware.
+
+## Pitfalls
+- **Mixing box formats** ((x1, y1, x2, y2) vs (x, y, w, h) vs centre format) — OpenCV and COCO use (x, y, w, h).
+- **Reporting "mAP" without the IoU threshold**: mAP@0.5 and COCO mAP differ a lot.
+- **Forgetting NMS / duplicate suppression**: every duplicate is a false positive.
+- **Pixel accuracy for segmentation**: the background dominates; report mIoU or Dice per class.
+- **Downsampling without skips** in segmentation: blurry boundaries.
+- **Connected components as "instance segmentation"**: fails exactly on touching objects.
+- **Resizing masks with bilinear interpolation**: use nearest neighbour (notebook 44).
+
+## Exercises
+
+**1.** Evaluate the detector separately on objects smaller and larger than 150 pixels of visible area (COCO reports "small/medium/large" AP for this reason). Which are harder?
+
+**2.** Change the NMS IoU threshold in the "no peak extraction + box NMS" pipeline to 0.3 and 0.7. What happens to mAP@0.5, and why?
+
+**3.** Train the U-Net with cross-entropy + Dice loss. Does mIoU change?
+
+%%code
+# Exercise 1
+def detection_recall_by_size(dets, scenes, thr=0.5, min_score=0.3):
+    small = [0, 0]; large = [0, 0]
+    for i, s in enumerate(scenes):
+        pb = np.array([d[3] for d in dets if d[0] == i and d[2] >= min_score]).reshape(-1, 4)
+        for b, m in zip(s[1], s[3]):
+            hit = len(pb) > 0 and iou_matrix(b[None], pb).max() >= thr; bucket = small if m.sum() < 150 else large
+            bucket[0] += hit; bucket[1] += 1
+    return small[0] / max(small[1], 1), large[0] / max(large[1], 1), small[1], large[1]
+rs, rl, ns, nl = detection_recall_by_size(dets, test_scenes)
+print(f"Ex 1: recall at IoU 0.5 (score ≥ 0.3) — small objects (<150 px visible, n={ns}) {rs:.3f} | larger objects (n={nl}) {rl:.3f}")
+
+# Exercise 2
+for thr in [0.3, 0.5, 0.7]:
+    kept_t = []
+    for i, ds in by_raw.items():
+        for c in range(3):
+            dc = [d for d in ds if d[1] == c]
+            if dc: kept_t += [dc[j] for j in nms_np(np.array([d[3] for d in dc]), np.array([d[2] for d in dc]), thr)]
+    print(f"Ex 2: box NMS at IoU {thr}: mAP@0.5 {evaluate(kept_t, test_scenes)[0]:.3f} ({len(kept_t) / len(test_scenes):.1f} detections per image)")
+
+# Exercise 3
+t0 = time.time(); ud = train_seg(UNet(), loss_fn=lambda out, y, idx: F.cross_entropy(out, y) + dice_loss(out, y)); ud.eval()
+with torch.no_grad(): m_ = seg_metrics(ud(X_test).argmax(1).numpy(), Y_test)
+print(f"Ex 3: U-Net with CE + Dice loss: mIoU {m_['mIoU']:.3f}, Dice {m_['dice']:.3f} ({time.time() - t0:.0f} s)")
+
+%%md
+## Key takeaways
+- **IoU** defines matches, drives NMS and anchor assignment; GIoU-style losses keep gradients when boxes don't overlap.
+- **NMS** (or peak extraction, or set prediction) is required to remove duplicates.
+- **AP** = area under the precision–recall envelope; **mAP@0.5** vs **COCO mAP@[.5:.95]** — always say which; check your evaluator against `pycocotools`.
+- **Anchors** are reference boxes; k-means on box shapes fits them to the data; many modern detectors are **anchor-free** (CenterNet, FCOS).
+- **U-Net**: encoder–decoder with skip connections; report **mIoU/Dice**, not pixel accuracy.
+- **Instance segmentation** separates touching objects (detect-then-mask, or centre-offset grouping); connected components can't.
+
+**Interview track:** `Computer_Vision_Notes.md` Part 2 · next: notebook 47 (OCR, pose, tracking, depth, 3-D and video).

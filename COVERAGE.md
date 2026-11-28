@@ -16,7 +16,7 @@ What this repository teaches, and how thoroughly. A topic *appearing* somewhere 
 
 Where to find each topic: **NB** = notebook number in `notebooks/`; **Notes** = interview-track file and part/section; **Code** = companion `*_from_scratch.py`.
 
-Last reviewed: **2026-11-20**, against the tested environment in `requirements-lock.txt` (Python 3.13).
+Last reviewed: **2026-11-27**, against the tested environment in `requirements-lock.txt` (Python 3.13).
 
 ---
 
@@ -43,7 +43,7 @@ Last reviewed: **2026-11-20**, against the tested environment in `requirements-l
 | Bayesian networks, d-separation | 24 | AI_Foundations Part 2 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
 | Exact inference: enumeration, variable elimination | 24 | AI_Foundations §2.3 | — | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ | D |
 | Sampling: rejection, likelihood weighting, Gibbs | 24 | AI_Foundations §2.4 | — | ✅ | ◐ | ✅ | ✅ | — | ✅ | D |
-| MRFs (Ising denoising), CRFs | 24 | AI_Foundations §2.5 | — | ✅ | ◐ | ✅ (MRF) | ✅ | — | ✅ | D (CRF: I) |
+| MRFs (Ising denoising), CRFs | 24, 53 | AI_Foundations §2.5, Adv §7.3 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
 | HMMs: forward–backward, Viterbi, Baum–Welch | 24 | AI_Foundations §2.6 | ml_part2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
 | Variational inference, ELBO | 21 | ML §6.5, DL §8.2 | dl | ✅ | ✅ | ✅ (VAE) | ◐ | ◐ | ✅ | D |
 | Causal inference: do-operator, confounding, Simpson | 24, 36, 37 | ML §6.6, Probability_Statistics Part 10 | stats | ✅ | ◐ | ✅ | ✅ | ✅ | ✅ | D |
@@ -96,6 +96,33 @@ Last reviewed: **2026-11-20**, against the tested environment in `requirements-l
 | STRIPS planning and heuristics | 28 | AI_Foundations §6.6 | — | ✅ | ◐ | ✅ | ✅ | — | ✅ | D |
 | Knowledge representation: RDF, SPARQL, RDFS/OWL ontologies, reasoning, SHACL | 42 | AI_Foundations §6.7, GenAI §11.7 | — | ✅ | ◐ | ✅ | ✅ | ✅ | ✅ | D |
 
+## Signal and image processing
+
+| Topic | NB | Notes | Code | Expl. | Deriv. | Impl. | Eval. | Pract. | Maint. | Depth |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Sampling, Nyquist, aliasing, quantisation | 43 | Signal_Image §1.1 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Convolution, LTI systems, convolution theorem | 43 | Signal_Image §1.2 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| DFT and FFT (from scratch), spectra, resolution | 43 | Signal_Image §1.3 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Windowing and spectral leakage | 43 | Signal_Image §1.4 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| FIR/IIR filters, z-transform, poles and zeros, zero-phase filtering | 43 | Signal_Image §1.5 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| STFT and spectrograms | 43 | Signal_Image §1.6 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Correlation, matched filters, autocorrelation | 43 | Signal_Image §1.7 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Resampling and anti-aliasing | 43 | Signal_Image §1.8 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Wavelets (Haar DWT from scratch) and wavelet denoising | 43 | Signal_Image §1.9 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Wiener and Kalman filtering | 43, 12 | Signal_Image §1.10 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Colour spaces, chroma subsampling | 44 | Signal_Image §2.1 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Histograms, equalisation, CLAHE | 44 | Signal_Image §2.2 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Spatial filtering: Gaussian, median, bilateral | 44 | Signal_Image §2.3 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Edges: Sobel, LoG, Canny (from scratch) | 44 | Signal_Image §2.4 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| 2-D frequency domain, notch filtering | 44 | Signal_Image §2.5 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Otsu, morphology, connected components, watershed | 44 | Signal_Image §2.6 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Geometric transforms, interpolation, aliasing | 44 | Signal_Image §2.7 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Harris, HOG, SIFT matching with RANSAC | 44 | Signal_Image §2.8 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Hough transform | 44 | Signal_Image §2.9 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Denoising (TV, NLM, wavelets) and deblurring (Wiener, Richardson–Lucy) | 44 | Signal_Image §2.10 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| DCT and JPEG compression | 44 | Signal_Image §2.11 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Gaussian and Laplacian pyramids | 44 | Signal_Image §2.12 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+
 ## Deep learning
 
 | Topic | NB | Notes | Code | Expl. | Deriv. | Impl. | Eval. | Pract. | Maint. | Depth |
@@ -107,8 +134,27 @@ Last reviewed: **2026-11-20**, against the tested environment in `requirements-l
 | Attention, transformers | 16 | DL Part 7 | dl, nlp | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
 | Self-supervised learning (contrastive, MAE, collapse) | 34 | GenAI Part 5, DL §9.2 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
 | Graph neural networks | 20 | — (notebook only) | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
-| Computer vision beyond classification (detection, segmentation) | — | DL §5.6 | — | ◐ | ◐ | — | — | — | — | I |
 | Distributed training, mixed precision, ZeRO/FSDP | 35 | GenAI Part 6 | — | ✅ | ✅ | ✅ (real DDP on CPU) | ✅ | ✅ | ✅ | D |
+
+## Computer vision
+
+| Topic | NB | Notes | Code | Expl. | Deriv. | Impl. | Eval. | Pract. | Maint. | Depth |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Degradation problem, residual networks, BatchNorm | 45 | CV §1.1–1.2 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Vision Transformers from scratch; CNN vs ViT vs data size | 45 | CV §1.3 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Transfer learning: linear probe, fine-tuning, discriminative learning rates | 45 | CV §1.4 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Saliency, SmoothGrad, Grad-CAM, sanity checks, shortcut learning | 45 | CV §1.5 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| IoU, GIoU, NMS (checked against OpenCV) | 46 | CV §2.1–2.2 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Detection metrics: PR curves, AP, mAP@0.5, COCO mAP (checked against pycocotools) | 46 | CV §2.3 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Anchors and k-means anchors; anchor-free CenterNet-style detector | 46 | CV §2.4–2.5 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Semantic segmentation: U-Net, mIoU, Dice | 46 | CV §2.6 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Instance segmentation: centre-offset grouping vs connected components; mask AP | 46 | CV §2.7 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| OCR: CRNN and CTC (forward algorithm from scratch), CER | 47 | CV §3.1 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Pose estimation: heatmaps vs regression, PCK | 47 | CV §3.2 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Multi-object tracking: Kalman + Hungarian (SORT), MOTA, ID switches | 47 | CV §3.3 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Stereo depth (block matching vs OpenCV) and monocular depth | 47 | CV §3.4 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Camera model, triangulation (vs OpenCV), PointNet | 47 | CV §3.5 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Video: per-frame vs 3-D CNN vs optical flow | 47 | CV §3.6 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
 
 ## Generative AI
 
@@ -166,6 +212,52 @@ Last reviewed: **2026-11-20**, against the tested environment in `requirements-l
 | Observability: tracing, OpenTelemetry GenAI conventions | 41 | GenAI §12.5 | — | ✅ | — | ✅ | ◐ | — | ✅ | D |
 | Guardrails, PII redaction, injection detection, OWASP LLM Top 10 (2025) | 41 | GenAI §12.6 | — | ✅ | — | ✅ | ✅ | ◐ | ✅ | D |
 
+## Deep RL, Bayesian ML and trustworthy ML
+
+| Topic | NB | Notes | Code | Expl. | Deriv. | Impl. | Eval. | Pract. | Maint. | Depth |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Deadly triad (Baird's counterexample) | 48 | Adv §1.1 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| DQN: replay and target networks (ablated, 3 seeds) | 48 | Adv §1.2 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Double DQN and maximisation bias | 48 | Adv §1.3 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Actor-critic, GAE, PPO (vs A2C and unclipped) | 18, 48 | Adv §1.4 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Imitation learning: behaviour cloning, DAgger | 48 | Adv §1.5 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Offline RL: CQL vs naive offline DQN | 48 | Adv §1.6 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Bayesian linear regression (conjugate) | 49 | Adv §2.1 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Gaussian processes: kernels, marginal likelihood, calibration (vs scikit-learn) | 49 | Adv §2.2 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| MCMC: Metropolis–Hastings, HMC, ESS, R-hat (vs emcee) | 24, 49 | Adv §2.3 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Variational inference (mean-field vs full) and Laplace | 21, 49 | Adv §2.4 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| NN uncertainty: deep ensembles, MC dropout | 49 | Adv §2.5 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Bayesian optimisation: GP + expected improvement (vs random, TPE) | 49 | Adv §2.6 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Adversarial examples (FGSM, PGD) and adversarial training | 50 | Adv §3.1 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Membership inference; differential privacy; DP-SGD with RDP accounting | 50 | Adv §3.2 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Federated learning: FedAvg, non-IID drift, FedProx | 50 | Adv §3.3 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Fairness metrics, proxies, biased labels, post-processing, impossibility | 10, 50 | Adv §3.4 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Continual learning: forgetting, replay, EWC | 50 | Adv §3.5 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Calibration: ECE, temperature scaling | 09, 50 | Adv §3.6 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+
+## Efficient architectures, speech and classical methods
+
+| Topic | NB | Notes | Code | Expl. | Deriv. | Impl. | Eval. | Pract. | Maint. | Depth |
+|---|---|---|---|---|---|---|---|---|---|---|
+| FlashAttention-style tiled attention, online softmax (vs `scaled_dot_product_attention`) | 51 | Adv §5.1 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Mixture of Experts: top-k routing, load-balancing loss, active vs total parameters | 51 | Adv §5.2 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| State-space models: recurrence = convolution, selectivity (Mamba), KV cache vs state | 51 | Adv §5.3 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Pruning: unstructured, structured, gradual; sparse-kernel caveat | 51 | Adv §5.4 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Knowledge distillation: temperature, transfer sets | 51 | Adv §5.5 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Low-rank factorisation; depthwise-separable convolutions | 45, 51 | Adv §5.6 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Source–filter model; pitch by autocorrelation (vs YIN) | 52 | Adv §6.1–6.2 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| LPC and formants (Levinson–Durbin) | 52 | Adv §6.2 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Mel filterbank, log-mel, MFCCs (vs librosa); cross-speaker generalisation | 52 | Adv §6.3–6.4 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Noise augmentation, SpecAugment | 52 | Adv §6.5 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Speech recognition with CTC; phone error rate | 47, 52 | Adv §6.6 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| ASR/TTS/speaker-recognition landscape (Whisper, wav2vec 2.0, RNN-T) | 52 | Adv §6.7 | — | ✅ | ◐ | — | — | — | ✅ | I |
+| Association rules: Apriori, lift (vs mlxtend, FP-growth) | 53 | Adv §7.1 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Survival analysis: Kaplan–Meier, log-rank, Cox, C-index (vs statsmodels) | 53 | Adv §7.2 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | A |
+| Linear-chain CRFs: forward algorithm, Viterbi, training (vs CRFsuite) | 24, 53 | Adv §7.3 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Extended Kalman and particle filters | 43, 53 | Adv §7.4 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Evolutionary algorithms: GA, evolution strategies, differential evolution | 53 | Adv §7.5 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+| Fuzzy logic: Mamdani inference (vs scikit-fuzzy) | 53 | Adv §7.6 | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | D |
+
 ## Production and systems
 
 | Topic | NB | Notes | Code | Expl. | Deriv. | Impl. | Eval. | Pract. | Maint. | Depth |
@@ -181,9 +273,9 @@ Last reviewed: **2026-11-20**, against the tested environment in `requirements-l
 ## Known gaps (planned or out of scope)
 
 - **Real-LLM experiments.** Everything runs offline on CPUs; agents use a simulated model and post-training uses a tiny GPT. Adapter code for real APIs is shown but not executed.
-- **Computer vision beyond classification** (detection, segmentation, tracking) and **audio/video generation** are introduced in the notes only.
+- **Audio/video generation** (TTS, music, video models) is introduced in the notes only; speech *analysis* and recognition are covered in notebook 52 on synthesised audio (no speech corpus can be downloaded here). Computer-vision notebooks 45–47 use generated images and models trained from scratch (no pretrained weights or COCO/ImageNet downloads are available here); the mechanisms and metrics are real, the scale is not.
 - **Graph neural networks** have a notebook but no interview-track notes yet.
-- **CRFs** are introduced, not implemented. Description-logic reasoning beyond OWL 2 RL rules (tableau reasoners for full OWL DL) is described, not run.
+- Description-logic reasoning beyond OWL 2 RL rules (tableau reasoners for full OWL DL) is described, not run.
 - **GenAI notebooks 38–42 use tiny trained models or clearly labelled simulations** (a judge, a reader, a coding agent) because no real LLM can be downloaded in the test environment; the mechanisms and measurements carry over, the magnitudes do not.
 - **Reasoning with chain-of-thought training** is described and set up as an exercise, not trained end to end.
 - Exercise solutions are in the notebooks themselves; there are no separate graded assessments.

@@ -1,0 +1,389 @@
+%%md
+# 45 · Modern Vision Architectures and Transfer Learning — ResNets, Vision Transformers, Fine-Tuning and Grad-CAM
+
+Notebook 15 built a small CNN. This one covers what turned CNNs into the backbone of modern vision and what came after:
+
+| Section | Topic |
+|---|---|
+| 1 | Why very deep plain networks fail to train — measured |
+| 2 | **Residual networks** (ResNet): skip connections, BatchNorm, stages, bottlenecks |
+| 3 | **Vision Transformers** (ViT) from scratch: patches, tokens, position embeddings |
+| 4 | CNN vs ViT: **inductive bias** vs data |
+| 5 | **Transfer learning**: linear probing, fine-tuning, discriminative learning rates |
+| 6 | **Saliency and Grad-CAM** — and catching a model that learned a **shortcut** |
+| 7 | A map of today's architectures |
+
+**Data.** Pretrained weights and ImageNet can't be downloaded here, so everything uses a generated dataset: 32×32 grayscale images of shapes (circles, squares, triangles, crosses, rings, L-shapes) at random positions, sizes, rotations and brightness, on a shaded, noisy background. A second set of six *different* shapes (stars, diamonds, hexagons, bars, arrows, crescents) is the "new task" for transfer learning. The mechanisms are the real ones; the scale is not.
+
+Prerequisites: notebooks 07 (backprop), 15 (CNNs), 16 (attention and transformers).
+
+%%code
+import copy, math, time
+import numpy as np
+import matplotlib.pyplot as plt
+import torch
+from torch import nn
+import torch.nn.functional as F
+from skimage import draw
+plt.rcParams["figure.figsize"] = (6, 3.4); plt.rcParams["axes.grid"] = True; plt.rcParams["grid.alpha"] = 0.3
+torch.set_num_threads(2); torch.manual_seed(0); rng = np.random.default_rng(0)
+
+SHAPES_A = ["circle", "square", "triangle", "cross", "ring", "L"]
+SHAPES_B = ["star", "diamond", "hexagon", "bar", "arrow", "crescent"]
+POLYS = {"square": [(-1, -1), (1, -1), (1, 1), (-1, 1)], "diamond": [(0, -1.2), (1.2, 0), (0, 1.2), (-1.2, 0)],
+         "triangle": [(0, -1.1), (1.1, 0.9), (-1.1, 0.9)], "hexagon": [(math.cos(a), math.sin(a)) for a in np.arange(6) * math.pi / 3],
+         "bar": [(-1.2, -0.35), (1.2, -0.35), (1.2, 0.35), (-1.2, 0.35)],
+         "star": [((1 if i % 2 == 0 else 0.45) * math.cos(i * math.pi / 5 - math.pi / 2), (1 if i % 2 == 0 else 0.45) * math.sin(i * math.pi / 5 - math.pi / 2)) for i in range(10)],
+         "cross": [(-0.35, -1), (0.35, -1), (0.35, -0.35), (1, -0.35), (1, 0.35), (0.35, 0.35), (0.35, 1), (-0.35, 1), (-0.35, 0.35), (-1, 0.35), (-1, -0.35), (-0.35, -0.35)],
+         "L": [(-0.8, -1), (-0.2, -1), (-0.2, 0.4), (0.8, 0.4), (0.8, 1), (-0.8, 1)],
+         "arrow": [(-1, -0.25), (0.2, -0.25), (0.2, -0.7), (1.1, 0), (0.2, 0.7), (0.2, 0.25), (-1, 0.25)]}
+
+def render(shape, rng, size=32, noise=0.1, rot_range=0.3):
+    """One image and its object mask: a shape at a random position, size, rotation and brightness on a shaded, noisy background."""
+    img = rng.uniform(0, 0.3) * np.linspace(0, 1, size)[None, :] * rng.choice([-1, 1]) * np.ones((size, size))
+    r = rng.uniform(6, 11); cx, cy = rng.uniform(r + 1, size - r - 1, 2); rot = rng.uniform(-rot_range, rot_range); val = rng.uniform(0.6, 1.0)
+    m = np.zeros((size, size), bool)
+    if shape in ("circle", "ring", "crescent"):
+        rr, cc = draw.disk((cy, cx), r, shape=m.shape); m[rr, cc] = True
+        if shape == "ring": rr, cc = draw.disk((cy, cx), r * 0.55, shape=m.shape); m[rr, cc] = False
+        if shape == "crescent": rr, cc = draw.disk((cy - r * 0.35, cx + r * 0.35), r * 0.85, shape=m.shape); m[rr, cc] = False
+    else:
+        P = np.array(POLYS[shape], float); ang = np.arctan2(P[:, 1], P[:, 0]) + rot; rad = np.hypot(P[:, 0], P[:, 1])
+        rr, cc = draw.polygon(cy + r * rad * np.sin(ang), cx + r * rad * np.cos(ang), shape=m.shape); m[rr, cc] = True
+    img[m] = val
+    return np.clip(img + noise * rng.normal(size=img.shape), -1, 2).astype(np.float32), m
+
+def dataset(shapes, n, seed, noise=0.1):
+    r = np.random.default_rng(seed); y = r.integers(0, len(shapes), n); out = [render(shapes[k], r, noise=noise) for k in y]
+    return np.stack([o[0] for o in out])[:, None], y, np.stack([o[1] for o in out])
+
+XA, yA, _ = dataset(SHAPES_A, 6000, seed=0); XA_test, yA_test, _ = dataset(SHAPES_A, 1500, seed=1)
+fig, ax = plt.subplots(2, 6, figsize=(9, 3.2))
+for j in range(6):
+    ax[0, j].imshow(XA[np.flatnonzero(yA == j)[0], 0], cmap="gray"); ax[0, j].set_title(SHAPES_A[j], fontsize=8)
+    Xb, _, _ = dataset([SHAPES_B[j]], 1, seed=50 + j); ax[1, j].imshow(Xb[0, 0], cmap="gray"); ax[1, j].set_title(SHAPES_B[j], fontsize=8)
+for a in ax.ravel(): a.axis("off")
+plt.suptitle("task A (top) and the transfer task B (bottom)", fontsize=9); plt.tight_layout(); plt.show()
+
+def fit(model, X, y, steps=500, groups=None, lr=1e-3, bs=128, seed=0):
+    """Adam on random minibatches; `groups` allows per-parameter-group learning rates."""
+    torch.manual_seed(seed); g = torch.Generator().manual_seed(seed)
+    opt = torch.optim.Adam(groups if groups is not None else model.parameters(), lr=lr)
+    Xt, yt = torch.tensor(X), torch.tensor(y); losses = []
+    for _ in range(steps):
+        idx = torch.randint(0, len(X), (min(bs, len(X)),), generator=g)
+        loss = F.cross_entropy(model(Xt[idx]), yt[idx]); opt.zero_grad(); loss.backward(); opt.step(); losses.append(loss.item())
+    return losses
+@torch.no_grad()
+def accuracy(model, X, y):
+    was = model.training; model.eval(); a = (model(torch.tensor(X)).argmax(1).numpy() == y).mean(); model.train(was); return a
+n_params = lambda m: sum(p.numel() for p in m.parameters())
+
+%%md
+## 1. Why very deep plain networks fail to train
+
+Deeper networks can represent more, so you'd expect stacking more layers to help. In 2015 He et al. found the opposite: past ~20 layers, plain CNNs got **worse — on the training set**. Not overfitting: **optimisation** failure. One way to see it: backpropagation multiplies one Jacobian per layer, so gradient magnitudes change geometrically with depth; at the start of training, a deep plain network passes almost no useful gradient to its early layers.
+
+🔢 A quick check with random ReLU layers. For a residual layer $h \leftarrow h + f(h)$, the Jacobian is $I + \partial f/\partial h$: the identity term gives the gradient a direct path through every layer.
+
+%%code
+def gradient_at_input(depth, residual, d=64, scale=1.0, seed=0):
+    """Push a random vector through `depth` random ReLU layers, then backpropagate a random output gradient; return |grad at input|."""
+    r = np.random.default_rng(seed); Ws = [r.normal(0, scale * math.sqrt(2 / d), (d, d)) * (0.3 if residual else 1.0) for _ in range(depth)]
+    h = r.normal(size=d); pre = []
+    for W in Ws:
+        z = W @ h; pre.append(z); h = h + np.maximum(z, 0) if residual else np.maximum(z, 0)
+    g = r.normal(size=d) / math.sqrt(d)
+    for W, z in zip(reversed(Ws), reversed(pre)):
+        local = W.T @ (g * (z > 0)); g = g + local if residual else local
+    return np.linalg.norm(g)
+for scale in [0.8, 1.0, 1.2]:
+    plain = [gradient_at_input(L, False, scale=scale) for L in (5, 20, 50)]
+    res = [gradient_at_input(L, True, scale=scale) for L in (5, 20, 50)]
+    print(f"weight scale {scale} × He init — gradient norm at the input after 5 / 20 / 50 layers: "
+          f"plain {' / '.join(f'{v:.1e}' for v in plain)} | residual {' / '.join(f'{v:.1e}' for v in res)}")
+
+%%md
+For plain layers the gradient shrinks or grows exponentially with depth unless the initialisation is exactly right — at 0.8× He initialisation it has all but vanished after 50 layers, at 1.2× it has exploded — and training moves the weights away from "exactly right" immediately. With residual connections the gradient **never vanishes**: the identity path always passes it through. It can still *grow* with depth, as it does here, which is why real ResNets pair skips with **BatchNorm** and with initialisations that start each residual branch near zero (zero-initialising each block's last BatchNorm scale, Fixup, ReZero), so the network starts close to the identity. Careful initialisation (He et al., notebook 07) and BatchNorm also help plain networks, but don't fix the problem at large depth.
+
+Now train for real: two CNNs with **22 layers** each, identical except for skip connections, no BatchNorm, the same optimiser and 500 steps.
+
+%%code
+class Block(nn.Module):
+    """Two 3×3 convolutions; with `residual=True`, the input is added back before the final ReLU."""
+    def __init__(self, c, residual=True, bn=True):
+        super().__init__(); self.residual = residual
+        self.c1, self.c2 = nn.Conv2d(c, c, 3, padding=1, bias=not bn), nn.Conv2d(c, c, 3, padding=1, bias=not bn)
+        self.b1, self.b2 = (nn.BatchNorm2d(c), nn.BatchNorm2d(c)) if bn else (nn.Identity(), nn.Identity())
+    def forward(self, x):
+        h = self.b2(self.c2(F.relu(self.b1(self.c1(x)))))
+        return F.relu(x + h) if self.residual else F.relu(h)
+class SmallNet(nn.Module):
+    def __init__(self, n_blocks, residual=True, bn=True, c=16, n_classes=6):
+        super().__init__(); self.stem = nn.Conv2d(1, c, 3, padding=1)
+        self.blocks = nn.Sequential(*[Block(c, residual, bn) for _ in range(n_blocks)]); self.head = nn.Linear(c, n_classes)
+    def features(self, x): return self.blocks(F.relu(self.stem(x)))
+    def forward(self, x): return self.head(self.features(x).mean((2, 3)))             # global average pooling
+
+curves = {}
+for residual in [False, True]:
+    torch.manual_seed(0); net = SmallNet(10, residual=residual, bn=False); t0 = time.time()
+    curves[residual] = fit(net, XA, yA, steps=500)
+    print(f"22 layers, {'residual' if residual else 'plain   '}: final training loss {np.mean(curves[residual][-50:]):.3f} | "
+          f"test accuracy {accuracy(net, XA_test, yA_test):.3f} (chance = {1 / 6:.3f}) | {time.time() - t0:.0f} s")
+for residual in [False, True]: plt.plot(np.convolve(curves[residual], np.ones(20) / 20, "valid"), label="residual" if residual else "plain")
+plt.xlabel("step"); plt.ylabel("training loss"); plt.legend(); plt.title("Same depth, same data — only the skip connections differ"); plt.show()
+
+%%md
+The plain 22-layer network doesn't learn at all on this budget — its training loss stays at $\ln 6 \approx 1.79$, the loss of guessing — while the residual network solves the task. That's the **degradation problem**, and skip connections are the fix that made 50-, 101- and 152-layer networks (and every modern transformer, which uses the same residual stream) trainable.
+
+## 2. Residual networks
+
+A ResNet stacks **residual blocks** $x \mapsto \mathrm{ReLU}(x + F(x))$, where $F$ is two (basic block) or three (bottleneck: 1×1 reduce → 3×3 → 1×1 expand) convolutions with **BatchNorm**. Why it works:
+- each block only has to learn a **correction** to the identity; if a layer isn't useful it can learn $F \approx 0$;
+- gradients reach early layers through the identity path (section 1);
+- an $L$-block ResNet behaves somewhat like an ensemble of many shallower paths (Veit et al., 2016).
+
+The full ResNet layout: a stem (7×7 stride-2 conv + max-pool on ImageNet), then **stages** of blocks; each new stage halves the resolution (stride 2) and doubles the channels, with a 1×1 convolution on the skip path to match shapes. ResNet-50 has 4 stages of bottleneck blocks (3, 4, 6, 3 blocks), ~25 M parameters.
+
+**BatchNorm** normalises each channel over the batch, then rescales with learned $\gamma, \beta$: it smooths the loss landscape and allows higher learning rates. It behaves differently in training (batch statistics) and evaluation (running averages) — forgetting `model.eval()` is a classic bug — and works poorly with tiny batches (GroupNorm or LayerNorm instead).
+
+%%code
+class StageNet(nn.Module):
+    """A miniature ResNet: stem → 3 stages (16, 32, 64 channels; resolution 32 → 16 → 8) → global average pool → linear."""
+    def __init__(self, n_classes=6, widths=(16, 32, 64)):
+        super().__init__(); self.stem = nn.Sequential(nn.Conv2d(1, widths[0], 3, padding=1, bias=False), nn.BatchNorm2d(widths[0]), nn.ReLU())
+        layers, c_in = [], widths[0]
+        for i, c in enumerate(widths):
+            stride = 1 if i == 0 else 2
+            layers.append(nn.Sequential(nn.Conv2d(c_in, c, 3, stride, 1, bias=False), nn.BatchNorm2d(c), nn.ReLU()) if stride == 2 or c != c_in else nn.Identity())
+            layers.append(Block(c)); c_in = c
+        self.stages = nn.Sequential(*layers); self.head = nn.Linear(c_in, n_classes)
+    def features(self, x): return self.stages(self.stem(x))
+    def forward(self, x): return self.head(self.features(x).mean((2, 3)))
+x_demo = torch.randn(2, 1, 32, 32); sn = StageNet()
+print("feature map after the stem:", tuple(sn.stem(x_demo).shape), "| after all stages:", tuple(sn.features(x_demo).shape), f"| parameters {n_params(sn):,}")
+
+%%md
+## 3. Vision Transformers from scratch
+
+A **Vision Transformer** (Dosovitskiy et al., 2020) treats an image as a *sequence*: cut it into $P \times P$ **patches**, flatten each and project it linearly to a $d$-dimensional **token**, prepend a learnable **[CLS] token**, add learnable **position embeddings** (attention itself has no notion of order or 2-D layout), and run a standard transformer encoder (notebook 16). The final [CLS] token feeds the classifier.
+
+The patch projection is exactly a convolution with kernel size = stride = $P$:
+
+%%code
+def patchify_np(img, P):
+    """🔢 (H, W) → (num_patches, P*P), row-major over the patch grid."""
+    H, W = img.shape
+    return img.reshape(H // P, P, W // P, P).transpose(0, 2, 1, 3).reshape(-1, P * P)
+img = XA[0, 0]; P, d = 4, 64
+patches = patchify_np(img, P); W_proj = rng.normal(0, 0.1, (P * P, d)).astype(np.float32)
+tokens_np = patches @ W_proj
+conv = nn.Conv2d(1, d, P, stride=P, bias=False); conv.weight.data = torch.tensor(W_proj.T.reshape(d, 1, P, P))
+tokens_conv = conv(torch.tensor(img)[None, None]).flatten(2).transpose(1, 2)[0].detach().numpy()
+print(f"{img.shape} image → {patches.shape[0]} patches of {P}×{P} → tokens {tokens_np.shape} | linear projection = stride-{P} conv: {np.allclose(tokens_np, tokens_conv, atol=1e-5)}")
+
+class ViT(nn.Module):
+    def __init__(self, patch=4, d=64, depth=4, heads=4, n_classes=6, size=32):
+        super().__init__(); n_tokens = (size // patch) ** 2
+        self.patch = nn.Conv2d(1, d, patch, stride=patch)                                   # patch embedding
+        self.cls = nn.Parameter(torch.zeros(1, 1, d)); self.pos = nn.Parameter(torch.randn(1, n_tokens + 1, d) * 0.02)
+        layer = nn.TransformerEncoderLayer(d, heads, 4 * d, dropout=0.0, batch_first=True, norm_first=True, activation="gelu")
+        self.encoder = nn.TransformerEncoder(layer, depth, enable_nested_tensor=False); self.norm = nn.LayerNorm(d); self.head = nn.Linear(d, n_classes)
+    def forward(self, x):
+        t = self.patch(x).flatten(2).transpose(1, 2)                                         # (B, 64 tokens, d)
+        t = torch.cat([self.cls.expand(len(x), -1, -1), t], 1) + self.pos
+        return self.head(self.norm(self.encoder(t))[:, 0])                                   # classify from [CLS]
+print(f"ViT: {n_params(ViT()):,} parameters | 32×32 image → {(32 // 4) ** 2} patch tokens + 1 [CLS]")
+
+%%md
+## 4. CNN vs ViT: inductive bias vs data
+
+A CNN has strong built-in assumptions — **locality** (small kernels) and **translation equivariance** (the same kernel everywhere). A ViT has almost none: every patch can attend to every other from the first layer, and it must *learn* that nearby pixels matter. With little data the assumptions are a huge advantage; with lots of data they matter less (ViTs overtook CNNs only when trained on hundreds of millions of images, or with heavy augmentation and distillation — DeiT).
+
+Same task, two training-set sizes:
+
+%%code
+results = {}
+for n in [600, 6000]:
+    for name, make in [("CNN (ResNet-style)", lambda: SmallNet(3, c=16)), ("ViT", lambda: ViT())]:
+        torch.manual_seed(0); model = make(); t0 = time.time(); fit(model, XA[:n], yA[:n], steps=500)
+        results[(name, n)] = model
+        print(f"{n:>5} training images | {name:>18} ({n_params(model):>7,} params): train {accuracy(model, XA[:n], yA[:n]):.3f} | "
+              f"test {accuracy(model, XA_test, yA_test):.3f} | {time.time() - t0:.0f} s")
+cnn_pretrained = results[("CNN (ResNet-style)", 6000)]
+
+%%md
+With 600 images the ViT fits its training set perfectly but generalises far worse than the CNN — it has learned the training images, not a translation-invariant notion of shape. Ten times more data narrows the gap but doesn't close it at this scale. (The CNN here also has ~14× fewer parameters.) That is the practical rule: **with limited data, use a CNN or a *pretrained* model; ViTs need very large datasets or pretraining** — which brings us to transfer learning.
+
+## 5. Transfer learning
+
+Features learned on one task — edges, corners, textures, parts — are useful for others. **Transfer learning** reuses a network pretrained on a large dataset (ImageNet, or a self-supervised model like DINO or CLIP, notebook 34) for a new task with few labels. Options, from cheapest to most flexible:
+- **linear probe**: freeze the backbone, train only a new final layer on its features;
+- **fine-tune everything** from the pretrained weights;
+- **discriminative learning rates**: fine-tune the backbone with a much smaller learning rate than the new head (the head starts random; the backbone only needs nudging);
+- variations: unfreeze gradually from the top; LoRA-style adapters for large models (notebook 41).
+
+Our "pretrained backbone" is the CNN trained on task A above (6,000 images). The new task B has **different shapes** and only a handful of labels per class.
+
+%%code
+XB_test, yB_test, _ = dataset(SHAPES_B, 1200, seed=11)
+def new_head(model):
+    m = copy.deepcopy(model); m.head = nn.Linear(m.head.in_features, 6); return m
+def backbone_params(m): return [p for n_, p in m.named_parameters() if not n_.startswith("head")]
+def transfer_experiment(per_class, steps=300):
+    XB, yB, _ = dataset(SHAPES_B, 6 * per_class, seed=10 + per_class); out = {}
+    m = SmallNet(3, c=16); fit(m, XB, yB, steps, bs=64); out["train from scratch"] = accuracy(m, XB_test, yB_test)
+    m = new_head(cnn_pretrained)
+    for p in backbone_params(m): p.requires_grad = False
+    m.eval()                                                                                 # frozen BatchNorm statistics too
+    fit(m, XB, yB, steps, groups=[{"params": m.head.parameters(), "lr": 1e-2}], bs=64); out["linear probe (frozen backbone)"] = accuracy(m, XB_test, yB_test)
+    m = new_head(cnn_pretrained); fit(m, XB, yB, steps, lr=1e-3, bs=64); out["fine-tune all, one learning rate"] = accuracy(m, XB_test, yB_test)
+    m = new_head(cnn_pretrained)
+    fit(m, XB, yB, steps, groups=[{"params": backbone_params(m), "lr": 1e-4}, {"params": m.head.parameters(), "lr": 1e-2}], bs=64)
+    out["fine-tune, backbone lr ÷ 100"] = accuracy(m, XB_test, yB_test)
+    return out
+for per_class in [5, 20]:
+    t0 = time.time(); res = transfer_experiment(per_class)
+    print(f"{per_class:>3} labelled images per class: " + " | ".join(f"{k} {v:.3f}" for k, v in res.items()) + f"  ({time.time() - t0:.0f} s)")
+
+%%md
+With 5 labels per class, training from scratch is far behind; the pretrained features alone (linear probe) already do much better, and fine-tuning gently (small backbone learning rate) does about as well; with 20 labels per class gentle fine-tuning is clearly best. Fine-tuning everything at the same learning rate as the random new head can **damage** the pretrained features early in training, when the head's gradients are large and meaningless — here it lands below the frozen probe with 5 labels per class. As labels increase, all methods improve and the gap shrinks.
+
+Rules of thumb: little data and a similar domain → linear probe or light fine-tuning; more data or a different domain → fine-tune more layers; always use a lower learning rate for pretrained layers; match the pretraining preprocessing (normalisation, resolution).
+
+## 6. Saliency, Grad-CAM — and catching a shortcut
+
+A classifier that scores well can still be right for the wrong reasons. **Shortcut learning** (Geirhos et al., 2020): models latch onto whatever easy cue predicts the label in training — a hospital's watermark on X-rays, snow behind wolves, a ruler next to malignant skin lesions — and fail when the cue is absent.
+
+Attribution methods show **which pixels drove a prediction**:
+- **Vanilla gradient saliency**: $|\partial\, \text{score} / \partial\, \text{pixel}|$ — noisy;
+- **SmoothGrad**: average the gradient over noisy copies of the input;
+- **Grad-CAM** (Selvaraju et al., 2017): weight the last convolutional feature maps $A^k$ by the average gradient of the class score with respect to each, $\alpha_k = \frac{1}{Z}\sum_{ij}\partial y^c/\partial A^k_{ij}$, and take $\mathrm{ReLU}(\sum_k \alpha_k A^k)$ — a coarse, class-specific heat map.
+
+**The experiment.** Make the shapes harder to read (heavy noise), and add a small class-specific 4×4 pattern in a random corner of every **training** image — a watermark that gives away the label. Train one model with the watermarks and one without, then test both on images where the watermarks are shuffled.
+
+%%code
+PATTERNS = [np.array(p, float) for p in [
+    [[1, 1, 1, 1], [0, 0, 0, 0], [1, 1, 1, 1], [0, 0, 0, 0]], [[1, 0, 1, 0]] * 4, [[1, 0, 1, 0], [0, 1, 0, 1], [1, 0, 1, 0], [0, 1, 0, 1]],
+    [[1, 1, 1, 1], [1, 0, 0, 1], [1, 0, 0, 1], [1, 1, 1, 1]], [[0, 1, 1, 0], [1, 1, 1, 1], [1, 1, 1, 1], [0, 1, 1, 0]], [[1, 0, 0, 1], [0, 1, 1, 0], [0, 1, 1, 0], [1, 0, 0, 1]]]]
+CORNERS = [(0, 0), (0, 28), (28, 0), (28, 28)]
+def add_watermarks(X, y, p_match, seed):
+    """Stamp a 4×4 pattern in a random corner: the label's own pattern with probability p_match, otherwise a random one."""
+    r = np.random.default_rng(seed); X = X.copy()
+    for i, k in enumerate(y):
+        pat = PATTERNS[k if r.random() < p_match else r.integers(0, 6)]; rr_, cc_ = CORNERS[r.integers(0, 4)]
+        X[i, 0, rr_:rr_ + 4, cc_:cc_ + 4] = np.where(pat > 0, 1.5, -0.5)
+    return X
+Xn, yn, Mn = dataset(SHAPES_A, 6000, seed=0, noise=0.6); Xn_test, yn_test, Mn_test = dataset(SHAPES_A, 1000, seed=1, noise=0.6)
+torch.manual_seed(0); shortcut_model = SmallNet(3, c=16); fit(shortcut_model, add_watermarks(Xn, yn, 1.0, 0), yn, steps=500)
+torch.manual_seed(0); clean_model = SmallNet(3, c=16); fit(clean_model, Xn, yn, steps=500)
+tests = {"watermark matches label": add_watermarks(Xn_test, yn_test, 1.0, 1), "no watermark": Xn_test, "watermarks shuffled": add_watermarks(Xn_test, yn_test, 0.0, 2)}
+for name, model in [("trained WITH watermarks", shortcut_model), ("trained without", clean_model)]:
+    print(f"{name:>24}: " + " | ".join(f"{k} {accuracy(model, X_, yn_test):.3f}" for k, X_ in tests.items()))
+
+%%md
+The watermarked model looks excellent on test data drawn like its training data — and collapses when the watermark no longer matches, because it learned to read the watermark rather than the shape. Accuracy alone, measured on the same distribution, would never reveal this. Can attribution maps?
+
+%%code
+def grad_cam(model, X, target=None):
+    """Grad-CAM on the last convolutional block's output. Returns (N, H', W') heat maps (here H' = W' = 32)."""
+    model.eval(); store = {}
+    hook = model.blocks.register_forward_hook(lambda mod, inp, out: store.__setitem__("A", out))
+    logits = model(torch.tensor(X)); A = store["A"]; hook.remove()
+    cls = logits.argmax(1) if target is None else torch.as_tensor(target)
+    grads = torch.autograd.grad(logits.gather(1, cls[:, None]).sum(), A)[0]
+    cam = F.relu((grads.mean((2, 3), keepdim=True) * A).sum(1)).detach().numpy(); model.train(); return cam
+def saliency(model, X, smooth=0, sigma=0.3, seed=0):
+    """Vanilla gradient |∂score/∂x|, or SmoothGrad when smooth > 0."""
+    model.eval(); g = torch.Generator().manual_seed(seed); x0 = torch.tensor(X); total = 0
+    for _ in range(max(1, smooth)):
+        x = (x0 + (sigma * torch.randn(x0.shape, generator=g) if smooth else 0)).requires_grad_(True)
+        out = model(x); out.gather(1, out.argmax(1)[:, None]).sum().backward(); total = total + x.grad.abs()
+    model.train(); return (total / max(1, smooth))[:, 0].numpy()
+corner_mask = np.zeros((32, 32), bool)
+for rr_, cc_ in CORNERS: corner_mask[rr_:rr_ + 4, cc_:cc_ + 4] = True
+X_eval = tests["watermark matches label"][:300]; M_eval = Mn_test[:300]
+def mass(maps, region): maps = maps / (maps.sum((1, 2), keepdims=True) + 1e-12); return (maps * region).sum((1, 2)).mean()
+print(f"the corners cover {corner_mask.mean():.1%} of the image; the object covers {M_eval.mean():.1%} on average")
+for name, model in [("trained WITH watermarks", shortcut_model), ("trained without", clean_model)]:
+    cam, sal, sg = grad_cam(model, X_eval), saliency(model, X_eval), saliency(model, X_eval, smooth=20)
+    print(f"{name:>24}: share of attribution on the corners — Grad-CAM {mass(cam, corner_mask):.1%}, gradient {mass(sal, corner_mask):.1%}, "
+          f"SmoothGrad {mass(sg, corner_mask):.1%} | on the object (Grad-CAM) {mass(cam, M_eval):.1%}")
+idx = [i for i in range(300) if np.any(X_eval[i, 0][corner_mask] > 1.2)][:4]
+cams_s, cams_c = grad_cam(shortcut_model, X_eval[idx]), grad_cam(clean_model, X_eval[idx])
+fig, ax = plt.subplots(3, 4, figsize=(7, 5.4))
+for j, i in enumerate(idx):
+    ax[0, j].imshow(X_eval[i, 0], cmap="gray"); ax[1, j].imshow(X_eval[i, 0], cmap="gray"); ax[1, j].imshow(cams_s[j], cmap="jet", alpha=0.5)
+    ax[2, j].imshow(X_eval[i, 0], cmap="gray"); ax[2, j].imshow(cams_c[j], cmap="jet", alpha=0.5)
+for a in ax.ravel(): a.axis("off")
+ax[0, 0].set_title("input", fontsize=8, loc="left"); ax[1, 0].set_title("Grad-CAM, watermark model", fontsize=8, loc="left"); ax[2, 0].set_title("Grad-CAM, clean model", fontsize=8, loc="left")
+plt.tight_layout(); plt.show()
+
+%%md
+Grad-CAM gives the watermarked model away: a large share of its attribution sits on the small corner patches — far more than their share of the image — while the clean model's attribution is on the object. The gradient-based maps point the same way, more noisily. In practice, **look at attribution maps for a sample of correct predictions** before trusting a model, and test on data where suspected shortcuts are broken.
+
+Attribution has limits: maps can look plausible even for a model with randomised weights (Adebayo et al., 2018, "Sanity checks for saliency maps" — exercise 1), they show *where*, not *why*, and they are not a guarantee of correct behaviour.
+
+## 7. A map of today's vision architectures
+
+| Family | Key idea | Examples |
+|---|---|---|
+| Classic CNNs | stacked convs + pooling | AlexNet (2012), VGG (2014) |
+| Residual CNNs | skip connections, BatchNorm, bottlenecks | ResNet (2015), ResNeXt, DenseNet |
+| Efficient CNNs | depthwise-separable convs, scaling rules | MobileNet, EfficientNet (2019) |
+| Vision Transformers | patches as tokens, global attention | ViT (2020), DeiT (data-efficient training + distillation) |
+| Hierarchical transformers | local windowed attention, stages | Swin (2021) |
+| Modernised CNNs | transformer-era design choices in a CNN | ConvNeXt (2022) |
+| Self-supervised backbones | pretraining without labels | MAE, DINO/DINOv2 (notebook 34) |
+| Vision–language | image and text in one embedding space | CLIP, SigLIP (notebook 34) |
+| Promptable / foundation | one model, many tasks via prompts | SAM (segmentation), open-vocabulary detectors |
+
+In practice you rarely train a backbone from scratch: you pick a pretrained one whose size fits your latency budget and fine-tune it (section 5). Detection and segmentation heads that sit on top of these backbones are notebook 46.
+
+## Pitfalls
+- **Stacking layers without skip connections** (or normalisation): deeper can train worse.
+- **Forgetting `model.eval()`**: BatchNorm uses batch statistics and gives different, often worse, predictions.
+- **Training a ViT from scratch on a small dataset**: use a CNN or a pretrained model.
+- **Fine-tuning a pretrained backbone with the new head's learning rate**: early large gradients can wreck the features.
+- **Different preprocessing at fine-tuning time** than at pretraining (normalisation constants, resolution, colour order).
+- **Trusting test accuracy from the same distribution**: shortcuts only show when the cue is broken; check attribution maps and stress tests.
+- **Trusting attribution maps blindly**: run sanity checks.
+
+## Exercises
+
+**1. Sanity check (Adebayo et al.).** Replace the watermark model's weights with random ones (keep the architecture) and recompute Grad-CAM. How similar are the maps to the trained model's? What does that say about using maps that look "plausible"?
+
+**2.** Train the ViT on 6,000 images with **patch size 8** (16 tokens) instead of 4 (64 tokens). Which is faster, and which is more accurate?
+
+**3.** Repeat the transfer experiment with 100 labels per class. Which strategies change most?
+
+%%code
+# Exercise 1
+rand_model = copy.deepcopy(shortcut_model)
+for mod in rand_model.modules():
+    if hasattr(mod, "reset_parameters") and mod is not rand_model: mod.reset_parameters()
+cam_t, cam_r = grad_cam(shortcut_model, X_eval[:200]), grad_cam(rand_model, X_eval[:200])
+corr = np.mean([np.corrcoef(a.ravel(), b.ravel())[0, 1] for a, b in zip(cam_t, cam_r) if a.std() > 0 and b.std() > 0])
+sal_corr = np.mean([np.corrcoef(a.ravel(), b.ravel())[0, 1] for a, b in zip(saliency(shortcut_model, X_eval[:200]), saliency(rand_model, X_eval[:200]))])
+print(f"Ex 1: correlation between trained and random-weight maps — Grad-CAM {corr:.2f}, gradient saliency {sal_corr:.2f} "
+      f"(near 0 = the method depends on what the model learned; high = it mostly reflects the input or architecture)")
+
+# Exercise 2
+for P in [4, 8]:
+    torch.manual_seed(0); v = ViT(patch=P); t0 = time.time(); fit(v, XA, yA, steps=500)
+    print(f"Ex 2: ViT patch {P} ({(32 // P) ** 2} tokens): test {accuracy(v, XA_test, yA_test):.3f} | {time.time() - t0:.0f} s")
+
+# Exercise 3
+t0 = time.time(); res = transfer_experiment(100)
+print("Ex 3: 100 per class: " + " | ".join(f"{k} {v:.3f}" for k, v in res.items()) + f"  ({time.time() - t0:.0f} s)")
+
+%%md
+## Key takeaways
+- Very deep **plain** networks fail to *optimise* (the degradation problem); **residual connections** give gradients an identity path and made depth work — the same residual stream runs through every transformer.
+- **ResNets**: residual blocks + BatchNorm, stages that halve resolution and double channels, bottlenecks for depth.
+- **ViTs**: patches → linear tokens (= a strided conv) + [CLS] + position embeddings → transformer encoder. Weak inductive bias: data-hungry, scale well.
+- **Transfer learning** beats training from scratch when labels are scarce; prefer a **lower learning rate for the pretrained backbone**; a linear probe is a strong cheap baseline.
+- **Grad-CAM** and saliency expose **shortcut learning** that accuracy hides — but sanity-check the attribution method itself.
+
+**Interview track:** `Computer_Vision_Notes.md` Part 1 · next: notebook 46 (detection and segmentation).

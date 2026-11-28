@@ -1,0 +1,483 @@
+%%md
+# 53 · Classical Methods Round-Up — Association Rules, Survival Analysis, CRFs, Non-Linear Filtering, Evolutionary Algorithms and Fuzzy Logic
+
+Six families of methods that rarely headline papers but keep turning up in interviews and in production — in retail analytics, medicine and reliability engineering, information extraction, robotics and navigation, engineering design, and control systems. Each is built from scratch and checked against a standard library.
+
+| Section | Method | Where it's used |
+|---|---|---|
+| 1 | **Association rules**: Apriori, support, confidence, lift | market-basket analysis, recommendations, log mining |
+| 2 | **Survival analysis**: censoring, Kaplan–Meier, log-rank, Cox regression, C-index | clinical trials, churn, time-to-failure |
+| 3 | **Conditional random fields**: forward algorithm, Viterbi, training | named entities, part-of-speech tags, segmentation |
+| 4 | **Non-linear filtering**: extended Kalman filter, particle filter | tracking, navigation, robotics (SLAM) |
+| 5 | **Evolutionary algorithms**: genetic algorithms, evolution strategies | design optimisation, scheduling, neural architecture search |
+| 6 | **Fuzzy logic**: membership functions, Mamdani inference | appliance and industrial control, decision support |
+
+References used for checking: `mlxtend`, `statsmodels`, `python-crfsuite`, `scipy.optimize`, `scikit-fuzzy`. Prerequisites: notebooks 02 (probability), 05 (regression), 24 (HMMs), 43 (Kalman filter), 27 (search).
+
+%%code
+import itertools, math, time, warnings
+from collections import Counter, defaultdict
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy import optimize, stats
+plt.rcParams["figure.figsize"] = (6, 3.4); plt.rcParams["axes.grid"] = True; plt.rcParams["grid.alpha"] = 0.3
+warnings.filterwarnings("ignore", category=DeprecationWarning); rng = np.random.default_rng(0)
+
+%%md
+## 1. Association rules
+
+Given shopping baskets (or any sets of items), find rules **X → Y** ("customers who buy bread and butter also buy jam"). For itemsets $X, Y$:
+- **support** $s(X) = $ fraction of baskets containing $X$;
+- **confidence** $c(X \to Y) = s(X \cup Y) / s(X)$ — an estimate of $P(Y \mid X)$;
+- **lift** $= c(X\to Y)/s(Y)$ — how much more likely $Y$ is given $X$ than overall; lift ≈ 1 means independent. High confidence alone is misleading when $Y$ is popular anyway.
+
+**Apriori** (Agrawal & Srikant, 1994) finds all itemsets with support ≥ a threshold using the **downward-closure** property: every subset of a frequent itemset is frequent, so candidates of size $k+1$ are built only from frequent itemsets of size $k$, and pruned if any $k$-subset is infrequent.
+
+Synthetic baskets with three planted patterns and many popular "background" items:
+
+%%code
+ITEMS = [f"item{i:02d}" for i in range(40)]
+def make_baskets(n=5000, seed=0):
+    r = np.random.default_rng(seed); popular = r.random(40) * 0.15; popular[[0, 1]] = 0.6     # item00, item01 are bought by most people
+    baskets = []
+    for _ in range(n):
+        b = {ITEMS[i] for i in range(40) if r.random() < popular[i]}
+        if r.random() < 0.15: b |= {"item10", "item11", "item12"}                          # planted 3-item pattern
+        if "item20" in b and r.random() < 0.8: b.add("item21")                             # item20 → item21
+        if r.random() < 0.10: b |= {"item30", "item31"}
+        baskets.append(frozenset(b))
+    return baskets
+baskets = make_baskets()
+def apriori_py(baskets, min_support):
+    """🐍 Apriori: returns {itemset: support} for all frequent itemsets."""
+    n = len(baskets); counts = Counter(i for b in baskets for i in b)
+    level = {frozenset([i]): c / n for i, c in counts.items() if c / n >= min_support}; frequent = dict(level); k = 1
+    while level:
+        items = sorted({i for s in level for i in s}); prev = set(level)
+        candidates = {a | b for a in level for b in level if len(a | b) == k + 1}
+        candidates = {c for c in candidates if all(frozenset(sub) in prev for sub in itertools.combinations(c, k))}   # prune by downward closure
+        cnt = Counter()
+        for b in baskets:
+            for c in candidates:
+                if c <= b: cnt[c] += 1
+        level = {c: v / n for c, v in cnt.items() if v / n >= min_support}; frequent.update(level); k += 1
+    return frequent
+def rules_from(frequent, min_conf):
+    out = []
+    for itemset, sup in frequent.items():
+        if len(itemset) < 2: continue
+        for r_ in range(1, len(itemset)):
+            for X in map(frozenset, itertools.combinations(itemset, r_)):
+                Y = itemset - X; conf = sup / frequent[X]
+                if conf >= min_conf: out.append((tuple(sorted(X)), tuple(sorted(Y)), sup, conf, conf / frequent[Y]))
+    return sorted(out, key=lambda r_: -r_[4])
+t0 = time.time(); freq = apriori_py(baskets, 0.05); rules = rules_from(freq, 0.5); t_ours = time.time() - t0
+from mlxtend.frequent_patterns import apriori as mx_apriori, fpgrowth, association_rules
+onehot = pd.DataFrame([[i in b for i in ITEMS] for b in baskets], columns=ITEMS)
+t0 = time.time(); mx = mx_apriori(onehot, min_support=0.05, use_colnames=True); t_mx = time.time() - t0
+t0 = time.time(); fp = fpgrowth(onehot, min_support=0.05, use_colnames=True); t_fp = time.time() - t0
+same = {frozenset(s): round(v, 6) for s, v in zip(mx.itemsets, mx.support)} == {k: round(v, 6) for k, v in freq.items()}
+print(f"{len(freq)} frequent itemsets (support ≥ 5%) — ours {t_ours:.2f} s | mlxtend apriori {t_mx:.2f} s | FP-growth {t_fp:.2f} s | identical to mlxtend: {same}")
+POPULAR = {"item00", "item01"}
+best_per_itemset = {}
+for r_ in rules:                                                       # rules are sorted by lift: keep the first (best) rule of each itemset
+    if not (set(r_[0]) | set(r_[1])) & POPULAR: best_per_itemset.setdefault(frozenset(r_[0] + r_[1]), r_)
+print(f"{'top rules by lift (best rule per itemset; no very popular items)':>58} | support | confidence | lift")
+for X, Y, s_, c_, l_ in list(best_per_itemset.values())[:6]:
+    print(f"{' + '.join(X):>40} → {' + '.join(Y):<15} | {s_:7.3f} | {c_:10.2f} | {l_:4.2f}")
+into_popular = sorted([r_ for r_ in rules if set(r_[1]) <= POPULAR and not set(r_[0]) & POPULAR], key=lambda r_: -r_[3])[:3]
+for X, Y, s_, c_, l_ in into_popular: print(f"high confidence, no association: {' + '.join(X)} → {' + '.join(Y)}: confidence {c_:.2f}, lift {l_:.2f}")
+
+%%md
+Two planted patterns come out on top by **lift** (the item10–12 triple and its pairs, and item30 + item31). The third, item20 → item21, is strong (80% confidence) but **missing**: item20 is in under 1% of baskets, far below the 5% support threshold — support thresholds hide rare-but-strong rules, so choose them for the patterns you care about. Rules into the very popular items have respectable confidence (most baskets contain them anyway) but lift ≈ 1 — no association. Apriori's repeated scans make it slow on dense data; **FP-growth** compresses the baskets into a prefix tree and mines it without candidate generation. Also watch for spurious rules when testing thousands of itemsets (multiple comparisons), and remember rules show co-occurrence, not that one purchase causes another.
+
+## 2. Survival analysis
+
+We often want **time until an event** — death, relapse, churn, machine failure — but some subjects haven't had the event when the study ends (or leave it): their time is **right-censored** (we know only that it exceeds the observation time). Dropping censored subjects, or treating their censoring time as the event time, **biases** estimates downwards.
+
+- The **survival function** $S(t) = P(T > t)$; the **hazard** $h(t)$ = instantaneous event rate among those still at risk.
+- **Kaplan–Meier**: $\hat S(t) = \prod_{t_i \le t}\big(1 - \frac{d_i}{n_i}\big)$ — at each event time, the share of those **at risk** ($n_i$) who survive; censored subjects count as at risk until they leave.
+- **Log-rank test**: do two groups' survival curves differ? Compare observed vs expected events in one group at each event time.
+- **Cox proportional hazards**: $h(t\mid x) = h_0(t)\,e^{\beta^\top x}$ — covariates multiply the hazard; $e^{\beta}$ is a **hazard ratio**; fit by the partial likelihood without specifying $h_0$.
+- **Concordance index (C-index)**: the share of comparable pairs whose predicted risks are ordered like their event times (0.5 = random, 1 = perfect) — the survival analogue of AUC.
+
+A simulated trial: treatment halves the hazard; older age raises it; follow-up ends at 5 years and some patients drop out.
+
+%%code
+def simulate_trial(n=600, seed=0):
+    r = np.random.default_rng(seed); treat = r.integers(0, 2, n); age = r.normal(60, 10, n)
+    rate = 0.25 * np.exp(math.log(0.5) * treat + 0.03 * (age - 60))                          # true hazard ratios: treatment 0.5, per year of age e^0.03
+    T = r.exponential(1 / rate); C = np.minimum(r.uniform(1, 8, n), 5.0)                     # dropout or end of study at 5 years
+    return pd.DataFrame({"time": np.minimum(T, C), "event": (T <= C).astype(int), "treat": treat, "age": age, "true_time": T})
+df = simulate_trial()
+print(f"{len(df)} patients, {df.event.mean():.0%} with an observed event, {1 - df.event.mean():.0%} censored")
+def kaplan_meier(time_, event):
+    """🔢 Returns event times and the KM survival estimate just after each."""
+    order = np.argsort(time_); t, e = np.asarray(time_)[order], np.asarray(event)[order]; S, out_t, out_s = 1.0, [0.0], [1.0]
+    for ti in np.unique(t[e == 1]):
+        at_risk = np.sum(t >= ti); d = np.sum((t == ti) & (e == 1)); S *= 1 - d / at_risk; out_t.append(ti); out_s.append(S)
+    return np.array(out_t), np.array(out_s)
+from statsmodels.duration.survfunc import SurvfuncRight, survdiff
+from statsmodels.duration.hazard_regression import PHReg
+t_ours, s_ours = kaplan_meier(df.time, df.event); sm = SurvfuncRight(df.time, df.event)
+print("our Kaplan–Meier matches statsmodels:", np.allclose(s_ours[1:], sm.surv_prob))
+true_S = lambda t: np.mean(df.true_time.values[:, None] > t, axis=0)
+for t_check in [1, 2, 4]:
+    km = s_ours[np.searchsorted(t_ours, t_check, side="right") - 1]
+    naive_drop = np.mean(df.time[df.event == 1] > t_check); naive_event = np.mean(df.time > t_check)
+    print(f"S({t_check}) — Kaplan–Meier {km:.3f} | truth (uncensored times we normally never see) {true_S(np.array([t_check]))[0]:.3f} | "
+          f"drop censored {naive_drop:.3f} | treat censoring as event {naive_event:.3f}")
+for g in (0, 1):
+    tt, ss = kaplan_meier(df.time[df.treat == g], df.event[df.treat == g]); plt.step(tt, ss, where="post", label=["control", "treatment"][g])
+plt.xlabel("years"); plt.ylabel("survival probability"); plt.legend(); plt.title("Kaplan–Meier curves"); plt.show()
+
+%%code
+def logrank_py(time_, event, group):
+    """🔢 Two-group log-rank test: chi-square statistic and p-value."""
+    t, e, g = map(np.asarray, (time_, event, group)); O_minus_E, V = 0.0, 0.0
+    for ti in np.unique(t[e == 1]):
+        at = t >= ti; n = at.sum(); n1 = (at & (g == 1)).sum(); d = ((t == ti) & (e == 1)).sum(); d1 = ((t == ti) & (e == 1) & (g == 1)).sum()
+        O_minus_E += d1 - d * n1 / n
+        if n > 1: V += d * (n1 / n) * (1 - n1 / n) * (n - d) / (n - 1)
+    chi2 = O_minus_E ** 2 / V; return chi2, stats.chi2.sf(chi2, 1)
+chi2, p = logrank_py(df.time, df.event, df.treat); chi2_sm, p_sm = survdiff(df.time, df.event, df.treat)
+print(f"log-rank test — ours: χ² = {chi2:.2f}, p = {p:.2e} | statsmodels: χ² = {chi2_sm:.2f}, p = {p_sm:.2e}")
+
+def cox_py(X, time_, event, iters=20):
+    """🔢 Cox proportional hazards by Newton's method on the partial log-likelihood (Breslow handling of ties)."""
+    X, t, e = np.asarray(X, float), np.asarray(time_), np.asarray(event); beta = np.zeros(X.shape[1])
+    order = np.argsort(-t); X, t, e = X[order], t[order], e[order]                           # descending time: risk sets are prefixes
+    for _ in range(iters):
+        w = np.exp(X @ beta); cw = np.cumsum(w); cwx = np.cumsum(w[:, None] * X, 0); cwxx = np.cumsum(w[:, None, None] * X[:, :, None] * X[:, None, :], 0)
+        mean = cwx / cw[:, None]; grad = (e[:, None] * (X - mean)).sum(0)
+        H = -(e[:, None, None] * (cwxx / cw[:, None, None] - mean[:, :, None] * mean[:, None, :])).sum(0)
+        beta = beta - np.linalg.solve(H, grad)
+    se = np.sqrt(np.diag(np.linalg.inv(-H))); return beta, se
+Xc = np.c_[df.treat, df.age - 60]
+beta, se = cox_py(Xc, df.time, df.event)
+ph = PHReg(df.time, Xc, status=df.event, ties="breslow").fit()
+for name, b, s_, b_sm, true_hr in zip(["treatment", "age (per year)"], beta, se, ph.params, [0.5, math.exp(0.03)]):
+    print(f"{name:>15}: hazard ratio ours {math.exp(b):.3f} [95% CI {math.exp(b - 1.96 * s_):.3f}–{math.exp(b + 1.96 * s_):.3f}] | statsmodels {math.exp(b_sm):.3f} | true {true_hr:.3f}")
+def c_index(time_, event, risk):
+    t, e, r_ = map(np.asarray, (time_, event, risk)); conc = tot = 0.0
+    for i in np.flatnonzero(e == 1):
+        later = t > t[i]; tot += later.sum(); conc += (r_[i] > r_[later]).sum() + 0.5 * (r_[i] == r_[later]).sum()
+    return conc / tot
+print(f"C-index of the Cox model's risk score: {c_index(df.time, df.event, Xc @ beta):.3f} | treatment alone {c_index(df.time, df.event, Xc[:, 0] * beta[0]):.3f}")
+
+%%md
+Kaplan–Meier recovers the true survival curve although more than half the patients are censored; both naive fixes are biased downwards. Dropping censored patients is badly wrong from the start (it keeps only those who had the event — early, by construction); treating censoring as the event agrees at first (nobody has dropped out yet at year 1) and then increasingly invents deaths. The log-rank test and the Cox model detect the treatment effect, and Cox estimates the hazard ratios close to the truth with confidence intervals. Check the **proportional-hazards** assumption (Schoenfeld residuals; or plot log(−log S)); alternatives are accelerated failure time models and random survival forests.
+
+## 3. Conditional random fields
+
+Many labelling tasks produce a **sequence** of labels with strong dependencies between neighbours: in named-entity tagging with **BIO** tags (B-PER = begins a person name, I-PER = inside one, O = outside), an `I-PER` can only follow `B-PER` or `I-PER`. Classifying each token independently ignores that. A **linear-chain CRF** (Lafferty et al., 2001) scores a whole tag sequence:
+$$ P(y \mid x) = \frac{1}{Z(x)}\exp\Big(\sum_t \underbrace{\psi(y_t, x, t)}_{\text{emission}} + \underbrace{A_{y_{t-1}, y_t}}_{\text{transition}}\Big), $$
+where $Z(x)$ sums over all tag sequences — computed by the **forward algorithm** in $O(TK^2)$, like an HMM but **discriminative** (it models $P(y\mid x)$, so it can use rich overlapping features of the whole input). Decoding = **Viterbi**. Training maximises the log-likelihood (here by autograd). BiLSTM-CRF and transformer+CRF models used the same layer on top of neural emissions.
+
+The task: synthetic sentences where capitalised words after "Mr"/"Ms" are people and capitalised words after "in" are places; some words are ambiguous on their own.
+
+%%code
+import torch
+TAGS = ["O", "B-PER", "I-PER", "B-LOC", "I-LOC"]; T2I = {t: i for i, t in enumerate(TAGS)}
+FIRST = ["Ana", "Ben", "Chen", "Dara", "Jordan", "Paris", "Victoria", "Sydney"]; LAST = ["Silva", "Okafor", "Kim", "Lee", "Austin"]
+PLACES = [["Paris"], ["New", "York"], ["Sydney"], ["Victoria"], ["Austin"], ["Hong", "Kong"]]
+def make_sentence(r):
+    words, tags = [], []
+    for _ in range(r.integers(1, 4)):
+        filler = r.choice(["we", "met", "the", "team", "yesterday", "and", "then", "saw"], r.integers(1, 4)).tolist(); words += filler; tags += ["O"] * len(filler)
+        if r.random() < 0.5:
+            words += [str(r.choice(["Mr", "Ms"])), str(r.choice(FIRST))]; tags += ["O", "B-PER"]
+            if r.random() < 0.6: words.append(str(r.choice(LAST))); tags.append("I-PER")
+        else:
+            p = PLACES[r.integers(len(PLACES))]; words += ["in"] + p; tags += ["O", "B-LOC"] + ["I-LOC"] * (len(p) - 1)
+    return words, tags
+FEATURE_SET = "context"
+def feats(words, t, kind=None):
+    """'context': the word plus its neighbours' words; 'word': the current word only."""
+    kind = kind or FEATURE_SET; w = words[t]; f = {"bias": 1, "w=" + w.lower(): 1, "cap": int(w[0].isupper())}
+    if kind == "word": return f
+    if t > 0: f["prev=" + words[t - 1].lower()] = 1; f["prev_cap"] = int(words[t - 1][0].isupper())
+    else: f["BOS"] = 1
+    if t > 1: f["prev2=" + words[t - 2].lower()] = 1
+    return f
+r_ = np.random.default_rng(0); train_s = [make_sentence(r_) for _ in range(800)]; test_s = [make_sentence(r_) for _ in range(300)]
+vocab = {f for ws, _ in train_s for t in range(len(ws)) for kind in ("context", "word") for f in feats(ws, t, kind)}; F2I = {f: i for i, f in enumerate(sorted(vocab))}
+def featurise(ws):
+    M = np.zeros((len(ws), len(F2I)), np.float32)
+    for t in range(len(ws)):
+        for f, v in feats(ws, t).items():
+            if f in F2I: M[t, F2I[f]] = v
+    return torch.tensor(M)
+def build_features(kind):
+    global FEATURE_SET, Xtr, Xte
+    FEATURE_SET = kind; Xtr = [featurise(ws) for ws, _ in train_s]; Xte = [featurise(ws) for ws, _ in test_s]
+Ytr = [torch.tensor([T2I[t] for t in ts]) for _, ts in train_s]; Yte = [[T2I[t] for t in ts] for _, ts in test_s]
+build_features("context")
+print(f"{len(train_s)} training sentences, {len(F2I)} features; example: {list(zip(*train_s[0]))[:8]}")
+
+%%code
+class LinearChainCRF(torch.nn.Module):
+    def __init__(self, n_feats, K, transitions=True):
+        super().__init__(); self.W = torch.nn.Linear(n_feats, K); self.A = torch.nn.Parameter(torch.zeros(K, K)); self.use_A = transitions
+    def trans(self): return self.A if self.use_A else torch.zeros_like(self.A)
+    def log_partition(self, E):
+        """Forward algorithm in log space: log Σ_y exp(score(y))."""
+        alpha = E[0]
+        for t in range(1, len(E)): alpha = torch.logsumexp(alpha[:, None] + self.trans() + E[t][None, :], dim=0)
+        return torch.logsumexp(alpha, 0)
+    def score(self, E, y):
+        s = E[torch.arange(len(y)), y].sum()
+        return s + (self.A[y[:-1], y[1:]].sum() if self.use_A else 0)
+    def nll(self, x, y): E = self.W(x); return self.log_partition(E) - self.score(E, y)
+    @torch.no_grad()
+    def viterbi(self, x):
+        E = self.W(x); delta = E[0]; back = []
+        for t in range(1, len(E)):
+            cand = delta[:, None] + self.trans(); back.append(cand.argmax(0)); delta = cand.max(0).values + E[t]
+        path = [int(delta.argmax())]
+        for b in reversed(back): path.append(int(b[path[-1]]))
+        return path[::-1]
+# brute-force check of the forward algorithm on a short sentence
+crf = LinearChainCRF(len(F2I), 5); x_short = Xtr[0][:4]; E_ = crf.W(x_short)
+brute = torch.logsumexp(torch.stack([crf.score(E_, torch.tensor(y)) for y in itertools.product(range(5), repeat=4)]), 0)
+print(f"forward algorithm = brute-force sum over all {5 ** 4} tag sequences: {torch.allclose(crf.log_partition(E_), brute)}")
+def train_crf(transitions, epochs=15, seed=0):
+    torch.manual_seed(seed); m = LinearChainCRF(len(F2I), 5, transitions); opt = torch.optim.Adam(m.parameters(), 0.05)
+    for _ in range(epochs):
+        for i in np.random.default_rng(seed).permutation(len(Xtr)):
+            loss = m.nll(Xtr[i], Ytr[i]) + 1e-4 * (m.W.weight ** 2).sum(); opt.zero_grad(); loss.backward(); opt.step()
+    return m
+def spans(tags):
+    out, cur = set(), None
+    for i, t in enumerate(tags + ["O"]):
+        if t.startswith("B-") or t == "O" or (t.startswith("I-") and (cur is None or cur[0] != t[2:])):
+            if cur: out.add((cur[0], cur[1], i)); cur = None
+            if t.startswith("B-") or t.startswith("I-"): cur = (t[2:], i)
+    return out
+def evaluate_tagger(predict):
+    """predict(i) → predicted tag indices for test sentence i."""
+    tp = fp = fn = invalid = 0; tok_ok = tok = 0
+    for i, y in enumerate(Yte):
+        p = predict(i); pt, yt = [TAGS[k] for k in p], [TAGS[k] for k in y]
+        tok_ok += sum(a == b for a, b in zip(p, y)); tok += len(y)
+        invalid += sum(1 for a, b in zip(["O"] + pt, pt) if b.startswith("I-") and a[2:] != b[2:])
+        ps, ys = spans(pt), spans(yt); tp += len(ps & ys); fp += len(ps - ys); fn += len(ys - ps)
+    prec, rec = tp / max(tp + fp, 1), tp / max(tp + fn, 1)
+    return tok_ok / tok, 2 * prec * rec / max(prec + rec, 1e-9), invalid
+t0 = time.time()
+for kind, label in [("context", "features: word + neighbouring words"), ("word", "features: current word only")]:
+    build_features(kind); indep = train_crf(False); crf_m = train_crf(True); print(label)
+    for name, m in [("independent per-token classifier (no transitions)", indep), ("linear-chain CRF", crf_m)]:
+        a, f1, inv = evaluate_tagger(lambda i, m=m: m.viterbi(Xte[i]))
+        print(f"   {name:>48}: token accuracy {a:.3f} | entity F1 {f1:.3f} | invalid transitions (I- without B-) {inv}")
+print(f"({time.time() - t0:.0f} s)")
+A = crf_m.A.detach().numpy()
+print("learned transition score O → I-PER:", round(float(A[T2I['O'], T2I['I-PER']]), 2), "| B-PER → I-PER:", round(float(A[T2I['B-PER'], T2I['I-PER']]), 2))
+
+import pycrfsuite
+FEATURE_SET = "word"                                                                        # same (current-word) features as the last CRF above
+trainer = pycrfsuite.Trainer(verbose=False)
+for ws, ts in train_s: trainer.append([{k: float(v) for k, v in feats(ws, t).items()} for t in range(len(ws))], ts)
+trainer.set_params({"c1": 0.0, "c2": 0.1, "max_iterations": 100}); trainer.train("/tmp/crf_nb53.model")
+tagger = pycrfsuite.Tagger(); tagger.open("/tmp/crf_nb53.model")
+def crfsuite_predict(i):
+    ws = test_s[i][0]; return [T2I[t] for t in tagger.tag([{k: float(v) for k, v in feats(ws, t).items()} for t in range(len(ws))])]
+a, f1, inv = evaluate_tagger(crfsuite_predict)
+print(f"   {'python-crfsuite (L-BFGS, current-word features)':>48}: token accuracy {a:.3f} | entity F1 {f1:.3f} | invalid transitions {inv}")
+
+%%md
+Two lessons. With **rich context features** (the neighbouring words), even an independent classifier tags this data perfectly — good features can make sequence modelling unnecessary. With **only the current word**, ambiguous words ("Austin" is a surname after a first name but a city after "in"; "Paris", "Victoria", "Jordan" can be people or places) can't be resolved token by token, and the independent tagger also produces invalid sequences. The CRF's **transition matrix** supplies what's missing: it learns grammar-like constraints — a large negative score for O → I-PER, a positive one for B-PER → I-PER — so it never emits an `I-` tag without its `B-`, and the previous *tag* disambiguates the next word. Entity-level F1 (whole entities right, the metric that matters) shows the gain. CRFsuite on the same features agrees.
+
+## 4. Non-linear filtering: extended Kalman and particle filters
+
+The Kalman filter (notebook 43) is optimal for **linear** dynamics with **Gaussian** noise. Real systems are often neither: a radar measures range and bearing (non-linear in position), a robot's motion depends on its heading. Two standard extensions:
+- **Extended Kalman filter (EKF)**: linearise the dynamics and measurement functions around the current estimate (Jacobians) and apply the Kalman equations. Cheap; fails when the non-linearity is strong relative to the uncertainty.
+- **Particle filter** (sequential Monte Carlo): represent the posterior by many weighted samples; **predict** each through the true non-linear dynamics, **weight** by the measurement likelihood, **resample**. Handles any non-linearity and multi-modal posteriors, at the cost of many samples.
+
+The benchmark: the classic univariate non-stationary growth model (Kitagawa, 1996), whose measurement $y = x^2/20 + v$ can't tell $x$ from $-x$ — a bimodal posterior that a Gaussian can't represent.
+
+%%code
+def simulate_ungm(T=100, seed=0, q=10.0, r=1.0):
+    rg = np.random.default_rng(seed); x = np.zeros(T); y = np.zeros(T); xp = 0.1
+    for t in range(T):
+        xp = 0.5 * xp + 25 * xp / (1 + xp ** 2) + 8 * math.cos(1.2 * (t + 1)) + rg.normal(0, math.sqrt(q)); x[t] = xp; y[t] = xp ** 2 / 20 + rg.normal(0, math.sqrt(r))
+    return x, y
+f_dyn = lambda x, t: 0.5 * x + 25 * x / (1 + x ** 2) + 8 * math.cos(1.2 * (t + 1))
+def ekf(y, q=10.0, r=1.0):
+    m, P = 0.1, 1.0; out = []
+    for t, yt in enumerate(y):
+        F_ = 0.5 + 25 * (1 - m ** 2) / (1 + m ** 2) ** 2; m = f_dyn(m, t); P = F_ * P * F_ + q          # predict with the Jacobian
+        H = m / 10; S = H * P * H + r; K = P * H / S; m = m + K * (yt - m ** 2 / 20); P = (1 - K * H) * P   # update linearised at the prediction
+        out.append(m)
+    return np.array(out)
+def particle_filter(y, n=2000, q=10.0, r=1.0, seed=0):
+    rg = np.random.default_rng(seed); p = rg.normal(0.1, 1, n); out = []
+    for t, yt in enumerate(y):
+        p = f_dyn(p, t) + rg.normal(0, math.sqrt(q), n)                                   # propagate each particle through the true dynamics
+        logw = -0.5 * (yt - p ** 2 / 20) ** 2 / r; w = np.exp(logw - logw.max()); w /= w.sum()
+        out.append(np.sum(w * p))
+        p = p[rg.choice(n, n, p=w)]                                                       # multinomial resampling
+    return np.array(out)
+rmse = {"EKF": [], "particle filter (2,000 particles)": [], "particle filter (100 particles)": []}
+for seed in range(10):
+    x, y = simulate_ungm(seed=seed)
+    rmse["EKF"].append(np.sqrt(np.mean((ekf(y) - x) ** 2)))
+    rmse["particle filter (2,000 particles)"].append(np.sqrt(np.mean((particle_filter(y, seed=seed) - x) ** 2)))
+    rmse["particle filter (100 particles)"].append(np.sqrt(np.mean((particle_filter(y, n=100, seed=seed) - x) ** 2)))
+for k, v in rmse.items(): print(f"{k:>34}: RMSE {np.mean(v):5.2f} (± {np.std(v):.2f} over 10 sequences)")
+x, y = simulate_ungm(seed=0)
+plt.plot(x, "k", lw=1, label="true state"); plt.plot(ekf(y), lw=0.8, label="EKF"); plt.plot(particle_filter(y), lw=0.8, label="particle filter")
+plt.legend(fontsize=7); plt.xlabel("t"); plt.title("Growth model: the sign of x is ambiguous from y"); plt.show()
+
+%%md
+The EKF's single Gaussian, linearised around one guess, frequently locks onto the wrong sign and diverges; the particle filter keeps both hypotheses alive until the dynamics disambiguate them. On this one-dimensional problem even 100 particles are enough (exercise 3 shows more barely helps); in higher dimensions the number needed grows quickly, and with too few the filter suffers **degeneracy** — after resampling, few distinct particles survive. In between sit the **unscented Kalman filter** (deterministic sigma points instead of Jacobians) and Rao–Blackwellised particle filters (FastSLAM).
+
+## 5. Evolutionary algorithms
+
+**Evolutionary algorithms** optimise by mimicking natural selection on a **population** of candidate solutions: evaluate fitness, **select** the better ones, create offspring by **crossover** (recombining parents) and **mutation** (random changes), repeat. They need no gradients, handle discrete, combinatorial and noisy objectives, and are trivially parallel — but are sample-hungry.
+- **Genetic algorithms** (Holland): bit-string or permutation encodings; tournament selection, crossover, mutation.
+- **Evolution strategies** (Rechenberg, Schwefel): real-valued vectors, Gaussian mutations with adapted step sizes; **CMA-ES** adapts a full covariance; OpenAI-style ES scales to neural-network policies.
+- **Differential evolution**: new candidates from scaled differences of population members.
+
+### A genetic algorithm for the 0/1 knapsack problem
+
+%%code
+def knapsack_instance(n=60, seed=0):
+    r = np.random.default_rng(seed); w = r.integers(5, 40, n); v = w + r.integers(-4, 15, n); return w, v, int(0.4 * w.sum())
+W_, V_, CAP = knapsack_instance()
+def knapsack_dp(w, v, cap):
+    best = np.zeros(cap + 1, int)
+    for wi, vi in zip(w, v): best[wi:] = np.maximum(best[wi:], best[:-wi] + vi) if wi <= cap else best[wi:]
+    return best[cap]
+def ga_knapsack(pop=100, gens=200, p_mut=None, seed=0):
+    rg = np.random.default_rng(seed); n = len(W_); p_mut = p_mut or 1 / n; P = rg.random((pop, n)) < 0.3; history = []
+    def fitness(P): val, wt = P @ V_, P @ W_; return np.where(wt <= CAP, val, val - 10 * (wt - CAP))     # penalise overweight solutions
+    for g in range(gens):
+        f = fitness(P); history.append(f.max())
+        a, b = rg.integers(0, pop, (2, pop)); parents = np.where((f[a] >= f[b])[:, None], P[a], P[b])        # tournament selection
+        mates = parents[rg.permutation(pop)]; cut = rg.random((pop, n)) < 0.5; child = np.where(cut, parents, mates)   # uniform crossover
+        child ^= rg.random((pop, n)) < p_mut                                                  # bit-flip mutation
+        child[0] = P[np.argmax(f)]; P = child                                                 # elitism: keep the best
+    f = fitness(P); best = P[np.argmax(f)]; return int(best @ V_) if best @ W_ <= CAP else 0, history
+opt_val = knapsack_dp(W_, V_, CAP)
+for gens in [20, 100, 300]:
+    vals = [ga_knapsack(gens=gens, seed=s)[0] for s in range(5)]
+    print(f"GA, {gens:>3} generations × 100: best value {np.mean(vals):.0f} on average ({np.mean(vals) / opt_val:.1%} of the optimum {opt_val}, found by dynamic programming)")
+greedy_order = np.argsort(-V_ / W_); tot_w = 0; greedy_val = 0
+for i in greedy_order:
+    if tot_w + W_[i] <= CAP: tot_w += W_[i]; greedy_val += V_[i]
+print(f"greedy by value/weight ratio: {greedy_val} ({greedy_val / opt_val:.1%} of the optimum)")
+
+%%md
+Notice the last line: on this instance the classic **greedy heuristic** (take items by value-per-weight) already finds the optimum, and dynamic programming proves it. When a good problem-specific algorithm exists, use it; genetic algorithms earn their place when constraints are messy (conflicts between items, several capacity limits, non-linear values) and no such algorithm is available.
+
+### Evolution strategies on a multimodal function
+The **Rastrigin** function $f(x) = 10d + \sum_i (x_i^2 - 10\cos 2\pi x_i)$ has a global minimum 0 at the origin and a lattice of local minima. Gradient descent from a random start stops at the nearest one; population methods explore.
+
+%%code
+rastrigin = lambda x: 10 * x.shape[-1] + (x ** 2 - 10 * np.cos(2 * np.pi * x)).sum(-1)
+def evolution_strategy(f, d=10, mu=20, lam=100, gens=300, sigma0=2.0, seed=0):
+    """(μ, λ)-ES with recombination and a simple step-size schedule (no covariance adaptation)."""
+    rg = np.random.default_rng(seed); mean = rg.uniform(-5, 5, d); sigma = sigma0
+    for g in range(gens):
+        kids = mean + sigma * rg.normal(size=(lam, d)); fk = f(kids); elite = kids[np.argsort(fk)[:mu]]
+        mean = elite.mean(0); sigma *= 0.985                                                  # shrink the search radius over time
+    return f(mean)
+def gradient_descent(f, d=10, seed=0, steps=2000, lr=0.002):
+    rg = np.random.default_rng(seed); x = rg.uniform(-5, 5, d)
+    for _ in range(steps): x -= lr * (2 * x + 20 * np.pi * np.sin(2 * np.pi * x))
+    return f(x)
+res = {"gradient descent (random start)": [gradient_descent(rastrigin, seed=s) for s in range(10)],
+       "(μ, λ) evolution strategy": [evolution_strategy(rastrigin, seed=s) for s in range(10)],
+       "scipy differential evolution": [optimize.differential_evolution(rastrigin, [(-5.12, 5.12)] * 10, seed=s, maxiter=300, tol=1e-8).fun for s in range(3)]}
+for k, v in res.items(): print(f"{k:>32}: final value {np.mean(v):7.3f} (median {np.median(v):.3f}; global minimum 0) — {len(v)} runs")
+
+%%md
+Gradient descent ends in a local minimum near its start (values near 90); the population methods reach far lower minima (a few units, i.e. only a few dimensions off the origin) — though within this budget not the exact global minimum. The cost is evaluations — tens of thousands here — which is fine for cheap objectives and impractical for expensive ones (use Bayesian optimisation, notebook 49, instead). Evolutionary methods remain strong for combinatorial design, for non-differentiable or noisy objectives, and as massively parallel black-box optimisers (ES for reinforcement learning, evolutionary neural architecture search).
+
+## 6. Fuzzy logic
+
+Classical sets are crisp: 24 °C is either "hot" or not. **Fuzzy sets** (Zadeh, 1965) give each element a **degree of membership** in [0, 1]: 24 °C might be 0.3 "hot" and 0.6 "warm". Fuzzy logic combines degrees with **t-norms** (AND = min) and **t-conorms** (OR = max). A **Mamdani fuzzy controller** encodes expert rules in words:
+1. **fuzzify** the inputs (membership degrees in each linguistic term);
+2. **evaluate rules** ("IF service is good OR food is great THEN tip is high": firing strength = max of the two degrees);
+3. **implicate** (clip each rule's output set at its firing strength) and **aggregate** (max over rules);
+4. **defuzzify** to a number (the **centroid** of the aggregated set).
+
+It's interpretable, needs no training data, and degrades gracefully — which is why it's in washing machines, cameras' autofocus, subway braking and industrial process control. The classic example: how much to tip, given service and food quality (0–10).
+
+%%code
+def trimf(x, a, b, c):
+    """🔢 Triangular membership function with feet a, c and peak b (a = b or b = c allowed)."""
+    x = np.asarray(x, float); left = np.where(b > a, (x - a) / max(b - a, 1e-12), (x >= a).astype(float)); right = np.where(c > b, (c - x) / max(c - b, 1e-12), (x <= c).astype(float))
+    return np.clip(np.minimum(left, right), 0, 1)
+universe_q, universe_tip = np.arange(0, 11, 1.0), np.arange(0, 26, 1.0)
+terms_q = {"poor": (0, 0, 5), "average": (0, 5, 10), "good": (5, 10, 10)}; terms_tip = {"low": (0, 0, 13), "medium": (0, 13, 25), "high": (13, 25, 25)}
+RULES = [(("service", "poor"), "OR", ("food", "poor"), "low"), (("service", "average"), None, None, "medium"), (("service", "good"), "OR", ("food", "good"), "high")]
+def mamdani_tip(service, food):
+    mu = {"service": {t: float(trimf(service, *p)) for t, p in terms_q.items()}, "food": {t: float(trimf(food, *p)) for t, p in terms_q.items()}}
+    agg = np.zeros_like(universe_tip)
+    for (v1, t1), op, second, out in RULES:
+        strength = mu[v1][t1] if op is None else max(mu[v1][t1], mu[second[0]][second[1]])  # OR = max
+        agg = np.maximum(agg, np.minimum(strength, trimf(universe_tip, *terms_tip[out])))   # clip (implication) and aggregate (max)
+    return float((agg * universe_tip).sum() / agg.sum())                                    # centroid defuzzification
+import skfuzzy as fuzz
+from skfuzzy import control as ctrl
+quality = ctrl.Antecedent(universe_q, "service"); food = ctrl.Antecedent(universe_q, "food"); tip = ctrl.Consequent(universe_tip, "tip")
+for var in (quality, food):
+    for t, p in terms_q.items(): var[t] = fuzz.trimf(var.universe, list(p))
+for t, p in terms_tip.items(): tip[t] = fuzz.trimf(tip.universe, list(p))
+system = ctrl.ControlSystemSimulation(ctrl.ControlSystem([ctrl.Rule(quality["poor"] | food["poor"], tip["low"]), ctrl.Rule(quality["average"], tip["medium"]),
+                                                          ctrl.Rule(quality["good"] | food["good"], tip["high"])]))
+for s_, f_ in [(1, 2), (5, 5), (6.5, 9.8), (9.5, 4), (10, 10)]:
+    system.input["service"] = s_; system.input["food"] = f_
+    with warnings.catch_warnings(): warnings.simplefilter("ignore"); system.compute()
+    print(f"service {s_:>4}, food {f_:>4}: tip ours {mamdani_tip(s_, f_):5.2f}% | scikit-fuzzy {system.output['tip']:5.2f}%")
+S_, F_ = np.meshgrid(np.linspace(0, 10, 21), np.linspace(0, 10, 21)); Z = np.vectorize(mamdani_tip)(S_, F_)
+plt.contourf(S_, F_, Z, 15); plt.colorbar(label="tip %"); plt.xlabel("service"); plt.ylabel("food"); plt.title("A smooth control surface from three verbal rules"); plt.show()
+
+%%md
+Three sentences of expert knowledge produce a smooth, monotone decision surface; our implementation agrees with scikit-fuzzy to within a few tenths of a percentage point (the remaining differences come from implementation details of the defuzzification). Fuzzy membership is **not probability** — it measures vagueness ("how hot"), not uncertainty about a crisp fact. Extensions: **Sugeno** systems (rule outputs are functions, faster to compute), and **ANFIS**, which learns fuzzy rules' parameters from data like a neural network.
+
+## Pitfalls
+- **Association rules**: ranking by confidence (popular items dominate); support thresholds too low (combinatorial explosion) or too high (miss niche patterns); reading co-occurrence as causation.
+- **Survival**: dropping censored subjects or treating censoring as the event; ignoring the proportional-hazards assumption; informative censoring (dropout related to outcome).
+- **CRFs**: evaluating per token when entity-level F1 matters; feature leakage from labels; forgetting that the transition matrix is what enforces constraints.
+- **Filtering**: EKF on strongly non-linear or multi-modal problems; too few particles; no resampling (weights collapse).
+- **Evolutionary algorithms**: using them when gradients are available and the problem is smooth; too little diversity (premature convergence); comparing with too few runs.
+- **Fuzzy logic**: confusing membership with probability; rule bases that grow combinatorially with inputs.
+
+## Exercises
+
+**1.** In the survival example, what happens to the treatment hazard ratio if you fit Cox regression after **dropping** all censored patients?
+
+**2.** Remove the transition matrix's effect at decoding time only (Viterbi with $A = 0$ but the CRF-trained emissions). How many invalid transitions appear?
+
+**3.** Run the particle filter with 500 and 10,000 particles. How does RMSE change, and at what cost?
+
+%%code
+# Exercise 1
+ev = df[df.event == 1]; b_drop, _ = cox_py(np.c_[ev.treat, ev.age - 60], ev.time, ev.event)
+print(f"Ex 1: treatment hazard ratio — all patients (censoring handled) {math.exp(beta[0]):.3f} | censored dropped {math.exp(b_drop[0]):.3f} | true 0.500")
+
+# Exercise 2
+A_saved = crf_m.A.data.clone(); crf_m.A.data.zero_(); a, f1, inv = evaluate_tagger(lambda i: crf_m.viterbi(Xte[i])); crf_m.A.data.copy_(A_saved)
+print(f"Ex 2: CRF emissions without transitions at decoding: entity F1 {f1:.3f}, invalid transitions {inv}")
+
+# Exercise 3
+for n_p in [500, 10_000]:
+    t0 = time.time(); e_ = [np.sqrt(np.mean((particle_filter(simulate_ungm(seed=s)[1], n=n_p, seed=s) - simulate_ungm(seed=s)[0]) ** 2)) for s in range(10)]
+    print(f"Ex 3: {n_p:>6} particles: RMSE {np.mean(e_):.2f} | {(time.time() - t0) / 10 * 1e3:.0f} ms per 100-step sequence")
+
+%%md
+**What the exercises show.** (1) Dropping censored patients pulls the hazard ratio towards 1 (no effect): the discarded patients are the long survivors, and more of them were treated, so the treated patients who remain look much like the controls. (2) Decoding with the CRF's emissions alone produced no invalid tag pairs here, but entity F1 fell far below even the independent classifier's: the emissions were trained *together with* the transitions, so they leave disambiguation to $A$ — the two parts can't be separated after training. (3) More particles barely change the RMSE on this one-dimensional problem, while the cost grows linearly with their number.
+
+## Key takeaways
+- **Association rules**: support, confidence, **lift**; Apriori prunes with downward closure, FP-growth avoids candidate generation; rank by lift, beware popular items and multiple comparisons.
+- **Survival analysis**: handle **censoring** — Kaplan–Meier, log-rank, **Cox** hazard ratios, C-index; naive treatments of censoring are badly biased.
+- **CRFs**: discriminative sequence models; forward algorithm for $Z$, Viterbi for decoding; transitions enforce label structure and improve entity-level F1.
+- **Non-linear filtering**: EKF linearises (cheap, fragile); **particle filters** represent arbitrary posteriors with weighted samples (robust, costly).
+- **Evolutionary algorithms**: population search with selection, crossover, mutation — gradient-free and global, but evaluation-hungry.
+- **Fuzzy logic**: degrees of membership, rule-based Mamdani inference, centroid defuzzification — interpretable control from verbal rules.
+
+**Interview track:** `Advanced_Topics_Notes.md` Part 7 · this is the last notebook of the course; the labs (36–37) are the capstones.

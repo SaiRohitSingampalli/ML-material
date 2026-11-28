@@ -1,5 +1,71 @@
 # Changelog
 
+## 2026-11-27 — Part 12: efficient architectures, speech and classical methods (batch 4 of the coverage plan)
+
+### Added
+- **51 · Efficient and modern architectures**: the online softmax and FlashAttention-style tiled attention (= standard attention; vs `scaled_dot_product_attention`); Mixture of Experts with top-k routing and the Switch load-balancing loss, compared with dense networks at equal active and equal total compute; state-space models (recurrence = FFT convolution, state vs KV-cache memory, selective Δ as in Mamba); unstructured, structured and gradual pruning and a sparse-matmul timing; knowledge distillation on the same data vs an unlabelled transfer set; SVD low-rank layers; depthwise-separable convolutions.
+- **52 · Speech and audio**: source–filter vowel synthesis from Peterson–Barney formants; autocorrelation pitch (vs librosa's YIN) and octave errors; LPC by Levinson–Durbin (= a direct Toeplitz solve) and formant estimation; mel filterbank, log-mel and MFCCs (= librosa); vowel classification across pitch-only, tract-length-only and combined speaker shifts; noise augmentation and SpecAugment; a CNN + GRU CTC recogniser with phone error rate.
+- **53 · Classical methods round-up**: Apriori (= mlxtend) with support, confidence and lift; Kaplan–Meier, log-rank and Cox regression (= statsmodels) with the C-index; a linear-chain CRF (forward algorithm checked by brute force, Viterbi, autograd training; vs python-crfsuite) with context and word-only features; EKF vs particle filter on the univariate growth model; a genetic algorithm for knapsack (vs dynamic programming and greedy), evolution strategies vs differential evolution vs gradient descent on Rastrigin; a Mamdani fuzzy controller (vs scikit-fuzzy).
+- `Advanced_Topics_Notes.md` Parts 5–7, cheat-sheet rows and rapid-fire questions; COVERAGE section (CRFs now implemented; speech analysis covered); README entries; requirements (`librosa`, `mlxtend`, `python-crfsuite`, `scikit-fuzzy`).
+
+### Findings worth knowing (stated in the notebooks)
+- Distilling a 16-unit student on the same 150 labelled images made it *worse* (0.765 → 0.659); distilling on 1,257 unlabelled images helped both students. For the tiny student T = 1 beat T = 2 and 8.
+- Gradual pruning made no difference at 95% sparsity with an equal fine-tuning budget, but helped at 98%. A 95%-sparse matrix in PyTorch's sparse format multiplied far slower than the dense one.
+- Without load balancing, 3 of 8 experts received no inputs; the auxiliary loss spread the load evenly and slightly improved accuracy.
+- MFCCs transferred best across a pitch shift but *worst* across a vocal-tract-length shift: they remove pitch, not formant scaling.
+- SpecAugment cost clean accuracy on the small vowel CNN and made noise-augmented training worse; noise augmentation was the effective fix.
+- The first synthetic glottal source (Hann-shaped pulses) had too little high-frequency energy for LPC to find F2/F3; an impulse train through a one-pole low-pass fixed it. `librosa.lpc` uses Burg's method, so it is not a reference for the autocorrelation method.
+- With neighbouring-word features an independent tagger was already perfect; the CRF's advantage appeared only with current-word features (entity F1 0.710 → 0.911, 54 → 0 invalid tag pairs).
+- On this knapsack instance the greedy value/weight heuristic was already optimal; the GA reached 98.5% of the optimum after 300 generations.
+- A planted 80%-confidence rule on an item in < 1% of baskets was invisible at 5% minimum support.
+
+## 2026-11-27 — Part 11: deep RL, Bayesian ML and trustworthy ML (batch 3 of the coverage plan)
+
+### Added
+- **48 · Deep reinforcement learning**: CartPole physics from scratch (= gymnasium); Baird's counterexample (off-policy divergence vs on-policy convergence); DQN with replay and target networks, each ablated over 3 seeds; the maximisation bias in isolation and Double DQN; A2C vs PPO vs unclipped multi-epoch updates with per-batch KL; behaviour cloning vs DAgger; offline DQN vs a CQL penalty on logged data.
+- **49 · Bayesian machine learning**: conjugate Bayesian linear regression (= ridge); Gaussian processes from scratch (= scikit-learn), kernels, marginal likelihood, interval coverage and O(n³) cost; Metropolis–Hastings and HMC with ESS and R-hat (vs emcee); mean-field vs full-covariance VI and Laplace; deep ensembles and MC dropout; Bayesian optimisation with expected improvement vs random search and Optuna's TPE.
+- **50 · Trustworthy ML**: FGSM and PGD attacks, adversarial training, transfer attacks; loss-threshold membership inference; Laplace mechanism; DP-SGD from scratch with Google's RDP accountant at two dataset sizes; FedAvg on IID vs non-IID clients and FedProx; group fairness metrics, proxies, biased labels, post-processing and the impossibility result on synthetic lending data; catastrophic forgetting, replay and EWC; ECE and temperature scaling.
+- `Advanced_Topics_Notes.md` (cheat sheet, Parts 1–3, rapid-fire questions); COVERAGE section; README entries; requirements (`gymnasium`, `emcee`, `dp-accounting`).
+
+### Findings worth knowing (stated in the notebooks)
+- Removing DQN's target network made Q-values reach ~10⁹ and the policy worse than random on all three seeds.
+- No consistent overestimation was measured for DQN on CartPole; the maximisation bias is shown in a controlled demo instead.
+- A GP's 95% intervals covered only ~70% of new points: the noise was under-estimated from 24 points, and a zero-mean RBF kernel can't follow a linear trend.
+- MC dropout's uncertainty barely changed away from the data in our 1-D example; the ensemble's rose but stayed far below the GP's.
+- DP-SGD cost several accuracy points at ε ≈ 0.4 with 500 examples and under one point at ε ≈ 0.12 with 5,000.
+- EWC didn't prevent forgetting in the class-incremental setting; a 200-image replay buffer did.
+- Behaviour cloning recovered the expert from 70%-random data because the noise was unbiased.
+
+## 2026-11-27 — Part 10: computer vision (batch 2 of the coverage plan)
+
+### Added
+- **45 · Vision architectures and transfer learning**: gradient flow through deep plain vs residual stacks; a 22-layer plain CNN that doesn't train vs the same depth with skips (99.7%); a miniature ResNet with stages; a Vision Transformer from scratch (patch projection verified as a strided conv); CNN vs ViT at 600 and 6,000 images; transfer to new classes with 5/20/100 labels per class (scratch, linear probe, fine-tune, discriminative learning rates); vanilla gradients, SmoothGrad and Grad-CAM catching a planted watermark shortcut; an Adebayo-style sanity check.
+- **46 · Object detection and segmentation**: IoU and GIoU; greedy NMS (= OpenCV); AP, mAP@0.5 and COCO mAP from scratch (= pycocotools to 3 decimals); anchors and k-means anchors; a CenterNet-style detector (mAP@0.5 0.926); U-Net with and without skips; instance segmentation by centre-offset grouping vs connected components on touching objects (91.2% vs 62.5% recovered); mask AP.
+- **47 · OCR, pose, tracking, depth, 3-D and video**: a CRNN with CTC (our forward algorithm = `F.ctc_loss`); pose heatmaps vs regression (equal on seen positions; 0.999 vs 0.055 PCK on unseen positions); SORT-style tracking with MOTA and ID switches in slow and fast scenarios; stereo block matching vs OpenCV (coverage and accuracy reported separately); monocular depth; triangulation (= `cv2.triangulatePoints`) and the Z² error growth; PointNet's permutation invariance; per-frame vs 3-D CNN vs optical-flow video classification.
+- `Computer_Vision_Notes.md` (cheat sheet, Parts 1–3, rapid-fire questions); COVERAGE section (the "CV beyond classification" gap is closed); README entries; `pycocotools` requirement.
+
+### Findings worth knowing (stated in the notebooks)
+- Residual connections stop gradients vanishing but not growing — hence BatchNorm and near-zero initialisation of residual branches.
+- Fine-tuning a pretrained backbone at the new head's learning rate did worse than a frozen linear probe with 5 labels per class.
+- Removing duplicate suppression cost only 1.6 mAP points: AP is forgiving of low-scored duplicates, a fixed operating threshold is not.
+- The Kalman motion model only helped tracking when objects moved fast relative to the matching gate.
+- OpenCV's stereo matchers trade coverage for reliability; counting their "no estimate" pixels as errors would be unfair.
+
+## 2026-11-27 — Part 9: signal and image processing (batch 1 of the coverage plan)
+
+First of four batches closing the gaps found in a coverage audit (signal and image processing, computer vision beyond classification, deep RL, Bayesian and trustworthy ML, efficient architectures, speech, classical extras).
+
+### Added
+- **43 · Digital signal processing**: sampling, Nyquist and aliasing, quantisation (measured vs 6.02b + 1.76 dB), convolution and LTI systems, the convolution theorem, DFT and radix-2 FFT from scratch, frequency resolution, windowing and leakage, windowed-sinc FIR design (matches `firwin`), IIR filters and a from-scratch difference equation (matches `lfilter`), z-transform, poles, zeros and stability, zero-phase filtering, notch filters, STFT and spectrograms, matched filtering and autocorrelation, resampling, a Haar DWT (matches PyWavelets) and wavelet denoising, Wiener filtering and a constant-velocity Kalman filter.
+- **44 · Digital image processing**: colour spaces and chroma subsampling, histogram equalisation and CLAHE, 2-D filtering from scratch (matches `scipy.ndimage`), separable Gaussian, median and bilateral filters, Sobel and a from-scratch Canny scored against true boundaries, 2-D FFT and notch removal of periodic noise, Otsu (from scratch), morphology, connected-component labelling and marker watershed on the coins image, interpolation, rotation (matches skimage) and aliasing, Harris corners, HOG, SIFT matching with the ratio test and RANSAC, a Hough line transform (matches skimage), TV/non-local-means/wavelet denoising, Wiener and Richardson–Lucy deconvolution, the 8×8 DCT and a JPEG-style codec (matches Pillow's PSNR), Gaussian and Laplacian pyramids.
+- `Signal_and_Image_Processing_Notes.md` (cheat sheet, Parts 1–2, rapid-fire questions); COVERAGE section; README entries; requirements (`PyWavelets`, `scikit-image`, `opencv-python-headless`, `Pillow`).
+
+### Findings worth knowing (stated in the notebooks)
+- A global Otsu threshold on the coins image gives the right count (24) from a wrong segmentation — one region is several coins merged with background; marker watershed gives 24 coin-sized regions.
+- Repeated bilinear rotation blurs more than nearest neighbour by PSNR; bicubic is best.
+- db4 wavelet shrinkage rings at jumps; Haar keeps steps best.
+- Richardson–Lucy improves on the blurred input only with early stopping; Wiener deconvolution wins on this Gaussian-noise example.
+
 ## 2026-11-27 — Part 8: applied LLM engineering (the "50 most-asked GenAI concepts")
 
 Prompted by a request to cover all current GenAI/LLM interview topics — including context engineering, loop engineering and agent harnesses, graphs and ontologies — checked against a list of 50 commonly asked concepts.

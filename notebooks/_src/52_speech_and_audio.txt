@@ -1,0 +1,364 @@
+%%md
+# 52 · Speech and Audio — The Source–Filter Model, Pitch, Formants, Mel Spectrograms, MFCCs and Speech Recognition with CTC
+
+Speech is a signal (notebook 43) produced by a well-understood physical system: the vocal folds vibrate to make a buzzing **source**, and the throat, mouth and nose act as a **filter** whose resonances — **formants** — shape it into vowels and consonants. Almost every classical speech feature separates those two parts, and modern models (wav2vec 2.0, Whisper) still start from a mel spectrogram or learn something like it.
+
+| Section | Topic |
+|---|---|
+| 1 | Sound as numbers: sampling, loudness in dB, pitch |
+| 2 | The **source–filter model**: synthesising vowels; harmonics and formants |
+| 3 | **Pitch** estimation by autocorrelation (vs librosa's YIN) |
+| 4 | **Formants** by linear prediction (LPC), checked against a direct solve |
+| 5 | The **mel scale**, mel filterbanks, log-mel spectrograms and **MFCCs** (vs librosa) |
+| 6 | Vowel classification across speakers: what MFCCs do and don't remove |
+| 7 | Robustness: noise and **SpecAugment** |
+| 8 | **Speech recognition**: a CNN + GRU + **CTC** model on log-mel frames |
+| 9 | The landscape: ASR, TTS, speaker recognition, self-supervised audio |
+
+**Data.** No speech corpus can be downloaded here, so all audio is **synthesised** with a source–filter model: vowels from published average formant frequencies (Peterson & Barney, 1952), speakers who differ in pitch and vocal-tract length, background noise. It's cleaner than real speech, but every method below runs unchanged on real recordings. Prerequisites: notebooks 43 (DSP), 47 (CTC).
+
+%%code
+import math, time
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy import signal, fft as sfft
+import warnings
+warnings.filterwarnings("ignore", message="IProgress not found")          # tqdm notice printed when librosa is imported
+import librosa
+import torch
+from torch import nn
+import torch.nn.functional as F
+plt.rcParams["figure.figsize"] = (6, 3.4); plt.rcParams["axes.grid"] = True; plt.rcParams["grid.alpha"] = 0.3
+torch.set_num_threads(2); torch.manual_seed(0); rng = np.random.default_rng(0); SR = 16000
+
+%%md
+## 1. Sound as numbers
+
+Microphones measure air-pressure changes; speech is usually sampled at **16 kHz** (enough for frequencies up to 8 kHz, which carry nearly all intelligibility — notebook 43's Nyquist limit), music at 44.1 or 48 kHz. Loudness is measured in **decibels**, a log scale: $20\log_{10}(A/A_0)$ — +6 dB doubles the amplitude, +20 dB multiplies it by 10. **Pitch** is the perceived frequency of a periodic sound — the vocal folds' vibration rate, the **fundamental frequency** $f_0$: roughly 85–180 Hz for adult men, 165–255 Hz for women, higher for children.
+
+## 2. The source–filter model
+
+**Source**: a train of glottal pulses at $f_0$ (its spectrum: harmonics at $f_0, 2f_0, 3f_0, \dots$ with falling amplitude). **Filter**: a cascade of resonators at the formant frequencies $F_1, F_2, F_3$, which depend on tongue and lip position: /i/ ("beet") has a low $F_1$ and high $F_2$; /a/ ("father") a high $F_1$; /u/ ("boot") low $F_1$ and $F_2$. Speakers with longer vocal tracts (typically men) have all formants scaled down by ~15–20%.
+
+%%code
+FORMANTS = {"i": (270, 2290, 3010), "e": (530, 1840, 2480), "a": (730, 1090, 2440), "o": (570, 840, 2410), "u": (300, 870, 2240)}   # Peterson & Barney (adult male averages)
+VOWELS = list(FORMANTS)
+def glottal_source(f0, dur, sr=SR, jitter=0.01, r=None):
+    """Impulse train at f0 with slight period jitter, through a one-pole low-pass (spectral tilt ≈ −6 dB/octave above ~100 Hz)."""
+    r = r or np.random.default_rng(0); n = int(dur * sr); src = np.zeros(n); t = 0.0
+    while t < n: src[int(t)] = 1.0; t += sr / f0 * (1 + jitter * r.normal())
+    return signal.lfilter([1.0], [1, -0.95], src)
+def resonator(x, f, bw, sr=SR):
+    """Second-order IIR resonance at f Hz with bandwidth bw (one formant)."""
+    rr = math.exp(-math.pi * bw / sr); th = 2 * math.pi * f / sr
+    return signal.lfilter([1 - rr], [1, -2 * rr * math.cos(th), rr ** 2], x)
+def synth_vowel(v, f0=120, scale=1.0, dur=0.3, noise_db=None, r=None):
+    """A vowel from a speaker with pitch f0 and vocal-tract scaling `scale` (formants × scale)."""
+    r = r or np.random.default_rng(0); x = glottal_source(f0, dur, r=r)
+    for k, F_ in enumerate(FORMANTS[v]): x = resonator(x, F_ * scale, [60, 90, 120][k])
+    x = x * signal.windows.tukey(len(x), 0.2); x = x / (np.abs(x).max() + 1e-12) * 0.5
+    if noise_db is not None: x = x + r.normal(0, 1, len(x)) * np.sqrt(np.mean(x ** 2) / 10 ** (noise_db / 10))
+    return x.astype(np.float32)
+fig, ax = plt.subplots(1, 3, figsize=(11, 3))
+for a_, v in zip(ax, ["i", "a", "u"]):
+    x = synth_vowel(v); spec = 20 * np.log10(np.abs(np.fft.rfft(x * np.hanning(len(x)))) + 1e-9); f = np.fft.rfftfreq(len(x), 1 / SR)
+    a_.plot(f, spec - spec.max(), lw=0.6); a_.set_xlim(0, 4000); a_.set_ylim(-80, 5); a_.set_title(f"/{v}/  F1–F3 = {FORMANTS[v]}", fontsize=8); a_.set_xlabel("Hz")
+    for F_ in FORMANTS[v]: a_.axvline(F_, c="r", ls=":", lw=0.8)
+plt.tight_layout(); plt.show()
+
+%%md
+Each spectrum is a comb of **harmonics** (spaced at $f_0$ = 120 Hz — the source) under a smooth **envelope** with peaks at the formants (red lines — the filter). Pitch tells you who is speaking and how; the envelope tells you *what* is being said. Separating the two is the theme of the next three sections.
+
+## 3. Pitch estimation
+
+A periodic signal correlates with itself shifted by one period, so the **autocorrelation** $r(\tau) = \sum_n x[n]x[n+\tau]$ peaks at $\tau = 1/f_0$ (notebook 43). Practical trackers frame the signal (~30–40 ms), search lags in a plausible range (50–500 Hz), refine the peak by interpolation, and smooth over time. **YIN** (de Cheveigné & Kawahara, 2002) uses a normalised difference function that is more robust to octave errors; **pYIN** adds a probabilistic tracker.
+
+%%code
+def pitch_autocorr(x, sr=SR, fmin=60, fmax=400, frame=640, hop=160):
+    """🔢 Frame-wise f0 from the autocorrelation peak, with parabolic interpolation."""
+    lo, hi = int(sr / fmax), int(sr / fmin); out = []
+    for s in range(0, len(x) - frame, hop):
+        fr = x[s:s + frame] - x[s:s + frame].mean(); ac = np.correlate(fr, fr, "full")[frame - 1:]
+        k = lo + np.argmax(ac[lo:hi]); a, b, c = ac[k - 1], ac[k], ac[k + 1]
+        shift = 0.5 * (a - c) / (a - 2 * b + c) if (a - 2 * b + c) != 0 else 0
+        out.append(sr / (k + shift))
+    return np.array(out)
+for v, f0, scale in [("a", 110, 1.0), ("i", 210, 1.17), ("u", 300, 1.3)]:
+    x = synth_vowel(v, f0, scale, dur=0.5); ours = np.median(pitch_autocorr(x))
+    yin = np.median(librosa.yin(x, fmin=60, fmax=400, sr=SR, frame_length=1024))
+    print(f"/{v}/ at f0 = {f0} Hz: autocorrelation estimate {ours:6.1f} Hz | librosa YIN {yin:6.1f} Hz")
+x_noisy = synth_vowel("a", 140, dur=0.5, noise_db=0, r=np.random.default_rng(3))
+print(f"/a/ at 140 Hz with noise at 0 dB SNR: autocorrelation {np.median(pitch_autocorr(x_noisy)):.1f} Hz | YIN {np.median(librosa.yin(x_noisy, fmin=60, fmax=400, sr=SR, frame_length=1024)):.1f} Hz")
+
+%%md
+## 4. Formants by linear prediction
+
+**Linear predictive coding** models each sample as a weighted sum of the previous $p$ samples, $\hat x[n] = -\sum_{k=1}^p a_k x[n-k]$ — exactly an all-pole filter $1/A(z)$ driven by the source, i.e. an estimate of the vocal-tract filter. Solve for the $a_k$ from the autocorrelation with the **Levinson–Durbin** recursion ($O(p^2)$); the **poles** of $1/A(z)$ (notebook 43) near the unit circle are the formants: frequency = pole angle × $f_s/2\pi$, bandwidth from the pole radius. LPC was the basis of the 2.4 kbit/s speech codecs and is still used in speech coding (CELP).
+
+%%code
+def lpc_levinson(x, p):
+    """🔢 LPC coefficients a (with a[0] = 1) by the autocorrelation method and Levinson–Durbin."""
+    r = np.correlate(x, x, "full")[len(x) - 1:len(x) + p]; a = np.zeros(p + 1); a[0] = 1.0; err = r[0]
+    for i in range(1, p + 1):
+        k = -(r[i] + a[1:i] @ r[i - 1:0:-1]) / err
+        a[1:i + 1] = a[1:i + 1] + k * np.r_[a[i - 1:0:-1], 1.0]; err *= 1 - k ** 2
+    return a
+def formants_lpc(x, sr=SR, p=14, n=3):
+    x = signal.lfilter([1, -0.97], [1], x) * np.hamming(len(x))                             # pre-emphasis flattens the source's spectral tilt
+    roots = np.roots(lpc_levinson(x, p)); roots = roots[np.imag(roots) > 0]
+    freqs = np.angle(roots) * sr / (2 * np.pi); bws = -np.log(np.abs(roots)) * sr / np.pi
+    keep = (freqs > 150) & (bws < 700)                                   # formant poles are sharp; drop broad 'spectral-shaping' poles
+    return np.sort(freqs[keep])[:n]
+x = synth_vowel("e", 120, dur=0.4); seg = x[2000:4000]
+pre = signal.lfilter([1, -0.97], [1], seg) * np.hamming(len(seg))
+from scipy.linalg import solve_toeplitz
+r_ = np.correlate(pre, pre, "full")[len(pre) - 1:len(pre) + 15]
+print("our Levinson–Durbin matches solving the Toeplitz normal equations directly:", np.allclose(lpc_levinson(pre, 14), np.r_[1, solve_toeplitz(r_[:14], -r_[1:15])], atol=1e-8))
+print(f"  (librosa.lpc uses Burg's method instead — a different estimator; max coefficient difference {np.abs(lpc_levinson(pre, 14) - librosa.lpc(pre.astype(np.float64), order=14)).max():.3f})")
+print(f"{'vowel':>5} | {'true F1–F3 (Hz)':>20} | estimated by LPC")
+for v in VOWELS:
+    for scale in [1.0, 1.2]:
+        est = formants_lpc(synth_vowel(v, 130 * scale, scale, dur=0.4)[2000:4000])
+        print(f"  /{v}/ | {str(tuple(int(F_ * scale) for F_ in FORMANTS[v])):>20} | {tuple(int(round(e)) for e in est)}  (vocal tract scale {scale})")
+
+%%md
+LPC recovers the formants of every vowel within a few percent, for both "speakers". Errors grow when $f_0$ is high (harmonics are sparse, so the envelope is poorly sampled) — a known difficulty with children's and some women's voices.
+
+## 5. The mel scale, log-mel spectrograms and MFCCs
+
+Human pitch perception is roughly linear below ~1 kHz and logarithmic above. The **mel scale** $m = 2595\log_{10}(1 + f/700)$ models it. A **mel filterbank** is a set of triangular filters equally spaced in mels (so narrow at low frequencies, wide at high ones); applied to the power spectrogram (notebook 43's STFT) and log-compressed, it gives the **log-mel spectrogram** — the input to almost every modern speech and audio model.
+
+**MFCCs** (mel-frequency cepstral coefficients) go one step further: take the **DCT** of the log-mel energies of each frame and keep the first ~13. Low-order coefficients describe the smooth spectral envelope (the formants, i.e. *what* is said); fine harmonic structure (pitch) ends up in higher coefficients and is discarded. The DCT also decorrelates the features, which suited the Gaussian-mixture models of classical recognisers.
+
+%%code
+hz_to_mel = lambda f: 2595 * np.log10(1 + f / 700); mel_to_hz = lambda m: 700 * (10 ** (m / 2595) - 1)
+def mel_filterbank(sr=SR, n_fft=512, n_mels=40, fmin=0, fmax=None):
+    """🔢 Triangular filters equally spaced on the mel scale, Slaney-style area normalisation (as librosa's default)."""
+    fmax = fmax or sr / 2; mels = np.linspace(hz_to_mel(fmin), hz_to_mel(fmax), n_mels + 2); hz = mel_to_hz(mels)
+    fft_f = np.fft.rfftfreq(n_fft, 1 / sr); fb = np.zeros((n_mels, len(fft_f)))
+    for m in range(n_mels):
+        lo, c, hi = hz[m], hz[m + 1], hz[m + 2]
+        fb[m] = np.maximum(0, np.minimum((fft_f - lo) / (c - lo), (hi - fft_f) / (hi - c)))
+        fb[m] *= 2 / (hi - lo)
+    return fb
+fb_ours = mel_filterbank(); fb_lib = librosa.filters.mel(sr=SR, n_fft=512, n_mels=40, htk=True)
+print(f"our mel filterbank vs librosa (HTK mel formula): max abs difference {np.abs(fb_ours - fb_lib).max():.2e}")
+def log_mel(x, n_mels=40, n_fft=512, hop=160):
+    S = np.abs(librosa.stft(x, n_fft=n_fft, hop_length=hop, window="hann", center=True)) ** 2
+    return np.log(mel_filterbank(n_mels=n_mels, n_fft=n_fft) @ S + 1e-10)
+def mfcc_np(x, n_mfcc=13, n_mels=40): return sfft.dct(log_mel(x, n_mels), type=2, axis=0, norm="ortho")[:n_mfcc]
+x = synth_vowel("a", 120, dur=0.4)
+lib_mfcc = librosa.feature.mfcc(S=librosa.power_to_db(np.exp(log_mel(x))), n_mfcc=13)          # librosa's DCT on the same log-mel (in dB)
+ours_db = sfft.dct(librosa.power_to_db(np.exp(log_mel(x))), type=2, axis=0, norm="ortho")[:13]
+print(f"our MFCC (DCT-II, orthonormal) vs librosa.feature.mfcc on the same log-mel: max abs difference {np.abs(ours_db - lib_mfcc).max():.2e}")
+fig, ax = plt.subplots(1, 3, figsize=(11, 2.8))
+seq = np.concatenate([synth_vowel(v, 120, dur=0.25) for v in "iaeou"])
+ax[0].imshow(np.log(np.abs(librosa.stft(seq, n_fft=512, hop_length=160)) ** 2 + 1e-10), origin="lower", aspect="auto"); ax[0].set_title("linear spectrogram /i a e o u/", fontsize=8)
+ax[1].imshow(log_mel(seq), origin="lower", aspect="auto"); ax[1].set_title("log-mel (40 bands)", fontsize=8)
+ax[2].imshow(mfcc_np(seq)[1:], origin="lower", aspect="auto"); ax[2].set_title("MFCC 1–12", fontsize=8)
+for a_ in ax: a_.set_xlabel("frame (10 ms)")
+plt.tight_layout(); plt.show()
+
+%%md
+## 6. Vowel classification across speakers — what MFCCs do and don't remove
+
+A classifier must recognise the same vowel from different speakers. Train on speakers with **low** pitch and long vocal tracts (adult-male-like), then test on speakers the model never heard who differ in **pitch only**, in **vocal-tract length only** (formants scaled up 15–25%), or in **both**. Features compared, each averaged over the frames of a vowel:
+- the raw **log power spectrum** (257 bins): contains both the formant envelope and the harmonic comb, which moves with pitch;
+- **log-mel** energies (40 bands): smoother, still some pitch detail;
+- **MFCCs** (13): the envelope only.
+
+%%code
+def speaker_set(n, f0_range, scale_range, seed, noise_db=25):
+    r = np.random.default_rng(seed); X_spec, X_mel, X_mfcc, y = [], [], [], []
+    for _ in range(n):
+        k = r.integers(5); f0 = r.uniform(*f0_range); sc = r.uniform(*scale_range)
+        x = synth_vowel(VOWELS[k], f0, sc, dur=0.25, noise_db=noise_db, r=r)
+        S = np.abs(librosa.stft(x, n_fft=512, hop_length=160)) ** 2
+        X_spec.append(np.log(S + 1e-10).mean(1)); lm = log_mel(x); X_mel.append(lm.mean(1)); X_mfcc.append(sfft.dct(lm, type=2, axis=0, norm="ortho")[1:13].mean(1)); y.append(k)
+    return {"log spectrum (257)": np.array(X_spec), "log-mel (40)": np.array(X_mel), "MFCC 1–12": np.array(X_mfcc)}, np.array(y)
+t0 = time.time()
+train_feats, y_train = speaker_set(1500, (85, 140), (0.95, 1.05), seed=0)
+same_feats, y_same = speaker_set(500, (85, 140), (0.95, 1.05), seed=1)
+shifted = {"higher pitch only": speaker_set(500, (180, 280), (0.95, 1.05), seed=2),
+           "shorter tract only": speaker_set(500, (85, 140), (1.15, 1.25), seed=3),
+           "both": speaker_set(500, (180, 280), (1.15, 1.25), seed=4)}
+from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler
+from sklearn.pipeline import make_pipeline
+for name in train_feats:
+    clf = make_pipeline(StandardScaler(), LogisticRegression(max_iter=3000, C=0.5)).fit(train_feats[name], y_train)
+    print(f"{name:>19}: similar speakers {clf.score(same_feats[name], y_same):.3f} | " + " | ".join(f"{k} {clf.score(f_[name], y_):.3f}" for k, (f_, y_) in shifted.items()))
+print(f"({time.time() - t0:.0f} s)")
+
+%%md
+All three work perfectly for speakers like the training ones; the shifted speakers separate them. **Pitch only**: MFCCs transfer best (0.944, vs 0.826 for the raw spectrum) — they discard the harmonic comb by construction, while the raw spectrum's classifier partly learned harmonics that moved with the new pitch. **Tract length only**: every representation drops sharply and MFCCs do *worst* (0.548): a shorter tract shifts every formant up by 15–25%, the classifier has never seen vowels with formants there, and the smooth envelope MFCCs describe is exactly what moved. **Both**: all three are poor (0.48–0.58). So MFCCs separate *pitch* from *what is said*, not the *speaker's anatomy* — no fixed feature removes formant scaling. Real systems handle it with **vocal-tract-length normalisation** (warping the frequency axis per speaker), training data from many speakers, and augmentation (pitch and formant/tempo shifts) — which is why the CNN and CTC models below are trained on the full range of speakers.
+
+## 7. Robustness: noise and SpecAugment
+
+Real audio is noisy. A model trained on clean speech degrades in noise; two standard remedies are **noise augmentation** (mix in noise at random SNRs during training) and **SpecAugment** (Park et al., 2019): randomly mask blocks of frequency bands and time frames of the log-mel input, so the model can't rely on any single band or moment. We train a small CNN on log-mel patches of clean vowels with and without these augmentations, and test it at decreasing SNR.
+
+%%code
+def mel_patches(n, seed, noise_db=None, f0_range=(85, 280), scale_range=(0.95, 1.25)):
+    r = np.random.default_rng(seed); X, y = [], []
+    for _ in range(n):
+        k = r.integers(5); x = synth_vowel(VOWELS[k], r.uniform(*f0_range), r.uniform(*scale_range), dur=0.25, noise_db=noise_db, r=r)
+        lm = log_mel(x)[:, :24]; X.append((lm - lm.mean()) / (lm.std() + 1e-6)); y.append(k)
+    return torch.tensor(np.array(X), dtype=torch.float32)[:, None], torch.tensor(y)
+class VowelCNN(nn.Module):
+    def __init__(self):
+        super().__init__(); self.f = nn.Sequential(nn.Conv2d(1, 16, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2), nn.Conv2d(16, 32, 3, padding=1), nn.ReLU(), nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(32, 5))
+    def forward(self, x): return self.f(x)
+def spec_augment(x, r, F_=8, T_=5):
+    x = x.clone()
+    for i in range(len(x)):
+        f0 = r.integers(0, 40 - F_); x[i, :, f0:f0 + r.integers(0, F_ + 1), :] = 0
+        t0 = r.integers(0, 24 - T_); x[i, :, :, t0:t0 + r.integers(0, T_ + 1)] = 0
+    return x
+t0 = time.time(); X_clean, y_clean = mel_patches(2000, 0, noise_db=30)
+(X0, y0), (X10, y10) = mel_patches(1000, 2, noise_db=0), mel_patches(1000, 3, noise_db=10)
+X_mixed, y_mixed = torch.cat([X_clean, X0, X10]), torch.cat([y_clean, y0, y10])                  # clean + noisy copies at 0 and 10 dB
+def train_cnn(X, y, augment=False, epochs=30, seed=0):
+    torch.manual_seed(seed); m = VowelCNN(); opt = torch.optim.Adam(m.parameters(), 2e-3); r = np.random.default_rng(seed)
+    for _ in range(epochs):
+        for idx in torch.randperm(len(X)).split(64):
+            xb = spec_augment(X[idx], r) if augment else X[idx]; loss = F.cross_entropy(m(xb), y[idx]); opt.zero_grad(); loss.backward(); opt.step()
+    return m.eval()
+tests = {snr: mel_patches(500, 100 + snr, noise_db=snr) for snr in [30, 10, 0, -5]}
+models = {"clean training data": train_cnn(X_clean, y_clean), "+ SpecAugment": train_cnn(X_clean, y_clean, augment=True),
+          "+ noise augmentation (0 and 10 dB)": train_cnn(X_mixed, y_mixed), "+ both": train_cnn(X_mixed, y_mixed, augment=True)}
+print(f"{'training':>36} | " + " | ".join(f"SNR {s:>3} dB" for s in tests))
+for name, m in models.items():
+    with torch.no_grad(): print(f"{name:>36} | " + " | ".join(f"{(m(X_).argmax(1) == y_).float().mean().item():>10.3f}" for X_, y_ in tests.values()))
+print(f"({time.time() - t0:.0f} s)")
+
+%%md
+The clean-trained model is near-perfect on clean audio and collapses at 10 dB. **Noise augmentation** is by far the most effective fix for the noise it covers (0.980 at 10 dB, 0.878 at 0 dB), with almost no cost on clean audio; even it degrades below the SNRs it was trained on (−5 dB). **SpecAugment** helped only a little here and cost clean accuracy — and adding it on top of noise augmentation made results *worse*: this small CNN on short, already-varied clips has more to lose from masked inputs than to gain from the regularisation. Its benefit depends on the task and is largest for big models on long utterances, where it was introduced (it was a key ingredient of state-of-the-art ASR in 2019). Measure on the conditions you expect in deployment, not just on clean test data.
+
+## 8. Speech recognition with CTC
+
+Recognising a **sequence** — words, phonemes, characters — from audio has the same alignment problem as OCR (notebook 47): we know *what* was said, not *when* each sound starts. The classic solution is the same: a network that outputs a distribution over symbols plus a blank for every 10 ms frame, trained with **CTC**. Our "utterances": 2–5 vowels with random durations, pitch and speaker, separated by short noisy consonant-like bursts and silences; the target is the vowel sequence. The metric is the **phone error rate** (edit distance / length) — the analogue of word error rate (WER).
+
+%%code
+def utterance(r, n_min=2, n_max=5):
+    seq = r.integers(0, 5, r.integers(n_min, n_max + 1)); f0 = r.uniform(85, 280); sc = r.uniform(0.95, 1.25); parts = [np.zeros(int(r.uniform(0.02, 0.08) * SR), np.float32)]
+    for k in seq:
+        parts.append(synth_vowel(VOWELS[k], f0 * r.uniform(0.9, 1.1), sc, dur=r.uniform(0.12, 0.25), r=r))
+        burst = r.normal(0, 0.05, int(r.uniform(0.02, 0.06) * SR)).astype(np.float32); parts.append(signal.lfilter([1, -0.9], [1], burst).astype(np.float32))   # consonant-like noise
+    x = np.concatenate(parts); x = x + r.normal(0, 0.003, len(x)).astype(np.float32)
+    lm = log_mel(x); return ((lm - lm.mean()) / (lm.std() + 1e-6)).T.astype(np.float32), [int(k) for k in seq]
+class CTCRecogniser(nn.Module):
+    def __init__(self, n_mels=40, h=64):
+        super().__init__(); self.conv = nn.Sequential(nn.Conv1d(n_mels, h, 5, padding=2), nn.ReLU(), nn.Conv1d(h, h, 5, padding=2, stride=2), nn.ReLU())   # 10 ms → 20 ms frames
+        self.rnn = nn.GRU(h, h, batch_first=True, bidirectional=True); self.out = nn.Linear(2 * h, 6)                      # 5 vowels + blank (0)
+    def forward(self, x): return self.out(self.rnn(self.conv(x.transpose(1, 2)).transpose(1, 2))[0]).log_softmax(-1)
+def ctc_batch(r, n=32):
+    items = [utterance(r) for _ in range(n)]; T = max(len(f) for f, _ in items); X = torch.zeros(n, T, 40)
+    for i, (f, _) in enumerate(items): X[i, :len(f)] = torch.tensor(f)
+    return X, [s for _, s in items], torch.tensor([len(f) for f, _ in items])
+def greedy(lp):
+    out, prev = [], 0
+    for b in lp.argmax(-1).tolist():
+        if b != prev and b != 0: out.append(b - 1)
+        prev = b
+    return out
+def edit_distance(a, b):
+    d = list(range(len(b) + 1))
+    for i in range(1, len(a) + 1):
+        prev, d[0] = d[0], i
+        for j in range(1, len(b) + 1): prev, d[j] = d[j], min(d[j] + 1, d[j - 1] + 1, prev + (a[i - 1] != b[j - 1]))
+    return d[-1]
+t0 = time.time(); torch.manual_seed(0); rec = CTCRecogniser(); opt = torch.optim.Adam(rec.parameters(), 2e-3); r_tr = np.random.default_rng(0)
+for step in range(600):
+    X, seqs, lens = ctc_batch(r_tr); lp = rec(X); out_lens = (lens + 1) // 2
+    loss = F.ctc_loss(lp.transpose(0, 1), torch.tensor([k + 1 for s in seqs for k in s]), out_lens, torch.tensor([len(s) for s in seqs]), blank=0, zero_infinity=True)
+    opt.zero_grad(); loss.backward(); nn.utils.clip_grad_norm_(rec.parameters(), 5); opt.step()
+rec.eval(); X, seqs, lens = ctc_batch(np.random.default_rng(99), 300)
+with torch.no_grad(): lp = rec(X)
+preds = [greedy(lp[i, :(int(lens[i]) + 1) // 2]) for i in range(len(seqs))]
+per = sum(edit_distance(p, s) for p, s in zip(preds, seqs)) / sum(len(s) for s in seqs)
+print(f"trained in {time.time() - t0:.0f} s | phone error rate {per:.1%} | utterances fully correct {np.mean([p == s for p, s in zip(preds, seqs)]):.1%}")
+print("examples (truth → prediction):", [("".join(VOWELS[k] for k in s), "".join(VOWELS[k] for k in p)) for s, p in zip(seqs[:6], preds[:6])])
+
+%%md
+The recogniser transcribes utterances it has never heard, from speakers with any pitch and tract length in the training range, without ever being told where one vowel ends and the next begins. Real ASR adds a much larger output vocabulary (characters, sub-word tokens), a **language model** in the decoder (beam search), and far more data; **RNN-Transducers** and **attention encoder–decoders** (Whisper) remove CTC's assumption that outputs are independent given the audio.
+
+## 9. The landscape
+
+| Task | Classical | Modern |
+|---|---|---|
+| **ASR** (speech → text) | MFCC + HMM–GMM, then hybrid HMM–DNN, weighted finite-state transducers | CTC (DeepSpeech), RNN-T (on-device), attention encoder–decoders (**Whisper**), **Conformer** encoders (convolution + attention) |
+| **Self-supervised audio** | — | **wav2vec 2.0**, HuBERT: learn from raw waveforms by masked prediction, fine-tune with little labelled data |
+| **TTS** (text → speech) | concatenative, parametric (LPC/vocoders) | Tacotron-style acoustic models + neural vocoders (WaveNet, HiFi-GAN); codec language models (VALL-E) |
+| **Speaker recognition** | i-vectors, GMM–UBM | x-vectors / ECAPA embeddings; verification by cosine similarity, measured by equal error rate |
+| **Audio events / music** | MFCC + classifiers | CNNs on log-mel (PANNs), audio spectrogram transformers, CLAP (audio–text) |
+| **Enhancement / separation** | Wiener filtering, spectral subtraction (notebook 43) | masking networks, Conv-TasNet, diffusion-based enhancement |
+
+Evaluation: WER (ASR), MOS listening tests (TTS), EER (speaker verification), SI-SDR (separation). Spoken-language assistants now often combine an ASR model, an LLM, and TTS — or a single speech-to-speech model.
+
+## Pitfalls
+- **Wrong sample rate**: features computed at 44.1 kHz fed to a model trained at 16 kHz; always resample (with anti-aliasing).
+- **Pitch leaking into features**: raw spectra encode the speaker's pitch; use mel/MFCC features, normalisation, augmentation — and remember MFCCs don't remove vocal-tract-length differences.
+- **Clean-only training**: test at realistic SNRs and add noise augmentation.
+- **CTC output too short**: after striding, the frame count must be ≥ label length (+ repeats).
+- **Reporting accuracy on short clips** for ASR: use WER/PER on full utterances.
+- **Speaker overlap between train and test**: split by speaker, not by utterance.
+
+## Exercises
+
+**1.** Change the number of mel bands from 40 to 20 and to 80 in the vowel classifier (MFCC features), testing on the shorter-tract speakers. Does it matter?
+
+**2.** In the pitch tracker, what happens for a voice at 450 Hz with `fmax=400`? Why?
+
+**3.** Train the CTC recogniser with noise at 10 dB SNR added to every training utterance, then test at 10 dB. Compare with the clean-trained model.
+
+%%code
+# Exercise 1
+for n_m in [20, 40, 80]:
+    def mf(x, n_m=n_m): return sfft.dct(log_mel(x, n_mels=n_m), type=2, axis=0, norm="ortho")[1:13].mean(1)
+    r_ = np.random.default_rng(0); Xa, ya = [], []
+    for i in range(2000):
+        k = r_.integers(5); f0_range, sc_range = ((85, 140), (0.95, 1.05)) if i < 1500 else ((85, 140), (1.15, 1.25))   # test: shorter tract only
+        Xa.append(mf(synth_vowel(VOWELS[k], r_.uniform(*f0_range), r_.uniform(*sc_range), dur=0.25, noise_db=25, r=r_))); ya.append(k)
+    Xa, ya = np.array(Xa), np.array(ya); clf = make_pipeline(StandardScaler(), LogisticRegression(max_iter=3000, C=0.5)).fit(Xa[:1500], ya[:1500])
+    print(f"Ex 1: {n_m} mel bands → MFCC 1–12 accuracy on unseen shorter-tract speakers {clf.score(Xa[1500:], ya[1500:]):.3f}")
+
+# Exercise 2
+x450 = synth_vowel("a", 450, 1.3, dur=0.5)
+print(f"Ex 2: f0 = 450 Hz, search limited to ≤ 400 Hz → estimate {np.median(pitch_autocorr(x450)):.0f} Hz (the peak at the true period is outside the searched lags; the tracker picks a multiple of the period, an octave error) | "
+      f"with fmax = 600: {np.median(pitch_autocorr(x450, fmax=600)):.0f} Hz")
+
+# Exercise 3
+def ctc_batch_noisy(r, n=32, snr=10):
+    items = []
+    for _ in range(n):
+        seq = r.integers(0, 5, r.integers(2, 6)); f0 = r.uniform(85, 280); sc = r.uniform(0.95, 1.25); parts = []
+        for k in seq: parts += [synth_vowel(VOWELS[k], f0, sc, dur=r.uniform(0.12, 0.25), r=r), np.zeros(int(0.04 * SR), np.float32)]
+        x = np.concatenate(parts); x = x + r.normal(0, 1, len(x)).astype(np.float32) * np.sqrt(np.mean(x ** 2) / 10 ** (snr / 10))
+        lm = log_mel(x); items.append((((lm - lm.mean()) / (lm.std() + 1e-6)).T.astype(np.float32), [int(k) for k in seq]))
+    T = max(len(f) for f, _ in items); X = torch.zeros(n, T, 40)
+    for i, (f, _) in enumerate(items): X[i, :len(f)] = torch.tensor(f)
+    return X, [s for _, s in items], torch.tensor([len(f) for f, _ in items])
+def per_of(model, batch_fn):
+    X, seqs, lens = batch_fn(np.random.default_rng(77), 200)
+    with torch.no_grad(): lp = model(X)
+    pr = [greedy(lp[i, :(int(lens[i]) + 1) // 2]) for i in range(len(seqs))]; return sum(edit_distance(p, s) for p, s in zip(pr, seqs)) / sum(len(s) for s in seqs)
+torch.manual_seed(1); rec_n = CTCRecogniser(); opt = torch.optim.Adam(rec_n.parameters(), 2e-3); r_tr = np.random.default_rng(1)
+for step in range(600):
+    X, seqs, lens = ctc_batch_noisy(r_tr); lp = rec_n(X)
+    loss = F.ctc_loss(lp.transpose(0, 1), torch.tensor([k + 1 for s in seqs for k in s]), (lens + 1) // 2, torch.tensor([len(s) for s in seqs]), blank=0, zero_infinity=True)
+    opt.zero_grad(); loss.backward(); nn.utils.clip_grad_norm_(rec_n.parameters(), 5); opt.step()
+rec_n.eval()
+print(f"Ex 3: phone error rate at 10 dB SNR — clean-trained model {per_of(rec, ctc_batch_noisy):.1%} | noise-trained model {per_of(rec_n, ctc_batch_noisy):.1%}")
+
+%%md
+**What the exercises show.** (1) The number of mel bands changes accuracy on the shorter-tract speakers noticeably — fewer, wider bands blur the formant positions slightly and happened to tolerate the shift better here — but no setting fixes the mismatch; it's a data problem, not a feature-resolution one. (2) An octave error: with the true period outside the searched lags, the tracker locks onto twice the period (half the frequency); a wider range fixes it. (3) Noise in training roughly halves the error at 10 dB SNR, but it stays far above the clean error rate — noisy recognition needs more data and capacity.
+
+## Key takeaways
+- Speech = **source** (glottal pulses at $f_0$ → harmonics) × **filter** (vocal tract → formants). Pitch says who and how; formants say what.
+- **Pitch**: autocorrelation / YIN over short frames; watch the search range (octave errors).
+- **Formants**: LPC = an all-pole vocal-tract model, solved by Levinson–Durbin; formants are pole angles.
+- **Log-mel spectrograms** (triangular filters on the mel scale, log-compressed) are the standard input to speech models; **MFCCs** = DCT of log-mel, keeping the envelope and discarding pitch detail.
+- MFCCs remove pitch, not vocal-tract length; generalising across speakers and noise needs varied training data, **noise augmentation** (and sometimes **SpecAugment**), and test conditions that match deployment.
+- **ASR** with CTC handles unknown alignment; modern systems use RNN-T or attention encoder–decoders (Whisper) and self-supervised pretraining (wav2vec 2.0).
+
+**Interview track:** `Advanced_Topics_Notes.md` Part 6 · next: notebook 53 (classical methods round-up).

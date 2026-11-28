@@ -1,0 +1,387 @@
+%%md
+# 49 · Bayesian Machine Learning — Gaussian Processes, MCMC, Variational Inference, Uncertainty and Bayesian Optimisation
+
+Most models give one answer. A **Bayesian** model gives a **distribution** over answers: it treats unknown parameters (or whole functions) as random, starts from a **prior**, and updates it with data into a **posterior** by Bayes' rule
+$$ p(\theta \mid \mathcal D) = \frac{p(\mathcal D \mid \theta)\, p(\theta)}{p(\mathcal D)}. $$
+That buys calibrated **uncertainty** ("I don't know" where data are scarce), principled **regularisation** (the prior), **model comparison** (the evidence $p(\mathcal D)$), and decisions that account for risk — at the price of computing an integral that is usually intractable. Most of this notebook is about ways to compute or approximate it.
+
+| Section | Topic |
+|---|---|
+| 1 | Bayesian linear regression: the conjugate case, exactly |
+| 2 | **Gaussian processes**: priors over functions, kernels, hyperparameters by marginal likelihood |
+| 3 | **MCMC**: Metropolis–Hastings and Hamiltonian Monte Carlo, with diagnostics (ESS, R-hat) |
+| 4 | **Variational inference** and the Laplace approximation |
+| 5 | Uncertainty for neural networks: deep ensembles and MC dropout |
+| 6 | **Bayesian optimisation**: Gaussian-process surrogate + expected improvement |
+
+Methods are written in 🐍/🔢 and checked against 📦 scikit-learn's `GaussianProcessRegressor`, `emcee` and Optuna. Prerequisites: notebook 02 (probability), 05 (regression), 24 (probabilistic graphical models).
+
+%%code
+import math, time
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy import optimize, stats, linalg
+import torch
+from torch import nn
+plt.rcParams["figure.figsize"] = (6, 3.4); plt.rcParams["axes.grid"] = True; plt.rcParams["grid.alpha"] = 0.3
+rng = np.random.default_rng(0); torch.manual_seed(0); torch.set_num_threads(2)
+
+%%md
+## 1. Bayesian linear regression, exactly
+
+With a Gaussian prior $w \sim \mathcal N(0, \alpha^{-1} I)$ and Gaussian noise $y = \phi(x)^\top w + \varepsilon$, $\varepsilon \sim \mathcal N(0, \beta^{-1})$, the posterior is Gaussian in closed form (a **conjugate** prior):
+$$ \Sigma_N = (\alpha I + \beta \Phi^\top\Phi)^{-1},\quad m_N = \beta\,\Sigma_N\Phi^\top y, $$
+and the **predictive** distribution at a new $x$ has variance $\beta^{-1} + \phi(x)^\top \Sigma_N \phi(x)$: noise plus parameter uncertainty, which grows away from the data. The posterior mean equals ridge regression with $\lambda = \alpha/\beta$ — the prior *is* the regulariser.
+
+%%code
+def features(x, degree=7): return np.vander(x, degree + 1, increasing=True)
+f_true = lambda x: np.sin(3 * x) + 0.3 * x
+x_tr = np.r_[rng.uniform(-2, -0.5, 12), rng.uniform(0.8, 2, 12)]; y_tr = f_true(x_tr) + 0.15 * rng.normal(size=len(x_tr))   # a gap in the middle
+alpha, beta = 1.0, 1 / 0.15 ** 2
+Phi = features(x_tr); S_N = np.linalg.inv(alpha * np.eye(Phi.shape[1]) + beta * Phi.T @ Phi); m_N = beta * S_N @ Phi.T @ y_tr
+x_grid = np.linspace(-2.5, 2.5, 300); Pg = features(x_grid)
+pred_mean = Pg @ m_N; pred_sd = np.sqrt(1 / beta + np.einsum("ij,jk,ik->i", Pg, S_N, Pg))
+from sklearn.linear_model import Ridge
+ridge = Ridge(alpha=alpha / beta, fit_intercept=False).fit(Phi, y_tr)
+print("posterior mean = ridge regression with λ = α/β:", np.allclose(m_N, ridge.coef_, atol=1e-6))
+for name, mask in [("inside the data", (np.abs(x_grid) > 0.9) & (np.abs(x_grid) < 1.9)), ("in the gap (-0.4, 0.7)", (x_grid > -0.4) & (x_grid < 0.7)),
+                   ("beyond the data (|x| > 2.1)", np.abs(x_grid) > 2.1)]:
+    print(f"predictive standard deviation {name:>28}: {pred_sd[mask].mean():.2f}")
+plt.fill_between(x_grid, pred_mean - 2 * pred_sd, pred_mean + 2 * pred_sd, alpha=0.25, label="±2 sd")
+plt.plot(x_grid, pred_mean, label="posterior mean"); plt.plot(x_grid, f_true(x_grid), "k--", lw=0.8, label="truth"); plt.plot(x_tr, y_tr, "k.", label="data")
+plt.ylim(-4, 4); plt.legend(fontsize=7); plt.title("Uncertainty grows where there is no data"); plt.show()
+
+%%md
+## 2. Gaussian processes
+
+Instead of a prior over weights, put a prior directly over **functions**. A **Gaussian process** $f \sim \mathcal{GP}(0, k)$ says: for any finite set of inputs, the function values are jointly Gaussian with covariance $K_{ij} = k(x_i, x_j)$. The **kernel** encodes assumptions — smoothness, length scale, periodicity — and is the only modelling choice:
+- **RBF**: $k(x, x') = \sigma_f^2 \exp(-\lVert x - x'\rVert^2 / 2\ell^2)$ — very smooth;
+- **Matérn-3/2**: rougher, often more realistic;
+- **periodic**: repeats with period $p$;
+- sums and products of kernels combine assumptions (trend + seasonality).
+
+With noisy observations $y = f(X) + \varepsilon$, the posterior at test points $X_*$ is Gaussian with
+$$ \mu_* = K_*^\top (K + \sigma_n^2 I)^{-1} y, \qquad \Sigma_* = K_{**} - K_*^\top (K + \sigma_n^2 I)^{-1} K_*. $$
+Computed stably with a **Cholesky** factorisation — $O(n^3)$ time and $O(n^2)$ memory in the number of training points, the GP's main limitation.
+
+%%code
+def rbf(A, B, ell=1.0, sf=1.0): return sf ** 2 * np.exp(-0.5 * ((A[:, None] - B[None]) ** 2) / ell ** 2)
+def matern32(A, B, ell=1.0, sf=1.0):
+    r = np.abs(A[:, None] - B[None]) * math.sqrt(3) / ell; return sf ** 2 * (1 + r) * np.exp(-r)
+def periodic(A, B, ell=1.0, p=1.0, sf=1.0): return sf ** 2 * np.exp(-2 * np.sin(np.pi * np.abs(A[:, None] - B[None]) / p) ** 2 / ell ** 2)
+def gp_posterior(X, y, Xs, kernel, noise):
+    """🔢 GP regression via Cholesky. Returns mean, sd at Xs, and the log marginal likelihood."""
+    K = kernel(X, X) + noise ** 2 * np.eye(len(X)); L = np.linalg.cholesky(K)
+    a = linalg.cho_solve((L, True), y); Ks = kernel(X, Xs)
+    mu = Ks.T @ a; v = linalg.solve_triangular(L, Ks, lower=True)
+    var = np.diag(kernel(Xs, Xs)) - (v ** 2).sum(0)
+    lml = -0.5 * y @ a - np.log(np.diag(L)).sum() - 0.5 * len(X) * math.log(2 * math.pi)
+    return mu, np.sqrt(np.maximum(var, 0) + noise ** 2), lml
+fig, ax = plt.subplots(1, 3, figsize=(10, 2.8))
+for a_, (name, k) in zip(ax, [("RBF ℓ=0.5", lambda A, B: rbf(A, B, 0.5)), ("Matérn-3/2 ℓ=0.5", lambda A, B: matern32(A, B, 0.5)), ("periodic p=1.5", lambda A, B: periodic(A, B, 1.0, 1.5))]):
+    C = k(x_grid, x_grid) + 1e-8 * np.eye(len(x_grid)); samples = np.linalg.cholesky(C) @ rng.normal(size=(len(x_grid), 3))
+    a_.plot(x_grid, samples); a_.set_title(f"prior samples: {name}", fontsize=8)
+plt.tight_layout(); plt.show()
+
+%%md
+### Hyperparameters by maximising the marginal likelihood
+The **log marginal likelihood** $\log p(y \mid X, \theta) = -\tfrac12 y^\top K_y^{-1} y - \tfrac12 \log|K_y| - \tfrac n2 \log 2\pi$ balances **data fit** (first term) against **complexity** (second term: flexible kernels spread their probability over many datasets). Maximising it over $(\ell, \sigma_f, \sigma_n)$ is automatic Occam's razor — no validation set needed.
+
+%%code
+def neg_lml(log_params, X, y):
+    ell, sf, noise = np.exp(log_params)
+    try: return -gp_posterior(X, y, X[:1], lambda A, B: rbf(A, B, ell, sf), noise)[2]
+    except np.linalg.LinAlgError: return 1e10
+best = min((optimize.minimize(neg_lml, x0, args=(x_tr, y_tr), method="L-BFGS-B") for x0 in [np.log([0.3, 1, 0.1]), np.log([2, 1, 0.5]), np.log([1, 2, 0.05])]), key=lambda r: r.fun)
+ell, sf, noise = np.exp(best.x)
+print(f"our fit: length scale {ell:.3f}, signal sd {sf:.3f}, noise sd {noise:.3f} (true noise 0.15) | log marginal likelihood {-best.fun:.3f}")
+from sklearn.gaussian_process import GaussianProcessRegressor
+from sklearn.gaussian_process.kernels import RBF, ConstantKernel, WhiteKernel
+skgp = GaussianProcessRegressor(ConstantKernel(1.0) * RBF(1.0) + WhiteKernel(0.01), n_restarts_optimizer=5, random_state=0).fit(x_tr[:, None], y_tr)
+kp = skgp.kernel_.get_params()
+print(f"scikit-learn: length scale {kp['k1__k2__length_scale']:.3f}, signal sd {math.sqrt(kp['k1__k1__constant_value']):.3f}, "
+      f"noise sd {math.sqrt(kp['k2__noise_level']):.3f} | log marginal likelihood {skgp.log_marginal_likelihood_value_:.3f}")
+mu, sd, _ = gp_posterior(x_tr, y_tr, x_grid, lambda A, B: rbf(A, B, ell, sf), noise)
+mu_sk, sd_sk = skgp.predict(x_grid[:, None], return_std=True)
+print(f"posterior means agree with scikit-learn: max difference {np.abs(mu - mu_sk).max():.4f}")
+for ell_try in [0.05, ell, 5.0]:
+    print(f"   ℓ = {ell_try:5.2f}: log marginal likelihood {-neg_lml(np.log([ell_try, sf, noise]), x_tr, y_tr):8.2f}")
+plt.fill_between(x_grid, mu - 2 * sd, mu + 2 * sd, alpha=0.25); plt.plot(x_grid, mu, label="GP mean"); plt.plot(x_grid, f_true(x_grid), "k--", lw=0.8, label="truth")
+plt.plot(x_tr, y_tr, "k.", label="data"); plt.legend(fontsize=7); plt.title("GP with fitted hyperparameters"); plt.show()
+
+%%md
+A tiny length scale fits every wiggle (good data fit, huge complexity penalty); a huge one is too simple; the marginal likelihood picks a value in between, and our optimiser and scikit-learn's find the same one.
+
+### Are the error bars right?
+A model's uncertainty is useful only if it's **calibrated**: 95% intervals should contain the truth ~95% of the time. Check on fresh data, inside and outside the training range.
+
+%%code
+x_new = rng.uniform(-2.5, 2.5, 4000); y_new = f_true(x_new) + 0.15 * rng.normal(size=len(x_new))
+mu_n, sd_n, _ = gp_posterior(x_tr, y_tr, x_new, lambda A, B: rbf(A, B, ell, sf), noise)
+inside = ((x_new > -2) & (x_new < -0.5)) | ((x_new > 0.8) & (x_new < 2))
+mu_t, sd_t, _ = gp_posterior(x_tr, y_tr, x_new, lambda A, B: rbf(A, B, ell, sf), 0.15)   # same kernel, the TRUE noise level
+for label, (m_, s_) in [(f"fitted noise σ = {noise:.3f}", (mu_n, sd_n)), ("true noise σ = 0.150", (mu_t, sd_t))]:
+    for name, m in [("where there is training data", inside), ("in the gap and beyond", ~inside)]:
+        cover = np.mean(np.abs(y_new[m] - m_[m]) < 1.96 * s_[m])
+        print(f"{label}: 95% interval coverage {name:>29}: {cover:.1%} | mean half-width {1.96 * s_[m].mean():.2f}")
+for n in [250, 500, 1000, 2000]:
+    Xb = rng.uniform(-3, 3, n); yb = f_true(Xb) + 0.1 * rng.normal(size=n); t0 = time.perf_counter()
+    gp_posterior(Xb, yb, x_grid, lambda A, B: rbf(A, B, 0.5), 0.1); print(f"exact GP with n = {n:>4}: {1e3 * (time.perf_counter() - t0):6.1f} ms")
+
+%%md
+Coverage is far below 95% with the fitted hyperparameters — and the reason is instructive: with only 24 points, maximising the marginal likelihood **under-estimated the noise** (0.089 vs the true 0.15), so every interval is too narrow. With the noise level set correctly, coverage near the data rises to about 90%. Away from the data it stays low, for a different reason: the **model's assumptions** don't match the function. Our GP has a zero mean and one length scale; the true function has a linear trend ($0.3x$) that keeps going beyond the data, while the GP reverts towards its prior mean of zero there, so its intervals are centred in the wrong place. Adding a linear kernel would encode the trend. Two lessons: hyperparameters fitted on little data are themselves uncertain (more data, priors on hyperparameters, or a fully Bayesian GP that integrates over them help), and a GP is only as calibrated as its kernel is appropriate. Always check coverage on held-out data before trusting error bars. The timings show the $O(n^3)$ wall: exact GPs are practical up to roughly 10⁴ points; beyond that, **sparse GPs** with $m \ll n$ inducing points ($O(nm^2)$), random Fourier features, or structured kernels.
+
+## 3. MCMC: sampling from a posterior
+
+When the posterior has no closed form, **Markov chain Monte Carlo** draws samples from it using only the *unnormalised* density $\tilde p(\theta) = p(\mathcal D\mid\theta)p(\theta)$ — the evidence cancels. Expectations are then sample averages.
+
+**Metropolis–Hastings**: propose $\theta' = \theta + \epsilon$, accept with probability $\min(1, \tilde p(\theta')/\tilde p(\theta))$ (for a symmetric proposal), otherwise stay. The chain's stationary distribution is the posterior.
+
+The test case: Bayesian **logistic regression** on two correlated features, prior $w \sim \mathcal N(0, 2^2 I)$.
+
+%%code
+n_obs = 200; Xlr = rng.normal(size=(n_obs, 2)); Xlr[:, 1] = 0.9 * Xlr[:, 0] + 0.44 * Xlr[:, 1]              # correlated features → correlated posterior
+w_true = np.array([1.5, -1.0]); ylr = (rng.random(n_obs) < 1 / (1 + np.exp(-Xlr @ w_true))).astype(float)
+def log_post(w):
+    z = Xlr @ w; return np.sum(ylr * z - np.logaddexp(0, z)) - 0.5 * np.sum(w ** 2) / 2 ** 2
+def grad_log_post(w):
+    p = 1 / (1 + np.exp(-Xlr @ w)); return Xlr.T @ (ylr - p) - w / 2 ** 2
+def metropolis(logp, x0, n, step, seed=0):
+    """🔢 Random-walk Metropolis."""
+    r = np.random.default_rng(seed); x = np.array(x0, float); lp = logp(x); out = np.empty((n, len(x))); acc = 0
+    for i in range(n):
+        prop = x + step * r.normal(size=len(x)); lpp = logp(prop)
+        if math.log(r.random()) < lpp - lp: x, lp = prop, lpp; acc += 1
+        out[i] = x
+    return out, acc / n
+
+def ess(chain):
+    """Effective sample size of a 1-D chain from its autocorrelations (Geyer's initial positive sequence)."""
+    x = chain - chain.mean(); n = len(x); f = np.fft.rfft(x, 2 * n); ac = np.fft.irfft(f * np.conj(f))[:n]; ac /= ac[0]
+    s = 0.0
+    for k in range(1, n - 1, 2):
+        pair = ac[k] + ac[k + 1]
+        if pair < 0: break
+        s += pair
+    return n / (1 + 2 * s)
+def r_hat(chains):
+    """Split-free Gelman–Rubin R-hat for an (m chains, n draws) array; ≈ 1 means the chains agree."""
+    m, n = chains.shape; W = chains.var(1, ddof=1).mean(); B = n * chains.mean(1).var(ddof=1)
+    return math.sqrt(((n - 1) / n * W + B / n) / W)
+
+for step in [0.02, 0.25, 2.0]:
+    chains = [metropolis(log_post, [0, 0], 6000, step, seed=s) for s in range(4)]
+    draws = np.array([c[0][1000:] for c in chains])                                        # drop burn-in
+    print(f"step {step:<5}: acceptance {np.mean([c[1] for c in chains]):.2f} | ESS of w1 per 5,000 draws {np.mean([ess(d[:, 0]) for d in draws]):6.0f} | "
+          f"R-hat w1 {r_hat(draws[:, :, 0]):.3f} | posterior mean {draws.reshape(-1, 2).mean(0).round(2)}")
+
+%%md
+The step size makes or breaks random-walk Metropolis: tiny steps are almost always accepted but crawl (the chains haven't even agreed — R-hat well above 1); huge steps are almost always rejected; in between (acceptance ~0.2–0.5) the chain mixes. **Effective sample size** counts how many *independent* draws the correlated chain is worth; **R-hat** compares several chains started apart (values above ~1.01 mean "don't trust this yet"). Always run several chains and report both.
+
+### Hamiltonian Monte Carlo
+Random walks scale badly with dimension and with correlated posteriors. **HMC** uses the **gradient** of the log posterior: give the parameters a random momentum, simulate frictionless motion on the surface $-\log\tilde p$ with the **leapfrog** integrator for $L$ steps of size $\epsilon$, then accept or reject (to correct the integration error). It makes long, directed moves with high acceptance. **NUTS** (Stan, PyMC, NumPyro) tunes $L$ automatically.
+
+%%code
+def hmc(logp, grad, x0, n, eps=0.05, L=20, seed=0):
+    """🔢 Hamiltonian Monte Carlo with a leapfrog integrator and identity mass matrix."""
+    r = np.random.default_rng(seed); x = np.array(x0, float); out = np.empty((n, len(x))); acc = 0
+    for i in range(n):
+        p = r.normal(size=len(x)); x_new, p_new = x.copy(), p.copy()
+        p_new += 0.5 * eps * grad(x_new)
+        for l in range(L):
+            x_new += eps * p_new
+            if l < L - 1: p_new += eps * grad(x_new)
+        p_new += 0.5 * eps * grad(x_new)
+        log_accept = (logp(x_new) - 0.5 * p_new @ p_new) - (logp(x) - 0.5 * p @ p)
+        if math.log(r.random()) < log_accept: x = x_new; acc += 1
+        out[i] = x
+    return out, acc / n
+t0 = time.time(); hchains = [hmc(log_post, grad_log_post, [0, 0], 1200, seed=s) for s in range(4)]; t_hmc = time.time() - t0
+hd = np.array([c[0][200:] for c in hchains]); grads_per_draw = 20
+mchains = [metropolis(log_post, [0, 0], 6000, 0.25, seed=s) for s in range(4)]; md = np.array([c[0][1000:] for c in mchains])
+print(f"HMC: acceptance {np.mean([c[1] for c in hchains]):.2f} | ESS of w1 per 1,000 draws {np.mean([ess(d[:, 0]) for d in hd]):.0f} | R-hat {r_hat(hd[:, :, 0]):.3f}")
+print(f"     ESS per log-density evaluation: HMC {np.mean([ess(d[:, 0]) for d in hd]) / (1000 * (grads_per_draw + 1)):.3f} | "
+      f"Metropolis {np.mean([ess(d[:, 0]) for d in md]) / 5000:.3f} (HMC also needs gradients)")
+import emcee
+sampler = emcee.EnsembleSampler(16, 2, log_post); sampler.run_mcmc(rng.normal(0, 0.1, (16, 2)), 2500, progress=False)
+em = sampler.get_chain(discard=500, flat=True)
+print(f"posterior means — Metropolis {md.reshape(-1, 2).mean(0).round(3)} | HMC {hd.reshape(-1, 2).mean(0).round(3)} | emcee {em.mean(0).round(3)}")
+print(f"posterior correlation of (w1, w2): HMC {np.corrcoef(hd.reshape(-1, 2).T)[0, 1]:.2f}, emcee {np.corrcoef(em.T)[0, 1]:.2f}")
+mcmc_cov = np.cov(hd.reshape(-1, 2).T); mcmc_mean = hd.reshape(-1, 2).mean(0)
+
+%%md
+Three samplers, the same posterior. HMC's draws are close to independent (high ESS per draw) at the cost of ~20 gradient evaluations each — and even on this two-parameter problem it gets more effective samples per density evaluation than tuned random-walk Metropolis. The advantage grows rapidly with dimension and posterior correlation (random-walk step sizes must shrink like $d^{-1/2}$); it's why HMC/NUTS is the default in Stan and PyMC. Note the strong posterior correlation between $w_1$ and $w_2$ (from the correlated features): exactly what a naive approximation will get wrong.
+
+## 4. Variational inference and the Laplace approximation
+
+**Variational inference (VI)** turns integration into **optimisation**: choose a tractable family $q_\phi(\theta)$ (e.g. Gaussians) and maximise the **ELBO**
+$$ \mathcal L(\phi) = \mathbb E_{q}[\log p(\mathcal D, \theta)] - \mathbb E_q[\log q(\theta)] = \log p(\mathcal D) - \mathrm{KL}(q\,\Vert\,p(\theta\mid\mathcal D)), $$
+a lower bound on the evidence whose gap is the KL divergence to the true posterior. With the **reparameterisation trick** $\theta = \mu + \sigma\odot\epsilon$, $\epsilon\sim\mathcal N(0, I)$, the ELBO's gradient can be estimated by sampling and fed to any optimiser (this is how VAEs are trained, notebook 21). It's fast and scales to big models and data — but because it minimises $\mathrm{KL}(q\Vert p)$, it is **mode-seeking** and tends to **underestimate** uncertainty, especially with a **mean-field** (diagonal) $q$ on a correlated posterior.
+
+The **Laplace approximation** fits a Gaussian at the posterior mode, with covariance = inverse Hessian of $-\log\tilde p$ there.
+
+%%code
+Xt, yt = torch.tensor(Xlr), torch.tensor(ylr)
+def log_joint_t(w):                                                                        # w: (S, 2) samples
+    z = w @ Xt.T; return (yt * z - torch.nn.functional.softplus(z)).sum(1) - 0.5 * (w ** 2).sum(1) / 4
+def fit_vi(full_cov, steps=3000, S=64, seed=0):
+    torch.manual_seed(seed); mu = torch.zeros(2, requires_grad=True); log_sd = torch.full((2,), -1.0, requires_grad=True)
+    L_off = torch.zeros(1, requires_grad=True); opt = torch.optim.Adam([mu, log_sd, L_off], lr=0.02)
+    for _ in range(steps):
+        L = torch.diag(log_sd.exp()); L = L + (torch.tensor([[0., 0.], [1., 0.]]) * L_off if full_cov else 0)
+        eps = torch.randn(S, 2, dtype=torch.float64); w = mu.double() + eps @ L.double().T
+        elbo = log_joint_t(w).mean() + log_sd.sum()                                        # entropy of a Gaussian = Σ log sd + const
+        opt.zero_grad(); (-elbo).backward(); opt.step()
+    L = torch.diag(log_sd.exp()) + (torch.tensor([[0., 0.], [1., 0.]]) * L_off if full_cov else 0)
+    return mu.detach().numpy(), (L @ L.T).detach().numpy(), elbo.item()
+w_map = optimize.minimize(lambda w: -log_post(w), [0, 0], jac=lambda w: -grad_log_post(w)).x
+p_map = 1 / (1 + np.exp(-Xlr @ w_map)); H = Xlr.T @ (Xlr * (p_map * (1 - p_map))[:, None]) + np.eye(2) / 4; laplace_cov = np.linalg.inv(H)
+results = {"MCMC (HMC) — reference": (mcmc_mean, mcmc_cov), "Laplace at the mode": (w_map, laplace_cov)}
+for name, full in [("VI, mean-field Gaussian", False), ("VI, full-covariance Gaussian", True)]:
+    m_, C_, elbo = fit_vi(full); results[name] = (m_, C_)
+for name, (m_, C_) in results.items():
+    sd_ = np.sqrt(np.diag(C_))
+    print(f"{name:>30}: mean {m_.round(3)} | sd {sd_.round(3)} | correlation {C_[0, 1] / (sd_[0] * sd_[1]):+.2f}")
+
+%%md
+Laplace and full-covariance VI match the MCMC reference closely here (the posterior is nearly Gaussian). **Mean-field VI** gets the means right but, forced to ignore the strong correlation, **shrinks the marginal standard deviations** well below the truth — overconfident. That's the general pattern: VI is fast and scalable, MCMC is the gold standard when you can afford it, and the choice of variational family decides how much uncertainty you lose.
+
+## 5. Uncertainty for neural networks
+
+Exact Bayesian inference over millions of weights is out of reach, so practical methods approximate it:
+- **Deep ensembles** (Lakshminarayanan et al., 2017): train $M$ networks from different random initialisations; the spread of their predictions is the uncertainty. Simple and, empirically, among the best-calibrated methods.
+- **MC dropout** (Gal & Ghahramani, 2016): keep dropout on at test time and average many stochastic passes; interpretable as approximate VI.
+- Others: Laplace approximations on the last layer, SWAG, variational BNNs.
+
+The question: does each method become *less certain* in the gap and outside the data, as the GP did?
+
+%%code
+Xn_t = torch.tensor(x_tr[:, None], dtype=torch.float32); yn_t = torch.tensor(y_tr[:, None], dtype=torch.float32); Xg_t = torch.tensor(x_grid[:, None], dtype=torch.float32)
+def make_net(p_drop=0.0): return nn.Sequential(nn.Linear(1, 64), nn.Tanh(), nn.Dropout(p_drop), nn.Linear(64, 64), nn.Tanh(), nn.Dropout(p_drop), nn.Linear(64, 1))
+def train_net(net, seed, steps=2000):
+    torch.manual_seed(seed); opt = torch.optim.Adam(net.parameters(), 1e-2, weight_decay=1e-4)
+    for _ in range(steps): loss = ((net(Xn_t) - yn_t) ** 2).mean(); opt.zero_grad(); loss.backward(); opt.step()
+    return net
+ens = []
+for s in range(8): torch.manual_seed(s); ens.append(train_net(make_net(), s))
+with torch.no_grad(): ens_pred = torch.stack([m.eval()(Xg_t)[:, 0] for m in ens]).numpy()
+torch.manual_seed(0); dnet = train_net(make_net(0.2), 0); dnet.train()
+with torch.no_grad(): mc_pred = torch.stack([dnet(Xg_t)[:, 0] for _ in range(100)]).numpy()
+regions = {"with data": (np.abs(x_grid) > 0.9) & (np.abs(x_grid) < 1.9), "gap": (x_grid > -0.4) & (x_grid < 0.7), "beyond": np.abs(x_grid) > 2.1}
+mu_g, sd_g, _ = gp_posterior(x_tr, y_tr, x_grid, lambda A, B: rbf(A, B, ell, sf), noise); sd_g = np.sqrt(np.maximum(sd_g ** 2 - noise ** 2, 0))   # model (epistemic) part only
+print(f"{'method':>22} | " + " | ".join(f"{k:>10}" for k in regions) + "   (average predictive sd of the function, excluding observation noise)")
+for name, sdv in [("GP (reference)", sd_g), ("deep ensemble (8)", ens_pred.std(0)), ("MC dropout (p=0.2)", mc_pred.std(0))]:
+    print(f"{name:>22} | " + " | ".join(f"{sdv[m].mean():>10.3f}" for m in regions.values()))
+fig, ax = plt.subplots(1, 2, figsize=(10, 3))
+for a_, (name, P) in zip(ax, [("deep ensemble", ens_pred), ("MC dropout", mc_pred)]):
+    a_.plot(x_grid, P[:8].T, lw=0.6, alpha=0.7); a_.plot(x_tr, y_tr, "k.", ms=4); a_.plot(x_grid, f_true(x_grid), "k--", lw=0.8); a_.set_ylim(-4, 4); a_.set_title(name, fontsize=9)
+plt.tight_layout(); plt.show()
+
+%%md
+Compare with the GP, whose uncertainty rises sharply in the gap and beyond. The **ensemble** does become more uncertain away from the data — many times more in the gap than near it — but its absolute spread is far smaller than the GP's: eight networks trained on the same 24 points tend to agree with each other even where none of them has evidence. **MC dropout** here barely distinguishes the regions at all: its spread is dominated by the dropout noise itself, which is similar everywhere. Neither is a principled posterior, and the magnitudes depend on architecture, activation, weight decay, dropout rate and the number of members. Ensembles are usually the more reliable choice (and they also capture uncertainty about *which* solution the training found); MC dropout is cheap to add to an existing model. Either way, **check calibration on held-out and shifted data** before relying on the error bars.
+
+## 6. Bayesian optimisation
+
+How do you tune hyperparameters, or choose experiments, when each evaluation is expensive (hours of training, a lab run)? **Bayesian optimisation**:
+1. fit a **surrogate** model (usually a GP) to the evaluations so far;
+2. choose the next point by maximising an **acquisition function** that trades off exploitation (high predicted value) and exploration (high uncertainty) — e.g. **expected improvement** $\mathrm{EI}(x) = \mathbb E[\max(0, f_{best} - f(x))]$, which for a Gaussian prediction is $(f_{best} - \mu)\Phi(z) + \sigma\varphi(z)$ with $z = (f_{best} - \mu)/\sigma$ (for minimisation);
+3. evaluate, add to the data, repeat.
+
+Test on the 2-D **Branin** function (three global minima, value 0.398), with a budget of 30 evaluations, against random search and Optuna's TPE (a different, tree-structured density-based method).
+
+%%code
+def branin(x):
+    x1, x2 = 15 * x[..., 0] - 5, 15 * x[..., 1]                                             # inputs scaled to the unit square
+    return (x2 - 5.1 / (4 * np.pi ** 2) * x1 ** 2 + 5 / np.pi * x1 - 6) ** 2 + 10 * (1 - 1 / (8 * np.pi)) * np.cos(x1) + 10
+def rbf2(A, B, ell, sf): return sf ** 2 * np.exp(-0.5 * (((A[:, None] - B[None]) / ell) ** 2).sum(-1))
+def gp2(X, y, Xs, ell, sf, noise=1e-3):
+    K = rbf2(X, X, ell, sf) + noise * np.eye(len(X)); L = np.linalg.cholesky(K); a = linalg.cho_solve((L, True), y); Ks = rbf2(X, Xs, ell, sf)
+    v = linalg.solve_triangular(L, Ks, lower=True); return Ks.T @ a, np.sqrt(np.maximum(sf ** 2 - (v ** 2).sum(0), 1e-12))
+def fit_hypers(X, y):
+    def nll(lp):
+        ell, sf = np.exp(lp[:2]), np.exp(lp[2])
+        try:
+            K = rbf2(X, X, ell, sf) + 1e-3 * np.eye(len(X)); L = np.linalg.cholesky(K); a = linalg.cho_solve((L, True), y)
+            return 0.5 * y @ a + np.log(np.diag(L)).sum()
+        except np.linalg.LinAlgError: return 1e10
+    r = optimize.minimize(nll, np.log([0.3, 0.3, 1.0]), method="L-BFGS-B", bounds=[(-4, 1), (-4, 1), (-3, 3)]); return np.exp(r.x[:2]), np.exp(r.x[2])
+def bayes_opt(budget=30, n_init=5, seed=0):
+    r = np.random.default_rng(seed); X = r.random((n_init, 2)); y = branin(X)
+    cand = r.random((4000, 2))
+    while len(X) < budget:
+        ym, ys = y.mean(), y.std(); yn = (y - ym) / ys                                         # standardise targets
+        ell, sf = fit_hypers(X, yn); mu, sd = gp2(X, yn, cand, ell, sf)
+        z = (yn.min() - mu) / sd; ei = (yn.min() - mu) * stats.norm.cdf(z) + sd * stats.norm.pdf(z)
+        x_next = cand[np.argmax(ei)]; X = np.vstack([X, x_next]); y = np.r_[y, branin(x_next)]
+    return np.minimum.accumulate(y)
+def random_search(budget=30, seed=0): r = np.random.default_rng(seed); return np.minimum.accumulate(branin(r.random((budget, 2))))
+import warnings; warnings.filterwarnings("ignore", message="IProgress not found")
+import optuna, logging
+optuna.logging.set_verbosity(logging.WARNING)
+def tpe(budget=30, seed=0):
+    study = optuna.create_study(sampler=optuna.samplers.TPESampler(seed=seed, n_startup_trials=5))
+    study.optimize(lambda t: float(branin(np.array([t.suggest_float("a", 0, 1), t.suggest_float("b", 0, 1)]))), n_trials=budget)
+    return np.minimum.accumulate([t.value for t in study.trials])
+t0 = time.time(); curves = {name: np.array([f(seed=s) for s in range(10)]) for name, f in [("random search", random_search), ("TPE (Optuna)", tpe), ("GP + expected improvement (ours)", bayes_opt)]}
+for name, c in curves.items():
+    print(f"{name:>33}: best value after 10 / 20 / 30 evaluations (median of 10 runs): {np.median(c[:, 9]):6.2f} / {np.median(c[:, 19]):6.2f} / {np.median(c[:, 29]):6.3f}   (optimum 0.398)")
+print(f"({time.time() - t0:.0f} s)")
+for name, c in curves.items(): plt.plot(np.arange(1, 31), np.median(c, 0), label=name)
+plt.yscale("log"); plt.axhline(0.398, c="k", ls=":"); plt.xlabel("evaluations"); plt.ylabel("best value so far (median)"); plt.legend(fontsize=7); plt.show()
+
+%%md
+With the same budget, the GP-based optimiser homes in on a minimum far faster than random search, because every evaluation updates a model of the whole function and the acquisition function spends the next evaluation where improvement is most likely. TPE sits in between on this smooth 2-D problem; it shines in higher-dimensional, conditional, partly discrete spaces where GPs struggle, which is why it's a default in hyperparameter tools. Bayesian optimisation is best when evaluations are expensive and the dimension is modest (≲ 20).
+
+## Pitfalls
+- **Reporting a point estimate where decisions depend on risk**: use the predictive distribution.
+- **One MCMC chain, no diagnostics**: run several chains; report ESS and R-hat; discard burn-in.
+- **Mis-tuned random-walk step sizes**: aim for acceptance ~0.2–0.5, or use HMC/NUTS.
+- **Trusting mean-field VI's uncertainty**: it is typically too small.
+- **Exact GPs on large data**: $O(n^3)$; use sparse/approximate GPs.
+- **Fixing GP hyperparameters by hand**: fit them by marginal likelihood (with several restarts).
+- **Assuming neural-network uncertainty is calibrated**: measure it.
+- **Bayesian optimisation in high dimensions or with cheap evaluations**: random search or TPE may do as well at lower cost.
+
+## Exercises
+
+**1.** Fit the GP with a **Matérn-3/2** kernel instead of RBF (same marginal-likelihood fitting). Which has the higher log marginal likelihood on our data?
+
+**2.** Run Metropolis with step 0.25 for 1,000 draws instead of 6,000. What happens to ESS and R-hat?
+
+**3.** Replace expected improvement by pure exploitation (pick the point with the lowest predicted mean). How does the optimiser behave?
+
+%%code
+# Exercise 1
+def neg_lml_m(lp, X, y):
+    ell_, sf_, nz = np.exp(lp)
+    try: return -gp_posterior(X, y, X[:1], lambda A, B: matern32(A, B, ell_, sf_), nz)[2]
+    except np.linalg.LinAlgError: return 1e10
+bm = min((optimize.minimize(neg_lml_m, x0, args=(x_tr, y_tr), method="L-BFGS-B") for x0 in [np.log([0.3, 1, 0.1]), np.log([2, 1, 0.5])]), key=lambda r: r.fun)
+print(f"Ex 1: log marginal likelihood — RBF {-best.fun:.2f} | Matérn-3/2 {-bm.fun:.2f} (length scale {np.exp(bm.x[0]):.2f})")
+
+# Exercise 2
+short = np.array([metropolis(log_post, [0, 0], 1000, 0.25, seed=s)[0][200:] for s in range(4)])
+print(f"Ex 2: 800 kept draws per chain: ESS of w1 {np.mean([ess(d[:, 0]) for d in short]):.0f} per chain | R-hat {r_hat(short[:, :, 0]):.3f}")
+
+# Exercise 3
+def bayes_opt_greedy(budget=30, n_init=5, seed=0):
+    r = np.random.default_rng(seed); X = r.random((n_init, 2)); y = branin(X); cand = r.random((4000, 2))
+    while len(X) < budget:
+        yn = (y - y.mean()) / y.std(); e_, s_ = fit_hypers(X, yn); mu, _ = gp2(X, yn, cand, e_, s_)
+        x_next = cand[np.argmin(mu)]; X = np.vstack([X, x_next]); y = np.r_[y, branin(x_next)]
+    return np.minimum.accumulate(y), X
+g = [bayes_opt_greedy(seed=s) for s in range(10)]
+spread = np.median([np.linalg.norm(Xs[5:] - Xs[5:].mean(0), axis=1).mean() for _, Xs in g])
+print(f"Ex 3: exploitation only — best after 30 evaluations (median) {np.median([c[-1] for c, _ in g]):.3f} vs EI {np.median(curves['GP + expected improvement (ours)'][:, 29]):.3f} | "
+      f"its chosen points stay within {spread:.2f} of their mean (unit square), i.e. it keeps sampling one region")
+
+%%md
+## Key takeaways
+- Bayesian inference = prior × likelihood → posterior; predictions **average over parameters**, so uncertainty grows where data are scarce. Conjugate cases (Bayesian linear regression) are exact; the posterior mean is ridge regression.
+- **Gaussian processes**: priors over functions set by a kernel; exact posterior by Cholesky; hyperparameters by **marginal likelihood**; well-calibrated but $O(n^3)$.
+- **MCMC** samples the posterior from its unnormalised density; tune and **diagnose** (ESS, R-hat, several chains); **HMC/NUTS** use gradients and scale to many dimensions.
+- **VI** optimises the ELBO; fast and scalable; **mean-field underestimates uncertainty**. Laplace = Gaussian at the mode.
+- **Deep ensembles** and **MC dropout** give practical neural-network uncertainty — check calibration.
+- **Bayesian optimisation** (GP + expected improvement) finds good optima of expensive functions in few evaluations.
+
+**Interview track:** `Advanced_Topics_Notes.md` Part 2 · next: notebook 50 (trustworthy ML).

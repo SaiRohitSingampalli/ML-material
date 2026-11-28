@@ -1,0 +1,501 @@
+%%md
+# 43 · Digital Signal Processing — Sampling, Fourier, Filters, Spectrograms, Wavelets and Kalman Filters
+
+A **signal** is a quantity that changes over time (sound, an ECG, a sensor reading, a stock price) or space (an image row). **Digital signal processing (DSP)** is what you can do with it once it's a list of numbers: find which frequencies it contains, remove noise, detect a known pattern, compress it, track a moving object. It underpins speech recognition, audio, radar, communications, medical devices, and much of machine learning's feature engineering — a spectrogram is the input to most speech models, and a convolution layer is a learned filter.
+
+| Section | Topic |
+|---|---|
+| 1 | Sampling, the Nyquist rate, aliasing and quantisation |
+| 2 | Convolution and linear time-invariant (LTI) systems |
+| 3 | The discrete Fourier transform and the FFT |
+| 4 | Windowing and spectral leakage |
+| 5 | Filters: FIR and IIR, frequency response, the z-transform, poles and zeros |
+| 6 | The short-time Fourier transform and spectrograms |
+| 7 | Correlation and matched filters |
+| 8 | Resampling and anti-aliasing |
+| 9 | Wavelets |
+| 10 | Optimal filtering: Wiener and Kalman filters |
+
+Every method is written in 🐍 pure Python or 🔢 NumPy and checked against 📦 `scipy.signal`, `numpy.fft` or `PyWavelets`. Prerequisites: notebook 14 (complex numbers are explained below), notebook 12 (time series) helps.
+
+%%code
+import cmath, math, random, time
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy import signal
+plt.rcParams["figure.figsize"] = (6, 3.4)
+plt.rcParams["axes.grid"] = True; plt.rcParams["grid.alpha"] = 0.3
+rng = np.random.default_rng(0)
+
+%%md
+## 1. Sampling, aliasing and quantisation
+
+A continuous signal $x(t)$ becomes a digital one by **sampling** every $T_s$ seconds — at the **sampling rate** $f_s = 1/T_s$ — and **quantising** each sample to a finite number of levels.
+
+**The sampling theorem (Nyquist–Shannon).** A signal containing no frequencies above $f_{max}$ can be reconstructed exactly from samples taken at $f_s > 2 f_{max}$. Half the sampling rate, $f_s/2$, is the **Nyquist frequency**. A tone above it doesn't disappear — it **aliases**: it shows up as a false, lower frequency $|f - k f_s|$ for the integer $k$ that brings it into $[0, f_s/2]$. That's why wagon wheels appear to spin backwards in films, and why audio is low-pass filtered before it is sampled.
+
+%%code
+def alias_frequency(f, fs):
+    """Where a tone at f Hz appears after sampling at fs Hz."""
+    f = f % fs
+    return min(f, fs - f)
+
+fs = 10.0                                            # 10 samples per second → Nyquist frequency 5 Hz
+t_fine = np.linspace(0, 2, 2000); t_s = np.arange(0, 2, 1 / fs)
+f_true = 7.0
+plt.plot(t_fine, np.sin(2 * np.pi * f_true * t_fine), lw=0.8, label=f"true {f_true:.0f} Hz")
+plt.plot(t_fine, -np.sin(2 * np.pi * alias_frequency(f_true, fs) * t_fine), "--", label=f"alias {alias_frequency(f_true, fs):.0f} Hz")
+plt.plot(t_s, np.sin(2 * np.pi * f_true * t_s), "ko", ms=4, label=f"samples at {fs:.0f} Hz")
+plt.xlabel("time (s)"); plt.legend(fontsize=7, loc="upper right"); plt.title("A 7 Hz tone sampled at 10 Hz looks like 3 Hz"); plt.show()
+
+def dominant_frequency(x, fs):
+    spec = np.abs(np.fft.rfft(x)); return np.fft.rfftfreq(len(x), 1 / fs)[np.argmax(spec[1:]) + 1]
+for f in [3, 7, 13, 18]:
+    x = np.sin(2 * np.pi * f * np.arange(0, 20, 1 / fs))
+    print(f"a {f:>2} Hz tone sampled at {fs:.0f} Hz: measured {dominant_frequency(x, fs):.1f} Hz | predicted alias {alias_frequency(f, fs):.1f} Hz")
+
+%%md
+Above 5 Hz every tone lands on a wrong frequency, and once sampled there's no way to tell 3, 7 and 13 Hz apart. Aliasing can only be prevented **before** sampling (an analogue anti-aliasing filter), or before **downsampling** a digital signal (section 8).
+
+**Quantisation.** With $b$ bits, each sample is rounded to one of $2^b$ levels. The rounding error behaves like noise, and for a full-scale sine wave the signal-to-quantisation-noise ratio is approximately
+$$ \text{SQNR} \approx 6.02\,b + 1.76 \ \text{dB}: $$
+every extra bit buys about 6 dB (a factor of 2 in amplitude). CD audio uses 16 bits (≈ 98 dB).
+
+%%code
+def quantise(x, bits):
+    levels = 2 ** bits; step = 2 / levels                                   # signal assumed in [-1, 1)
+    return np.clip(np.round(x / step) * step, -1, 1 - step)
+def snr_db(clean, noisy): return 10 * np.log10(np.sum(clean ** 2) / np.sum((clean - noisy) ** 2))
+x = 0.999 * np.sin(2 * np.pi * 50.3 * np.arange(0, 1, 1 / 8000))
+for b in [4, 8, 12, 16]:
+    print(f"{b:>2} bits: measured SQNR {snr_db(x, quantise(x, b)):5.1f} dB | formula 6.02·b + 1.76 = {6.02 * b + 1.76:5.1f} dB")
+
+%%md
+## 2. Convolution and LTI systems
+
+A system is **linear** if scaling or adding inputs scales or adds the outputs, and **time-invariant** if delaying the input just delays the output. Every LTI system is completely described by its **impulse response** $h[n]$ — its output when the input is a single 1 at time 0 — and its output for any input is the **convolution**
+$$ y[n] = (x * h)[n] = \sum_k x[k]\, h[n-k]. $$
+Each input sample launches a scaled, shifted copy of $h$; the output is their sum. A moving average, an echo, a room's reverberation, a camera blur and a CNN filter are all convolutions.
+
+%%code
+def convolve_py(x, h):
+    """🐍 Full convolution: output length len(x) + len(h) - 1."""
+    y = [0.0] * (len(x) + len(h) - 1)
+    for i, xi in enumerate(x):
+        for j, hj in enumerate(h):
+            y[i + j] += xi * hj
+    return y
+x = [1, 2, 3, 0, 0, 1]; h = [0.5, 0.25, 0.25]
+print("🐍", [round(v, 3) for v in convolve_py(x, h)])
+print("🔢", np.round(np.convolve(x, h), 3).tolist())
+
+impulse = np.zeros(10); impulse[0] = 1
+print("response to an impulse = h itself:", np.convolve(impulse, h)[:3])
+a, b = rng.normal(size=50), rng.normal(size=50)
+print("linear:", np.allclose(np.convolve(2 * a + 3 * b, h), 2 * np.convolve(a, h) + 3 * np.convolve(b, h)),
+      "| time-invariant:", np.allclose(np.convolve(np.r_[np.zeros(5), a], h)[5:], np.convolve(a, h)))
+
+%%md
+**The convolution theorem.** Convolution in time is **multiplication in frequency**: $\mathcal F\{x * h\} = \mathcal F\{x\}\cdot\mathcal F\{h\}$. Using the FFT (section 3), convolving two length-$N$ signals costs $O(N\log N)$ instead of $O(N^2)$ — which is how long filters, reverb and large-kernel image blurs are computed in practice.
+
+%%code
+def fft_convolve(x, h):
+    n = len(x) + len(h) - 1; nfft = 1 << (n - 1).bit_length()                 # next power of two
+    return np.fft.irfft(np.fft.rfft(x, nfft) * np.fft.rfft(h, nfft), nfft)[:n]
+for n in [1_000, 10_000, 100_000]:
+    x, h = rng.normal(size=n), rng.normal(size=n)
+    t0 = time.perf_counter(); y1 = np.convolve(x, h); t1 = time.perf_counter(); y2 = fft_convolve(x, h); t2 = time.perf_counter()
+    print(f"N = {n:>7,}: direct {1e3 * (t1 - t0):8.1f} ms | FFT {1e3 * (t2 - t1):6.1f} ms | same result: {np.allclose(y1, y2)}")
+
+%%md
+## 3. The discrete Fourier transform and the FFT
+
+Any signal of $N$ samples can be written as a sum of $N$ sinusoids at the frequencies $k f_s / N$, $k = 0, \dots, N-1$. The **discrete Fourier transform** finds each one's amplitude and phase:
+$$ X[k] = \sum_{n=0}^{N-1} x[n]\, e^{-2\pi i\, kn/N}. $$
+A complex number $X[k] = |X[k]| e^{i\phi}$ stores both: $|X[k]|$ is how much of frequency $k$ is present, $\phi$ is its phase (its shift in time). $e^{i\theta} = \cos\theta + i\sin\theta$ is just a point on the unit circle, so each term measures how well $x$ lines up with a cosine and a sine at that frequency.
+
+Computed directly, that's $N^2$ multiplications. The **fast Fourier transform** (Cooley–Tukey, 1965) splits the sum into even and odd samples, each a DFT of half the size, and recurses: $O(N \log N)$. For a million samples that's ~50,000× fewer operations.
+
+%%code
+def dft_py(x):
+    """🐍 The definition, O(N²)."""
+    N = len(x)
+    return [sum(x[n] * cmath.exp(-2j * math.pi * k * n / N) for n in range(N)) for k in range(N)]
+def dft_np(x):
+    """🔢 The same as a matrix–vector product."""
+    N = len(x); n = np.arange(N); return np.exp(-2j * np.pi * np.outer(n, n) / N) @ x
+def fft_py(x):
+    """🐍 Recursive radix-2 Cooley–Tukey FFT (len(x) must be a power of two)."""
+    N = len(x)
+    if N == 1: return list(x)
+    even, odd = fft_py(x[0::2]), fft_py(x[1::2])
+    tw = [cmath.exp(-2j * math.pi * k / N) * odd[k] for k in range(N // 2)]
+    return [even[k] + tw[k] for k in range(N // 2)] + [even[k] - tw[k] for k in range(N // 2)]
+x = rng.normal(size=256)
+print("all four agree:", np.allclose(dft_py(list(x)), np.fft.fft(x)), np.allclose(dft_np(x), np.fft.fft(x)), np.allclose(fft_py(list(x)), np.fft.fft(x)))
+for N in [256, 1024]:
+    x = rng.normal(size=N)
+    t0 = time.perf_counter(); dft_np(x); t1 = time.perf_counter(); fft_py(list(x)); t2 = time.perf_counter(); np.fft.fft(x); t3 = time.perf_counter()
+    print(f"N = {N:>5}: NumPy matrix DFT {1e3 * (t1 - t0):6.1f} ms | 🐍 FFT {1e3 * (t2 - t1):6.1f} ms | numpy.fft {1e3 * (t3 - t2):6.3f} ms")
+
+%%md
+### Reading a spectrum
+For a real signal the spectrum is symmetric, so `rfft` returns only the frequencies $0 \dots f_s/2$. The spacing between frequency bins — the **frequency resolution** — is $\Delta f = f_s / N = 1 / (\text{duration})$: to tell apart two tones 1 Hz apart you need at least about one second of signal, whatever the sampling rate.
+
+%%code
+fs = 1000; t = np.arange(0, 1, 1 / fs)
+x = 1.0 * np.sin(2 * np.pi * 50 * t) + 0.5 * np.sin(2 * np.pi * 120 * t + 1.0) + 0.3 * rng.normal(size=len(t))
+X = np.fft.rfft(x); freqs = np.fft.rfftfreq(len(x), 1 / fs); amp = 2 * np.abs(X) / len(x)        # scale so a sine of amplitude A shows as A
+plt.plot(freqs, amp); plt.xlim(0, 200); plt.xlabel("frequency (Hz)"); plt.ylabel("amplitude"); plt.title("Two tones hidden in noise"); plt.show()
+for f0 in [50, 120]:
+    k = np.argmin(np.abs(freqs - f0)); print(f"{f0} Hz: amplitude {amp[k]:.2f}, phase {np.angle(X[k]):+.2f} rad")
+print(f"frequency resolution: {freqs[1]:.1f} Hz (1 s of signal)")
+for dur in [0.5, 2.0]:
+    tt = np.arange(0, dur, 1 / fs); xx = np.sin(2 * np.pi * 100 * tt) + np.sin(2 * np.pi * 101.5 * tt)
+    a_ = np.abs(np.fft.rfft(xx, 16 * len(xx))); ff = np.fft.rfftfreq(16 * len(xx), 1 / fs)
+    at = lambda f0: a_[np.argmin(np.abs(ff - f0))]
+    dip = at(100.75) / min(at(100), at(101.5))                                        # spectrum halfway between the tones, relative to the peaks
+    print(f"tones at 100 and 101.5 Hz, {dur} s of signal (resolution {1 / dur:.1f} Hz): dip between them {dip:.2f} → {'two peaks' if dip < 0.7 else 'one merged peak'}")
+
+%%md
+In the time domain the tones are invisible under the noise; in the spectrum they are two sharp peaks with the right amplitudes. And with half a second of signal, tones 1.5 Hz apart merge into one peak — zero-padding the FFT (we used 16×) makes the plot smoother but **cannot** add resolution; only a longer recording can.
+
+## 4. Windowing and spectral leakage
+
+The DFT treats the $N$ samples as one period of an infinitely repeating signal. If a tone doesn't complete a whole number of cycles in the window, the repetition has a jump at the seam, and the tone's energy **leaks** into every other frequency bin. Multiplying the signal by a **window** that tapers to zero at both ends (Hann, Hamming, Blackman…) removes the jump: leakage far from the peak drops dramatically, at the cost of a slightly wider peak.
+
+Where it matters: detecting a **weak** tone next to a **strong** one.
+
+%%code
+fs, N = 1000, 1000; t = np.arange(N) / fs
+x = np.sin(2 * np.pi * 100.5 * t) + 0.001 * np.sin(2 * np.pi * 150 * t)              # strong tone between bins; a tone 60 dB weaker
+def hann_py(N): return [0.5 - 0.5 * math.cos(2 * math.pi * n / (N - 1)) for n in range(N)]
+print("our Hann window matches scipy:", np.allclose(hann_py(N), signal.windows.hann(N, sym=True)))
+fig, ax = plt.subplots()
+for name, w in [("rectangular (no window)", np.ones(N)), ("Hann", signal.windows.hann(N)), ("Blackman", signal.windows.blackman(N))]:
+    spec = 20 * np.log10(np.abs(np.fft.rfft(x * w)) / np.abs(np.fft.rfft(x * w)).max() + 1e-12); f = np.fft.rfftfreq(N, 1 / fs)
+    ax.plot(f, spec, lw=0.8, label=name)
+    floor_near_150 = np.median(spec[(f > 140) & (f < 160) & (np.abs(f - 150) > 2)]); weak = spec[np.argmin(np.abs(f - 150))]
+    print(f"{name:>24}: leakage floor around 150 Hz {floor_near_150:6.1f} dB | weak tone {weak:6.1f} dB → {'visible' if weak > floor_near_150 + 10 else 'buried'}")
+ax.set_xlim(50, 200); ax.set_ylim(-140, 5); ax.set_xlabel("frequency (Hz)"); ax.set_ylabel("dB"); ax.legend(fontsize=7); ax.set_title("Leakage hides a weak tone"); plt.show()
+
+%%md
+Without a window, the strong tone's leakage sits far above the weak tone and hides it; a Hann or Blackman window pushes the leakage down far enough to reveal it. Rule of thumb: **always window** before an FFT of real-world data (Hann is the usual default); the rectangular window is only right when the signal is exactly periodic in the frame.
+
+## 5. Filters
+
+A **filter** changes a signal's frequency content: a **low-pass** filter keeps slow variations and removes fast ones (smoothing, anti-aliasing), a **high-pass** filter removes slow drift, a **band-pass** filter keeps one band (e.g. the 0.5–40 Hz of an ECG), a **notch** removes one frequency (mains hum at 50/60 Hz).
+
+Two families, by the shape of the difference equation $y[n] = \sum_k b_k\, x[n-k] - \sum_{k\ge1} a_k\, y[n-k]$:
+| | **FIR** (finite impulse response) | **IIR** (infinite impulse response) |
+|---|---|---|
+| uses | only past **inputs** ($a_k = 0$) | past inputs **and outputs** (feedback) |
+| stability | always stable | stable only if all poles are inside the unit circle |
+| phase | can be exactly **linear** (no shape distortion) | non-linear phase (use `filtfilt` offline for zero phase) |
+| cost | many taps for a sharp cut-off | very sharp with few coefficients |
+
+### FIR design by the window method (🐍 → 📦)
+The ideal low-pass filter's impulse response is a **sinc**, $h[n] = 2f_c\,\mathrm{sinc}(2 f_c n)$ — infinitely long. Truncate it to $M$ taps and multiply by a window (section 4 again) to control the ripples.
+
+%%code
+def fir_lowpass_py(num_taps, cutoff, fs):
+    """🐍 Windowed-sinc FIR low-pass (Hamming window), normalised to unit gain at 0 Hz."""
+    fc = cutoff / fs; m = (num_taps - 1) / 2; h = []
+    for n in range(num_taps):
+        k = n - m
+        ideal = 2 * fc if k == 0 else math.sin(2 * math.pi * fc * k) / (math.pi * k)
+        h.append(ideal * (0.54 - 0.46 * math.cos(2 * math.pi * n / (num_taps - 1))))
+    s = sum(h); return [v / s for v in h]
+fs = 1000
+h_ours = np.array(fir_lowpass_py(101, 50, fs)); h_scipy = signal.firwin(101, 50, fs=fs, window="hamming")
+print("our FIR matches scipy.signal.firwin:", np.allclose(h_ours, h_scipy, atol=1e-10))
+for taps in [21, 101, 401]:
+    w, H = signal.freqz(signal.firwin(taps, 50, fs=fs), worN=4096, fs=fs); H_db = 20 * np.log10(np.abs(H) + 1e-12)
+    plt.plot(w, H_db, lw=0.8, label=f"{taps} taps")
+    print(f"{taps:>3} taps: gain at 40 Hz {H_db[np.argmin(np.abs(w - 40))]:6.1f} dB | at 70 Hz {H_db[np.argmin(np.abs(w - 70))]:6.1f} dB | at 150 Hz {H_db[np.argmin(np.abs(w - 150))]:6.1f} dB")
+plt.axvline(50, c="gray", ls=":"); plt.xlim(0, 250); plt.ylim(-100, 5); plt.xlabel("frequency (Hz)"); plt.ylabel("gain (dB)")
+plt.legend(fontsize=7); plt.title("FIR low-pass at 50 Hz: more taps, sharper"); plt.show()
+
+%%md
+More taps give a sharper transition and deeper stop-band — and more computation and delay (a linear-phase FIR delays the signal by $(M-1)/2$ samples).
+
+### IIR filters, the z-transform, poles and zeros
+The **z-transform** turns the difference equation into a ratio of polynomials, the **transfer function**
+$$ H(z) = \frac{b_0 + b_1 z^{-1} + \dots}{1 + a_1 z^{-1} + \dots}. $$
+Its roots on top are **zeros** (frequencies the filter kills) and its roots below are **poles** (frequencies it amplifies). The frequency response is $H$ evaluated on the unit circle, $z = e^{i\omega}$. A filter is **stable** exactly when every pole lies **inside** the unit circle; a pole outside makes the output grow without bound.
+
+A **Butterworth** filter is maximally flat in the pass band; order 4 already gives a sharp cut-off with 10 coefficients, where an FIR needed ~100 taps.
+
+%%code
+def lfilter_py(b, a, x):
+    """🐍 Direct-form difference equation y[n] = (Σ b_k x[n-k] − Σ_{k≥1} a_k y[n-k]) / a_0."""
+    y = []
+    for n in range(len(x)):
+        acc = sum(b[k] * x[n - k] for k in range(len(b)) if n - k >= 0)
+        acc -= sum(a[k] * y[n - k] for k in range(1, len(a)) if n - k >= 0)
+        y.append(acc / a[0])
+    return y
+b, a = signal.butter(4, 50, fs=fs)                                                # 4th-order Butterworth low-pass at 50 Hz
+x = rng.normal(size=2000)
+print(f"Butterworth order 4: {len(b) + len(a)} coefficients | our lfilter matches scipy: {np.allclose(lfilter_py(b, a, x), signal.lfilter(b, a, x))}")
+z, p, k = signal.tf2zpk(b, a)
+print("pole magnitudes:", np.round(np.abs(p), 3), "→ stable" if np.all(np.abs(p) < 1) else "→ UNSTABLE")
+w, H = signal.freqz(b, a, worN=4096, fs=fs); H_db = 20 * np.log10(np.abs(H) + 1e-12)
+print(f"gain at 40 Hz {H_db[np.argmin(np.abs(w - 40))]:.1f} dB | 50 Hz {H_db[np.argmin(np.abs(w - 50))]:.1f} dB (the −3 dB cut-off) | 150 Hz {H_db[np.argmin(np.abs(w - 150))]:.1f} dB")
+
+fig, ax = plt.subplots(1, 2, figsize=(9, 3.4))
+th = np.linspace(0, 2 * np.pi, 200); ax[0].plot(np.cos(th), np.sin(th), "k", lw=0.5)
+ax[0].plot(z.real, z.imag, "o", mfc="none", label="zeros"); ax[0].plot(p.real, p.imag, "x", label="poles"); ax[0].set_aspect("equal"); ax[0].legend(fontsize=7); ax[0].set_title("pole–zero plot")
+for name, aa in [("stable: pole at 0.9", [1, -0.9]), ("unstable: pole at 1.05", [1, -1.05])]:
+    ax[1].plot(signal.lfilter([1], aa, np.r_[1, np.zeros(60)]), label=name)
+ax[1].set_yscale("log"); ax[1].set_title("impulse responses"); ax[1].legend(fontsize=7); plt.tight_layout(); plt.show()
+
+%%md
+The pole at 0.9 gives a response that decays like $0.9^n$; the pole at 1.05 gives one that grows like $1.05^n$ — feedback with a pole outside the unit circle runs away. That's also why high-order IIR filters are implemented as cascades of second-order sections (`signal.sosfilt`): rounding errors in a single high-order polynomial can push poles outside.
+
+### Phase: causal filtering delays, `filtfilt` doesn't
+A causal filter can only use the past, so it delays the signal (and an IIR filter delays different frequencies by different amounts). Offline, you can run the filter forward and then backward (`filtfilt`): the delays cancel, giving **zero phase** and twice the attenuation.
+
+%%code
+fs = 500; t = np.arange(0, 2, 1 / fs)
+clean = np.sin(2 * np.pi * 2 * t) + 0.5 * np.sin(2 * np.pi * 5 * t)
+noisy = clean + 0.4 * rng.normal(size=len(t)) + 0.8 * np.sin(2 * np.pi * 50 * t)        # broadband noise + 50 Hz mains hum
+sos = signal.butter(4, 15, fs=fs, output="sos")
+causal, zero_phase = signal.sosfilt(sos, noisy), signal.sosfiltfilt(sos, noisy)
+def lag_samples(a, b):
+    c = np.correlate(a - a.mean(), b - b.mean(), "full"); return np.argmax(c) - (len(b) - 1)
+for name, y in [("noisy input", noisy), ("causal low-pass (sosfilt)", causal), ("zero-phase (sosfiltfilt)", zero_phase)]:
+    print(f"{name:>27}: SNR {snr_db(clean[100:-100], y[100:-100]):5.1f} dB | delay vs clean {lag_samples(y, clean) / fs * 1e3:5.1f} ms")
+b_notch, a_notch = signal.iirnotch(50, Q=30, fs=fs)
+print(f"{'50 Hz notch only':>27}: SNR {snr_db(clean[100:-100], signal.filtfilt(b_notch, a_notch, noisy)[100:-100]):5.1f} dB (removes the hum, keeps the broadband noise)")
+plt.plot(t[:400], noisy[:400], lw=0.5, alpha=0.5, label="noisy"); plt.plot(t[:400], causal[:400], label="causal (delayed)")
+plt.plot(t[:400], zero_phase[:400], label="zero-phase"); plt.plot(t[:400], clean[:400], "k--", lw=0.8, label="clean"); plt.legend(fontsize=7); plt.show()
+
+%%md
+## 6. The short-time Fourier transform and spectrograms
+
+A single FFT tells you *which* frequencies a signal contains, not *when*. The **STFT** slides a window along the signal and takes an FFT of each frame; the magnitudes, stacked side by side, form a **spectrogram** (time × frequency). It is the standard representation of sound — the input to most speech and audio models (the speech notebook in a later batch adds the mel scale and MFCCs).
+
+The **time–frequency trade-off** is unavoidable (it's the uncertainty principle of Fourier analysis): long windows give sharp frequency resolution but blur *when* things happen; short windows locate events in time but blur frequency.
+
+%%code
+def stft_np(x, n_fft=256, hop=64):
+    """🔢 Hann-windowed STFT: frames × (n_fft/2 + 1) complex spectrum."""
+    w = np.hanning(n_fft + 1)[:-1]                                                 # periodic Hann, as scipy uses
+    frames = np.stack([x[i:i + n_fft] * w for i in range(0, len(x) - n_fft + 1, hop)])
+    return np.fft.rfft(frames, axis=1)
+fs = 8000; t = np.arange(0, 2, 1 / fs)
+chirp = signal.chirp(t, f0=200, t1=2, f1=3000)                                    # frequency rises from 200 to 3000 Hz
+click = np.zeros_like(t); click[int(1.2 * fs):int(1.2 * fs) + 20] = 3.0          # a 2.5 ms click at t = 1.2 s
+x = chirp + click + np.sin(2 * np.pi * 1000 * t) * (t < 0.6)                      # plus a 1 kHz tone for the first 0.6 s
+S_ours = stft_np(x, 256, 64)
+_, _, S_sp = signal.stft(x, fs=fs, window="hann", nperseg=256, noverlap=192, boundary=None, padded=False)
+print("our STFT matches scipy (up to scipy's window normalisation):", np.allclose(np.abs(S_ours.T) / np.abs(S_ours).max(), np.abs(S_sp) / np.abs(S_sp).max(), atol=1e-6))
+fig, ax = plt.subplots(1, 2, figsize=(10, 3.4))
+for a_, n_fft in zip(ax, [64, 1024]):
+    f, tt, S = signal.stft(x, fs=fs, nperseg=n_fft, noverlap=n_fft * 3 // 4)
+    a_.pcolormesh(tt, f, 20 * np.log10(np.abs(S) + 1e-6), shading="auto", vmin=-60)
+    a_.set_title(f"window {n_fft} samples = {n_fft / fs * 1e3:.0f} ms"); a_.set_xlabel("time (s)"); a_.set_ylabel("Hz")
+    print(f"window {n_fft:>4}: frequency resolution {fs / n_fft:6.1f} Hz | time resolution {n_fft / fs * 1e3:5.1f} ms")
+plt.tight_layout(); plt.show()
+
+%%md
+With the short window the click at 1.2 s is a sharp vertical line but the 1 kHz tone is a thick smear; with the long window the tone is a thin line and the click is smeared across 128 ms. Choose the window for what you need to see — speech systems typically use 20–30 ms frames with 10 ms hops.
+
+## 7. Correlation and matched filters
+
+**Cross-correlation** slides one signal along another and measures similarity at each lag: $r_{xy}[\ell] = \sum_n x[n]\, y[n+\ell]$. It finds **delays** (the lag of the peak) and detects **known patterns**. The **matched filter** — correlating with the known pulse — is the optimal linear detector of a known signal in white noise (it maximises SNR at the peak); it's how radar, sonar, GPS and wireless receivers find their signals. **Autocorrelation** (a signal with itself) reveals periodicity.
+
+%%code
+fs = 1000; pulse_t = np.arange(0, 0.3, 1 / fs)
+pulse = signal.chirp(pulse_t, 20, pulse_t[-1], 200) * np.hanning(len(pulse_t))        # a known 300 ms chirp "ping"
+noise_sigma = 1.0; rx = noise_sigma * rng.normal(size=4000)
+true_delays = [500, 1700, 3100]
+for d in true_delays: rx[d:d + len(pulse)] += pulse                                   # three echoes, buried in noise
+mf = signal.correlate(rx, pulse, mode="valid")
+threshold = 5 * noise_sigma * np.linalg.norm(pulse)                                   # 5 standard deviations of the output on noise alone
+found = sorted(signal.find_peaks(np.abs(mf), height=threshold, distance=len(pulse))[0].tolist())
+print(f"echo SNR per sample: {10 * np.log10(np.mean(pulse ** 2) / noise_sigma ** 2):.1f} dB (invisible by eye)")
+print(f"true delays {true_delays} | matched-filter detections {found}")
+print(f"processing gain: peak / noise-only standard deviation ≈ {np.linalg.norm(pulse) / noise_sigma:.1f} (√(pulse energy) / σ)")
+fig, ax = plt.subplots(2, 1, figsize=(7, 4), sharex=True)
+ax[0].plot(rx, lw=0.4); ax[0].set_title("received signal"); ax[1].plot(np.abs(mf), lw=0.6); ax[1].set_title("matched-filter output"); plt.tight_layout(); plt.show()
+
+beats = np.zeros(5000); beats[::417] = 1; beats = np.convolve(beats, np.hanning(30), "same") + 0.3 * rng.normal(size=5000)
+ac = signal.correlate(beats - beats.mean(), beats - beats.mean(), mode="full")[len(beats) - 1:]
+period = np.argmax(ac[100:]) + 100
+print(f"\nheartbeat-like signal: autocorrelation peak at lag {period} samples (true period 417)")
+
+%%md
+Each echo is weaker than the noise in every sample, so nothing is visible in the raw signal; but the matched filter adds up the whole 300-sample pulse coherently while the noise adds up incoherently, so the peaks stand several standard deviations above the noise at the right delays. Longer pulses mean more processing gain — the reason radar uses long chirps.
+
+## 8. Resampling and anti-aliasing
+
+Reducing the sampling rate (**decimation**) by keeping every $M$-th sample lowers the Nyquist frequency to $f_s / 2M$, so anything above it **aliases** (section 1). The cure is to low-pass filter first. Increasing the rate (**interpolation**) inserts samples and low-pass filters to remove the spectral images. `scipy.signal.resample_poly` does both, by a rational factor $L/M$.
+
+%%code
+fs = 8000; t = np.arange(0, 1, 1 / fs)
+x = np.sin(2 * np.pi * 300 * t) + 0.5 * np.sin(2 * np.pi * 3100 * t)                  # 3.1 kHz component is above the new Nyquist (1 kHz)
+M = 4; fs_new = fs / M
+naive = x[::M]
+proper = signal.decimate(x, M, ftype="fir", zero_phase=True)
+for name, y in [("keep every 4th sample", naive), ("low-pass then decimate", proper)]:
+    spec = np.abs(np.fft.rfft(y * np.hanning(len(y)))); f = np.fft.rfftfreq(len(y), 1 / fs_new)
+    peaks = f[signal.find_peaks(spec, height=0.1 * spec.max())[0]]
+    print(f"{name:>23}: tones found at {np.round(peaks).astype(int).tolist()} Hz (alias of 3100 Hz at fs={fs_new:.0f}: {alias_frequency(3100, fs_new):.0f} Hz)")
+y_up = signal.resample_poly(proper, up=3, down=2)
+print(f"resample_poly 3/2: {len(proper)} samples at {fs_new:.0f} Hz → {len(y_up)} samples at {fs_new * 1.5:.0f} Hz")
+
+%%md
+Naive decimation produces a fake tone at 900 Hz that was never in the signal; filtering first removes the 3.1 kHz component cleanly. The same mistake happens with images (shrinking without blurring causes moiré, notebook 44) and in CNNs (strided convolution without blurring is not shift-invariant).
+
+## 9. Wavelets
+
+Fourier basis functions (sines) last forever, so a sudden event spreads across all frequencies. **Wavelets** are short oscillations that are scaled and shifted: small scales capture fine, brief detail; large scales capture slow trends. The **discrete wavelet transform** splits a signal repeatedly into a smooth **approximation** (low-pass, downsampled) and **details** (high-pass, downsampled) — $O(N)$, and localised in both time and frequency.
+
+The simplest is the **Haar** wavelet: averages and differences of neighbouring pairs.
+
+%%code
+def haar_dwt_py(x, levels):
+    """🐍 Orthonormal Haar DWT. Returns [approximation, details_coarsest, ..., details_finest] (PyWavelets' order)."""
+    a, details = list(x), []
+    for _ in range(levels):
+        s = 1 / math.sqrt(2)
+        approx = [(a[2 * i] + a[2 * i + 1]) * s for i in range(len(a) // 2)]
+        detail = [(a[2 * i] - a[2 * i + 1]) * s for i in range(len(a) // 2)]
+        details.insert(0, detail); a = approx
+    return [a] + details
+import pywt
+x = rng.normal(size=64)
+ours = haar_dwt_py(x, 3); ref = pywt.wavedec(x, "haar", level=3)
+print("our Haar DWT matches PyWavelets:", all(np.allclose(o, r) for o, r in zip(ours, ref)), "| sizes:", [len(c) for c in ours])
+
+%%md
+### Denoising: wavelets keep the edges that low-pass filters blur
+A piecewise signal (steps and ramps) plus noise. Low-pass filtering removes noise but rounds off the jumps. **Wavelet shrinkage** (Donoho & Johnstone, 1994) transforms, sets small detail coefficients to zero (they are mostly noise), and transforms back; the large coefficients at the jumps survive, so edges stay sharp. The "universal" threshold is $\sigma\sqrt{2\ln N}$, with $\sigma$ estimated from the finest details.
+
+%%code
+N = 2048; tt = np.linspace(0, 1, N)
+clean = np.piecewise(tt, [tt < 0.25, (tt >= 0.25) & (tt < 0.5), (tt >= 0.5) & (tt < 0.75), tt >= 0.75],
+                     [0.0, 4.0, lambda v: 8 * (v - 0.5), -2.0]) + np.sin(2 * np.pi * 3 * tt)
+noisy = clean + 0.6 * rng.normal(size=N)
+def wavelet_denoise(x, wavelet="db4", level=6):
+    coeffs = pywt.wavedec(x, wavelet, level=level)
+    sigma = np.median(np.abs(coeffs[-1])) / 0.6745                                    # robust noise estimate from the finest scale
+    thr = sigma * np.sqrt(2 * np.log(len(x)))
+    return pywt.waverec([coeffs[0]] + [pywt.threshold(c, thr, mode="soft") for c in coeffs[1:]], wavelet)[: len(x)]
+results = {"noisy": noisy, "wavelet shrinkage (db4)": wavelet_denoise(noisy), "Haar shrinkage": wavelet_denoise(noisy, "haar")}
+for cutoff in [10, 30]:
+    results[f"Butterworth low-pass {cutoff} Hz"] = signal.sosfiltfilt(signal.butter(4, cutoff, fs=N, output="sos"), noisy)
+edges = np.zeros(N, bool)
+for e in [0.25, 0.5, 0.75]: edges[np.abs(tt - e) < 0.01] = True
+for name, y in results.items():
+    print(f"{name:>27}: SNR {snr_db(clean, y):5.1f} dB | error near the jumps {np.sqrt(np.mean((y - clean)[edges] ** 2)):.2f} | elsewhere {np.sqrt(np.mean((y - clean)[~edges] ** 2)):.2f}")
+
+%%md
+Three things to read off the table:
+- The **low-pass filters** smooth uniformly: a low cut-off removes noise but its error at the jumps is the worst of all; a higher cut-off keeps more noise.
+- **Haar shrinkage** is best overall *and* at the jumps: Haar wavelets are themselves little steps, so a step needs only a few large coefficients and survives thresholding intact.
+- The smoother **db4** wavelet is best on the smooth parts, but **rings** next to each jump (pseudo-Gibbs oscillations) — its error there is even above the noisy input's. "Cycle spinning" (averaging the result over shifted copies) is the standard fix.
+
+The lesson: shrinkage adapts to where the signal changes, and the wavelet should resemble the features you want to keep. Wavelets are also the basis of JPEG 2000 image compression and are widely used for ECG/EEG analysis.
+
+## 10. Optimal filtering: Wiener and Kalman
+
+### The Wiener filter
+If you know (or can estimate) the power spectra of the signal $S(f)$ and of the noise $N(f)$, the linear filter that minimises the mean squared error is
+$$ G(f) = \frac{S(f)}{S(f) + N(f)}: $$
+keep frequencies where the signal dominates, suppress those where noise dominates. It's the principled version of "choose a cut-off".
+
+%%code
+fs = 1000; t = np.arange(0, 4, 1 / fs)
+clean = signal.sosfiltfilt(signal.butter(2, 8, fs=fs, output="sos"), rng.normal(size=len(t))) * 6      # a random low-frequency signal
+noise = 0.5 * rng.normal(size=len(t)); noisy = clean + noise
+f, S_sig = signal.welch(clean, fs, nperseg=1024); _, S_noise = signal.welch(noise, fs, nperseg=1024)      # spectra estimated by Welch's method
+G = S_sig / (S_sig + S_noise)
+Gfull = np.interp(np.fft.rfftfreq(len(noisy), 1 / fs), f, G)
+wiener = np.fft.irfft(np.fft.rfft(noisy) * Gfull, len(noisy))
+print(f"noisy SNR {snr_db(clean, noisy):.1f} dB → Wiener {snr_db(clean, wiener):.1f} dB")
+for c in [4, 8, 20, 60]:
+    print(f"   Butterworth low-pass at {c:>2} Hz: {snr_db(clean, signal.sosfiltfilt(signal.butter(4, c, fs=fs, output='sos'), noisy)):.1f} dB")
+
+%%md
+The Wiener filter matches the best of the four hand-picked cut-offs (within about half a decibel) without any search — and is far above a badly chosen one. It needs the spectra, which in practice are estimated from noise-only segments or a model.
+
+### The Kalman filter
+For signals that come from a **dynamical system** — a moving object, a battery's charge, a drone's attitude — the **Kalman filter** (1960) is the optimal recursive estimator when the dynamics are linear and the noise Gaussian. It keeps a state estimate $\hat x$ and its uncertainty $P$ and alternates two steps:
+- **predict**: $\hat x \leftarrow F\hat x$, $\ P \leftarrow FPF^\top + Q$ (the model moves the state; uncertainty grows by the process noise $Q$);
+- **update** with a measurement $z$: gain $K = PH^\top(HPH^\top + R)^{-1}$, $\ \hat x \leftarrow \hat x + K(z - H\hat x)$, $\ P \leftarrow (I - KH)P$ (blend prediction and measurement, weighted by their uncertainties; $R$ is the measurement noise).
+
+Track an object moving at a roughly constant velocity from noisy position readings; the state is (position, velocity), and velocity is never measured.
+
+%%code
+def kalman_cv(zs, dt=1.0, q=0.01, r=4.0):
+    """🔢 Constant-velocity Kalman filter. zs: noisy positions. Returns estimated positions and velocities."""
+    F = np.array([[1, dt], [0, 1]]); H = np.array([[1.0, 0.0]])
+    Q = q * np.array([[dt ** 3 / 3, dt ** 2 / 2], [dt ** 2 / 2, dt]]); R = np.array([[r]])
+    x = np.array([zs[0], 0.0]); P = np.eye(2) * 100; out = []
+    for z in zs:
+        x = F @ x; P = F @ P @ F.T + Q                                                 # predict
+        K = P @ H.T @ np.linalg.inv(H @ P @ H.T + R)                                   # gain
+        x = x + (K @ (np.array([z]) - H @ x)); P = (np.eye(2) - K @ H) @ P             # update
+        out.append(x.copy())
+    return np.array(out)
+n = 200; vel = 1.0 + np.cumsum(0.1 * rng.normal(size=n)); pos = np.cumsum(vel)            # slowly varying speed
+zs = pos + 2.0 * rng.normal(size=n)                                                     # measurement noise σ = 2
+est = kalman_cv(zs, q=0.01, r=4.0)
+centred_ma = np.convolve(zs, np.ones(9) / 9, mode="same")                               # uses 4 FUTURE samples
+trailing_ma = np.convolve(zs, np.ones(9) / 9, mode="full")[:n]                           # causal: only the past 9 samples
+rmse = lambda a, b: np.sqrt(np.mean((a[20:-20] - b[20:-20]) ** 2))
+print(f"position error — raw {rmse(zs, pos):.2f} | Kalman (causal) {rmse(est[:, 0], pos):.2f} | trailing 9-point average (causal) {rmse(trailing_ma, pos):.2f} "
+      f"| centred 9-point average (uses the future) {rmse(centred_ma, pos):.2f}")
+print(f"velocity (never measured) — Kalman estimate error {rmse(est[:, 1], vel):.2f} | finite differences of measurements {rmse(np.gradient(zs), vel):.2f}")
+plt.plot(zs[:80] - np.arange(80), ".", ms=3, label="measurements"); plt.plot(est[:80, 0] - np.arange(80), label="Kalman")
+plt.plot(pos[:80] - np.arange(80), "k--", lw=0.8, label="truth"); plt.ylabel("position − t (to show detail)"); plt.legend(fontsize=7); plt.show()
+
+%%md
+Among methods that only use the past — what a real-time tracker must do — the Kalman filter is far ahead: a trailing average lags behind a moving object (here by about 4 samples × 1 unit of speed). A centred average does even better than the Kalman filter, but only because it waits for future samples; the offline counterpart of the Kalman filter, the **Rauch–Tung–Striebel smoother**, also uses the future and would beat it. The Kalman filter also estimates the **velocity it never measured**, far better than differencing noisy positions. Extensions handle non-linear systems (extended and unscented Kalman filters, particle filters); the wider computer-vision notebook in the next batch uses one to track objects across video frames.
+
+## Pitfalls
+- **Downsampling without a low-pass filter**: aliased components are indistinguishable from real ones.
+- **FFT without a window** on real data: leakage hides weak components.
+- **Confusing zero-padding with resolution**: padding interpolates the spectrum; only a longer recording resolves closer tones.
+- **IIR filters as one high-order polynomial**: numerically fragile; use second-order sections.
+- **Causal filtering for offline analysis**: it shifts features in time; use `filtfilt` when you have the whole signal.
+- **Choosing an STFT window without thinking**: it fixes the time–frequency trade-off of everything downstream.
+- **Low-pass filtering signals with edges**: it rounds them off; consider wavelet or median methods.
+
+## Exercises
+
+**1.** A signal is sampled at 44.1 kHz. At what frequency does a 30 kHz tone appear? What about 50 kHz?
+
+**2.** Design a band-pass Butterworth filter that keeps 8–12 Hz (the EEG alpha band) at $f_s$ = 250 Hz and check its gain at 5, 10 and 20 Hz.
+
+**3.** In the Kalman example, set the process noise `q` 100× too small and 100× too large. What happens to the position error, and why?
+
+%%code
+# Exercise 1
+for f in [30_000, 50_000]: print(f"Ex 1: {f / 1000:.0f} kHz sampled at 44.1 kHz appears at {alias_frequency(f, 44_100) / 1000:.1f} kHz")
+
+# Exercise 2
+sos_bp = signal.butter(4, [8, 12], btype="bandpass", fs=250, output="sos")
+w, H = signal.sosfreqz(sos_bp, worN=4096, fs=250)
+print("Ex 2: gain " + " | ".join(f"{f0} Hz {20 * np.log10(abs(H[np.argmin(np.abs(w - f0))]) + 1e-12):6.1f} dB" for f0 in [5, 10, 20]))
+
+# Exercise 3
+for q in [0.0001, 0.01, 1.0]:
+    print(f"Ex 3: q = {q:<6}: position error {rmse(kalman_cv(zs, q=q, r=4.0)[:, 0], pos):.2f} "
+          + ("(trusts its model too much: lags when the speed changes)" if q < 0.001 else "(trusts each noisy reading too much)" if q > 0.1 else "(well tuned)"))
+
+%%md
+## Key takeaways
+- Sample above **twice the highest frequency**, or filter first; aliases can't be removed afterwards. Each bit of quantisation adds ~6 dB.
+- An **LTI system** is its impulse response; output = **convolution**, which the **FFT** turns into multiplication ($O(N\log N)$).
+- The **DFT** decomposes a signal into sinusoids; resolution is $1/\text{duration}$; **window** before transforming.
+- **FIR** filters: always stable, linear phase, many taps. **IIR**: sharp with few coefficients, stable only with poles inside the unit circle; use `filtfilt` for zero phase offline.
+- **Spectrograms** (STFT) show frequency over time, with an unavoidable time–frequency trade-off.
+- **Matched filters** detect known signals in heavy noise; **autocorrelation** finds periods.
+- **Wavelets** localise in time and frequency and denoise without blurring edges.
+- **Wiener** filters are MSE-optimal given spectra; **Kalman** filters are optimal recursive estimators for linear-Gaussian dynamics and recover unmeasured states.
+
+**Interview track:** `Signal_and_Image_Processing_Notes.md` Part 1 · next: notebook 44 (digital image processing).
