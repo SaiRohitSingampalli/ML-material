@@ -1,7 +1,7 @@
 %%md
 # 55 · Training Reasoning — Chain of Thought, RL with Verifiable Rewards, Faithfulness and Test-Time Compute
 
-> **This notebook is saved without outputs.** The code is complete and runs top to bottom on a CPU in roughly 30–45 minutes (2 cores). Results quoted in the text are labelled **[measured]** (from a development run of this code, one seed), **[reported]** (from the cited paper) or **[expected]** (the typical pattern — check it against your own run). Set `FAST = True` below for a one-minute smoke test with tiny settings (the numbers will then be meaningless).
+> **Runtime:** about 70 minutes on a 2-core CPU. Results in the text are labelled **[measured]** (this notebook's outputs, one seed) or **[reported]** (from the cited paper). Set the environment variable `NB55_FAST=1` for a one-minute smoke test with tiny settings (the numbers will then be meaningless).
 
 Notebook 31 trained a tiny GPT with SFT, DPO and GRPO to answer two-digit sums directly. Reasoning models do something more: they write a **chain of thought** (CoT) before the answer, and they are trained with **reinforcement learning on verifiable rewards** (RLVR) to make those chains lead to correct answers. This notebook builds that pipeline at toy scale:
 
@@ -9,7 +9,7 @@ Notebook 31 trained a tiny GPT with SFT, DPO and GRPO to answer two-digit sums d
 |---|---|
 | 1 | Setup: a character-level GPT and multi-number sums, direct vs chain-of-thought formats |
 | 2 | Why does a chain of thought help a fixed-depth model? (direct vs CoT, by problem length and model depth) |
-| 3 | RL with verifiable rewards: GRPO from a weak CoT model — **outcome** vs **process** rewards |
+| 3 | RL with verifiable rewards: GRPO on top of the CoT model — **outcome** vs **process** rewards |
 | 4 | Is the chain **faithful** — does the answer actually depend on it? |
 | 5 | **Test-time compute**: self-consistency (majority voting) vs pass@k |
 | 6 | **When to think**: letting the model choose between answering directly and reasoning |
@@ -147,7 +147,7 @@ print(f"({time.time() - t0:.0f} s)")
 print("CoT model on an unseen 5-term problem:", prompt(TESTS[5][0]), "→", generate(cot_model, [prompt(TESTS[5][0])], greedy=True)[0])
 
 %%md
-**[measured]** in a development run (accuracy for 2 / 3 / 4 / 5 terms):
+**[measured]** (accuracy for 2 / 3 / 4 / 5 terms):
 
 | Format | 2 | 3 | 4 | 5 (unseen) |
 |---|---|---|---|---|
@@ -156,11 +156,11 @@ print("CoT model on an unseen 5-term problem:", prompt(TESTS[5][0]), "→", gene
 
 The direct model handles two numbers and mostly three, then collapses at four: adding four numbers inside three layers is too much serial work. The CoT model keeps most of its accuracy at four terms, because every step is the same small two-number addition.
 
-Neither generalises to **five** terms, which never appeared in training. **[expected]** The CoT model usually stops after three steps or produces garbage beyond the positions it was trained on: its learned absolute position embeddings were never trained at those positions. CoT adds serial *depth*; it does not automatically give *length generalisation* (that needs relative positions such as RoPE, varied lengths in training, or curricula). Exercise 1 tests depth directly.
+Neither generalises to **five** terms, which never appeared in training. The printed example shows how the CoT model fails: its chain starts in the middle (`84=139,…`), skipping the first two numbers — it has never seen a prompt this long, and its learned absolute position embeddings have never been trained at those positions. CoT adds serial *depth*; it does not automatically give *length generalisation* (that needs relative positions such as RoPE, varied lengths in training, or curricula). Exercise 1 tests depth directly.
 
 ## 3. RL with verifiable rewards: outcome vs process rewards
 
-Reasoning models are trained with RL on problems whose answers a program can check. We start from a **weak** CoT model (only 150 demonstrations per length) and run GRPO (notebook 31 §6): sample a group of $G$ chains per problem, reward each, use $A_i = (r_i - \bar r)/\mathrm{std}(r)$ as the advantage, and add a KL penalty to the starting model. Two rewards:
+Reasoning models are trained with RL on problems whose answers a program can check. We start from the CoT model of section 2 (SFT first, then RL — the usual order, as in DeepSeek-R1's cold start) and run GRPO, on 3- and 4-term problems only (2-term ones are already solved, so every group would get the same reward and teach nothing) (notebook 31 §6): sample a group of $G$ chains per problem, reward each, use $A_i = (r_i - \bar r)/\mathrm{std}(r)$ as the advantage, and add a KL penalty to the starting model. Two rewards:
 - **outcome**: 1 if the final answer is right (what DeepSeek-R1 used — rule-based, unhackable by a learned model);
 - **process**: half for the final answer, half for the fraction of correct steps — the idea behind **process reward models** (Lightman et al., 2023), here computed exactly because we know the reference chain.
 
@@ -191,15 +191,17 @@ def grpo(init, train_problems, reward_fn, iters=RL_ITERS, G=8, P=16, beta=0.02, 
 
 outcome = lambda n, c: float(final_answer(c) == sum(n))
 process = lambda n, c: 0.5 * float(final_answer(c) == sum(n)) + 0.5 * steps_correct(n, c)
-few = [(prompt(n), cot(n)) for k in (2, 3, 4) for n in problems(k, 150 if not FAST else 20, seed=10 + k)]
-weak = sft(TinyGPT(), few, epochs=40 if not FAST else 2)
-RL_PROBLEMS = [n for k in (2, 3, 4) for n in problems(k, 3000, seed=50 + k)]
-results = {"weak CoT SFT (150 demos per length)": evaluate(weak, TESTS, "weak CoT SFT")}
+RL_PROBLEMS = [n for k in (3, 4) for n in problems(k, 3000, seed=50 + k)]
+results = {"CoT SFT (section 2)": r_cot}
 logs = {}
-for name, rf in [("GRPO, outcome reward", outcome), ("GRPO, process reward", process)]:
-    t0 = time.time(); model, logs[name] = grpo(weak, RL_PROBLEMS, rf)
-    results[name] = evaluate(model, TESTS, name); print(f"   ({time.time() - t0:.0f} s)")
-    if name.endswith("outcome reward"): rl_model = model
+
+%%code
+t0 = time.time(); rl_model, logs["GRPO, outcome reward"] = grpo(cot_model, RL_PROBLEMS, outcome)
+results["GRPO, outcome reward"] = evaluate(rl_model, TESTS, "GRPO, outcome reward"); print(f"   ({time.time() - t0:.0f} s)")
+
+%%code
+t0 = time.time(); process_model, logs["GRPO, process reward"] = grpo(cot_model, RL_PROBLEMS, process)
+results["GRPO, process reward"] = evaluate(process_model, TESTS, "GRPO, process reward"); print(f"   ({time.time() - t0:.0f} s)")
 print("\nstep accuracy | right answer with wrong steps (4 terms):")
 for name, row in results.items(): print(f"{name:>36}: {row[4][1]:.3f} | {row[4][2]:.3f}")
 fig, ax = plt.subplots(1, 2, figsize=(10, 3.2)); sm = lambda v, w=10: np.convolve(v, np.ones(w) / w, mode="valid")
@@ -209,9 +211,9 @@ for a in ax: a.set_xlabel("iteration")
 plt.tight_layout(); plt.show()
 
 %%md
-**[expected]** Both kinds of RL raise accuracy above the weak SFT model using only a checker and the model's own samples. The outcome reward can also reinforce chains with wrong steps that happen to end right; the process reward pushes step accuracy up more directly and gives a denser learning signal (partial credit) when few complete answers are right. At scale the trade-off is different: learned process reward models are expensive to label (PRM800K has 800,000 human step labels) and can be gamed, and DeepSeek-R1 reported better results with simple outcome rewards. **[reported]** Lightman et al. found process supervision solved ≈78% of a MATH test subset vs ≈72% for outcome supervision when reranking 1,860 samples per problem — process rewards shine for *search and reranking*.
+**[measured] RL didn't help here.** After 150 GRPO iterations neither reward improved on the SFT model (4 terms: 0.777 → 0.757 with the outcome reward, 0.753 with the process reward; step accuracy 0.881 → 0.868 / 0.864), and the two rewards behaved almost identically. An earlier version of this notebook started RL from a much weaker SFT model (150 demonstrations per length, ≈2–5% accurate) and fared no better: almost every group was all-wrong, so the advantages were zero — RL can't amplify an ability the model hardly ever shows. Plausible reasons for the flat result from a good SFT model: the remaining errors are arithmetic slips that a 3-layer model makes at its capacity limit, and 150 small updates with a KL penalty barely move it. RLVR works at scale because large models already solve hard problems *sometimes* and have room to learn longer, self-checking chains; reproducing its gains needs a model that can explore usefully and many more updates. The general lessons stand: outcome rewards can reinforce chains with wrong steps that happen to end right (≈6–7% of 4-term answers here), and process rewards give denser credit. At scale the trade-off is different: learned process reward models are expensive to label (PRM800K has 800,000 human step labels) and can be gamed, and DeepSeek-R1 reported better results with simple outcome rewards. **[reported]** Lightman et al. found process supervision solved ≈78% of a MATH test subset vs ≈72% for outcome supervision when reranking 1,860 samples per problem — process rewards shine for *search and reranking*.
 
-Real RLVR runs also show the response **length growing** during training as models learn to check and backtrack (DeepSeek-R1-Zero: **[reported]** AIME 2024 pass@1 from ≈16% to ≈71%, responses growing to thousands of tokens). Our chains have a fixed correct form, so the length plot should stay roughly flat.
+Real RLVR runs also show the response **length growing** during training as models learn to check and backtrack (DeepSeek-R1-Zero: **[reported]** AIME 2024 pass@1 from ≈16% to ≈71%, responses growing to thousands of tokens). Our chains have a fixed correct form, so there is nothing to lengthen.
 
 ## 4. Is the chain faithful?
 
@@ -238,7 +240,7 @@ intervene(rl_model, TESTS[3][:100] if not FAST else TESTS[3][:5])
 intervene(rl_model, TESTS[4][:100] if not FAST else TESTS[4][:5])
 
 %%md
-**[expected]** A tiny model trained on exact running sums is mostly **faithful by construction**: later steps copy the earlier results, so an off-by-one error propagates to the final answer. That is the property we want — but it is not guaranteed in large models, which can reach answers through shortcuts the chain doesn't show. **[reported]** In hint experiments (Chen et al., 2025), reasoning models that used a planted hint mentioned it in their chain only a minority of the time (≈25% for Claude 3.7 Sonnet, ≈39% for DeepSeek-R1). Treat chains as evidence to check, not as a complete account of the computation.
+**[measured]** The chain is mostly **faithful**: with the first running sum corrupted by one, the final answer followed the corruption in 92% of 3-term and 73% of 4-term problems, and almost never jumped back to the true sum (2% and 0%); the rest went wrong in other ways. A tiny model trained on exact running sums is faithful almost by construction — later steps copy earlier results. That is the property we want — but it is not guaranteed in large models, which can reach answers through shortcuts the chain doesn't show. **[reported]** In hint experiments (Chen et al., 2025), reasoning models that used a planted hint mentioned it in their chain only a minority of the time (≈25% for Claude 3.7 Sonnet, ≈39% for DeepSeek-R1). Treat chains as evidence to check, not as a complete account of the computation.
 
 ## 5. Test-time compute: majority voting vs pass@k
 
@@ -252,11 +254,11 @@ def vote_curve(model, probs, ks=(1, 4, 16), temperature=1.0):
         maj = np.mean([max(set(a[:k]), key=a[:k].count) == sum(n) for a, n in zip(answers, probs)])
         pk = np.mean([sum(n) in a[:k] for a, n in zip(answers, probs)])
         print(f"   k = {k:>2}: majority vote {maj:.3f} | pass@k {pk:.3f}")
-for name, m in [("weak CoT SFT", weak), ("GRPO, outcome reward", rl_model)]:
+for name, m in [("CoT SFT", cot_model), ("GRPO, outcome reward", rl_model)]:
     print(f"{name} on 4-term problems:"); vote_curve(m, TESTS[4][:100] if not FAST else TESTS[4][:4])
 
 %%md
-**[expected]** Majority voting helps the weak model more than the RL-trained one: RL sharpens the distribution, so samples agree more often (fewer distinct answers) and voting has less to fix. pass@k stays well above majority voting — the gap is what a verifier or reranker could recover. **[measured, notebook 31]** on two-digit sums after GRPO: pass@1 0.618, majority@16 0.660, pass@16 0.837. **[reported]** At scale, accuracy grows roughly with the logarithm of inference compute (more samples, or longer thinking — s1's "budget forcing" appends "Wait" to extend reasoning) before plateauing, and for easy and medium problems compute-optimal test-time search can beat a much larger model (Snell et al., 2024).
+**[measured]** On 4-term problems, majority voting over 16 samples lifted the SFT model from 0.69 to 0.81, but the GRPO model only from 0.68 to 0.71 — consistent with RL making samples more alike, so voting has less to correct. pass@16 reached 0.95–0.96 for both: a perfect verifier choosing among 16 samples would almost always find a right answer, far above what voting achieves. That gap is why verifiers and rerankers matter. **[measured, notebook 31]** on two-digit sums after GRPO: pass@1 0.618, majority@16 0.660, pass@16 0.837. **[reported]** At scale, accuracy grows roughly with the logarithm of inference compute (more samples, or longer thinking — s1's "budget forcing" appends "Wait" to extend reasoning) before plateauing, and for easy and medium problems compute-optimal test-time search can beat a much larger model (Snell et al., 2024).
 
 ## 6. When to think: letting the model choose
 
@@ -265,19 +267,21 @@ Reasoning costs tokens. A model that always writes a long chain wastes compute o
 %%code
 mixed = [(prompt(n), direct(n) if random.Random(i).random() < 0.5 else cot(n)) for i, n in enumerate(n for k in TRAIN for n in TRAIN[k])]
 chooser = sft(TinyGPT(), mixed)
+
+%%code
 def cot_rate(model, probs):
     comps = generate(model, [prompt(n) for n in probs], temperature=1.0)
     return np.mean(["=" in c for c in comps]), np.mean([final_answer(c) == sum(n) for n, c in zip(probs, comps)])
-efficient = lambda n, c: float(final_answer(c) == sum(n)) - 0.004 * len(c)
+efficient = lambda n, c: float(final_answer(c) == sum(n)) - 0.001 * len(c)
 chooser_rl, _ = grpo(chooser, RL_PROBLEMS, efficient)
-for name, m in [("mixed SFT", chooser), ("GRPO: correct − 0.004 × length", chooser_rl)]:
+for name, m in [("mixed SFT", chooser), ("GRPO: correct − 0.001 × length", chooser_rl)]:
     print(f"{name}:")
     for k in (2, 3, 4):
         rate, acc = cot_rate(m, TESTS[k][:200] if not FAST else TESTS[k][:4])
         print(f"   {k} terms: chooses to reason {rate:.2f} | accuracy {acc:.3f}")
 
 %%md
-**[expected]** After mixed SFT the model reasons about half the time at every length (it imitates the data). With a reward for being right and a small cost per character, RL should push it to **answer 2-term problems directly** (the direct answer is already reliable and shorter) while **keeping the chain for 4-term problems** (where direct answers are mostly wrong, so the cost of a longer chain is worth paying). Production systems do the same with length penalties, thinking budgets, "thinking on/off" modes, and routing easy queries to non-reasoning models. If your run shows a different split, look at the penalty: too large and the model stops reasoning even when it should; too small and it always reasons.
+**[measured] This didn't work as hoped, and why is instructive.** Training on a 50/50 mixture made a much worse model than either pure format (2 terms 0.255, 4 terms 0.055, versus 1.000 and 0.777 for pure CoT): with half the data per format and two output styles to learn from one prompt, this small model learned neither well. It chose to reason 43% of the time at every length. RL with a length penalty then pushed reasoning almost to zero everywhere (6%, 1%, 3%) with no change in accuracy: since its chains were barely more accurate than its direct answers, the shorter output always won. Learning *when* to think needs a model whose reasoning really is better on hard problems; the incentive then favours chains exactly where they pay. Production systems handle this with length penalties, thinking budgets, "thinking on/off" modes, and routing easy queries to non-reasoning models.
 
 ## Pitfalls
 - **Reward hacking**: any loophole in the checker (format tricks, answers in the wrong field, tests that can be special-cased) will be found.
@@ -293,7 +297,7 @@ for name, m in [("mixed SFT", chooser), ("GRPO: correct − 0.004 × length", ch
 
 **2.** Run GRPO with the outcome reward but `beta=0` and a 4× larger learning rate. Watch the training reward and the completion length; does anything break?
 
-**3.** Distillation: generate chains with the RL model on 3,000 new problems, keep only those with correct answers, and fine-tune a fresh model on them (rejection-sampling SFT). Compare with the weak SFT model.
+**3.** Distillation: generate chains with the RL model on 3,000 new problems, keep only those with correct answers, and fine-tune a fresh model on them (rejection-sampling SFT). Compare with a model trained on only 150 demonstrations per length.
 
 %%code
 # Exercise 1
@@ -302,27 +306,31 @@ for fmt, f, layers in [("direct", direct, 1), ("direct", direct, 6), ("CoT", cot
     acc = np.mean([final_answer(c) == sum(n) for n, c in zip(TESTS[4], generate(m, [prompt(n) for n in TESTS[4]], greedy=True))])
     print(f"Ex 1: {fmt}, {layers} layer(s): 4-term accuracy {acc:.3f}")
 
+%%code
 # Exercise 2
-m2, log2 = grpo(weak, RL_PROBLEMS, outcome, beta=0.0, lr=1.2e-4)
+m2, log2 = grpo(cot_model, RL_PROBLEMS, outcome, beta=0.0, lr=1.2e-4)
 print(f"Ex 2: no KL, 4× LR: final training reward {log2[-10:, 0].mean():.3f}, mean length {log2[-10:, 1].mean():.1f} characters")
-evaluate(m2, TESTS, "Ex 2 model")
+_ = evaluate(m2, TESTS, "Ex 2 model")
 
+%%code
 # Exercise 3
 new = [n for k in (2, 3, 4) for n in problems(k, 1000 if not FAST else 10, seed=200 + k)]
 comps = generate(rl_model, [prompt(n) for n in new])
 kept = [(prompt(n), c) for n, c in zip(new, comps) if final_answer(c) == sum(n) and steps_correct(n, c) == 1.0]
 print(f"Ex 3: kept {len(kept)} of {len(new)} self-generated chains (correct answer and every step correct)")
-distilled = sft(TinyGPT(), kept + few)
-evaluate(distilled, TESTS, "Ex 3: rejection-sampling SFT")
+few = [(prompt(n), cot(n)) for k in (2, 3, 4) for n in problems(k, 150 if not FAST else 20, seed=10 + k)]
+_ = evaluate(sft(TinyGPT(), list(few), epochs=40 if not FAST else 2), TESTS, "Ex 3: 150 human demos per length")
+_ = evaluate(sft(TinyGPT(), kept + few, epochs=40 if not FAST else 2), TESTS, "Ex 3: + self-generated verified chains")
 
 %%md
-**What the exercises should show [expected].** (1) More layers help the direct format somewhat, but a 1-layer CoT model can rival a much deeper direct one on 4-term sums: intermediate tokens substitute for depth. (2) Without the KL penalty and with a large learning rate, training reward may rise faster but the policy can collapse (one repeated answer, degenerate formats) — watch the length and entropy. (3) Fine-tuning on the RL model's verified chains recovers much of the RL model's accuracy in a fresh model: this is how reasoning is distilled into smaller models (DeepSeek-R1's distilled models).
+**What the exercises show [measured].** (1) Depth helps the direct format (4 terms: 1 layer 0.083, 3 layers 0.163, 6 layers 0.357) but never reaches the 3-layer CoT model's 0.777; a **1-layer** CoT model scored only 0.043 — each step must still be computed correctly, and one layer can't even do that. Chains substitute for depth only once the model can execute a single step. (2) Without the KL penalty and with a 4× learning rate, the model got *worse* (4 terms 0.630): the reference anchor was protecting it. (3) The RL model's own verified chains (2,484 of 3,000 fully correct) plus 150 human demonstrations per length trained a fresh model to 0.997 / 0.757 / 0.463, against 0.053 / 0.023 / 0.010 from the 150 demonstrations alone — self-generated, verifier-filtered data is extremely effective. This is how reasoning is distilled into smaller models (rejection-sampling SFT; DeepSeek-R1's distilled models).
 
 ## Key takeaways
 - A **chain of thought** gives a fixed-depth transformer more serial computation; it helps on multi-step problems but doesn't by itself give length generalisation.
-- **RLVR** (GRPO with checkable rewards) improves reasoning from the model's own samples; **outcome** rewards are simple and robust, **process** rewards are denser but costly and hackable.
+- **RLVR** (GRPO with checkable rewards) needs a model that already succeeds sometimes and has room to improve — here it neither helped a capacity-limited model nor rescued a very weak one; **outcome** rewards are simple and robust, **process** rewards are denser but costly and hackable.
+- **Verifier-filtered self-generated data** (rejection-sampling SFT) was the most effective lever in this notebook.
 - Chains are not automatically **faithful**; test with interventions.
 - **Test-time compute** (voting, verifiers, longer thinking) trades inference cost for accuracy; pass@k is the ceiling a verifier could reach.
-- Good reasoning models also learn **when not to think**.
+- Learning **when not to think** needs reasoning that is actually better on hard problems; otherwise a length penalty just switches reasoning off.
 
 **Interview track:** `Advanced_Topics_Notes.md` Part 9 · this is the last notebook of the course; the labs (36–37) are the capstones.

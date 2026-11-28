@@ -3,7 +3,7 @@
 Format: a line that is exactly '%%md' starts a markdown cell, '%%code' starts a code cell.
 Usage: python build.py <src_dir> <out_dir> [--execute]
 """
-import sys, pathlib, nbformat
+import os, sys, pathlib, nbformat
 from nbformat.v4 import new_notebook, new_markdown_cell, new_code_cell
 
 
@@ -31,7 +31,7 @@ def build(src, out, execute):
         from nbclient import NotebookClient
         from nbclient.exceptions import CellExecutionError
         try:
-            NotebookClient(nb, timeout=900, kernel_name="python3",
+            NotebookClient(nb, timeout=int(os.environ.get("NB_CELL_TIMEOUT", 900)), kernel_name="python3",
                            resources={"metadata": {"path": str(out.parent)}}).execute()
         except CellExecutionError:
             nbformat.write(nb, out)          # keep the partial outputs for debugging
