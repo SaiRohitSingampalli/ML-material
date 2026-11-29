@@ -16,7 +16,7 @@ def test_all_cross_references_resolve():
 
 def test_interview_prep_index_lists_every_notebook():
     index = (ROOT / "interview_prep" / "00_START_HERE.ipynb").read_text()
-    for path in sorted((ROOT / "interview_prep").glob("[0-9][0-9]_*/*.ipynb")):
+    for path in sorted((ROOT / "interview_prep").glob("[0-9][0-9]_*/*.ipynb")):  # checkpoints are one level deeper
         rel = f"{path.parent.name}/{path.name}"
         assert rel in index, f"{rel} missing from interview_prep/00_START_HERE.ipynb"
 

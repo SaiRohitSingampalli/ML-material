@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-11-29 — Equations and prices render in Jupyter
+
+### Fixed
+- **Display equations showed as raw LaTeX in Jupyter.** The former notes used GitHub's ```` ```math ```` fences, which Jupyter shows as a code block. All 49 such blocks (19 interview-prep notebooks) are now `$$ … $$`, which Jupyter renders with MathJax. Checked in JupyterLab.
+- **Prices were rendered as maths.** In Jupyter, `$3 / $15` is read as an equation. Prices in interview-prep notebooks 05.08 and 10.03 and in course notebooks 09, 10, 32 and 36 are now written `\\$3`, the only form JupyterLab displays as a literal dollar sign (checked against `\$`, `&#36;` and `<span>$</span>`, which all still became maths).
+- Tests and tools now ignore Jupyter's `.ipynb_checkpoints` folders (opening a notebook in Jupyter creates them, and they were being counted as extra copies); added a `.gitignore`.
+- The completeness test treats the two equation fences and the escaped dollar as the same content; the notes' fingerprints were re-taken in that form after the content had been verified against the originals.
+
+
 ## 2026-11-28 (later still) — Interview material moved into notebooks, organised by algorithm
 
 ### Changed

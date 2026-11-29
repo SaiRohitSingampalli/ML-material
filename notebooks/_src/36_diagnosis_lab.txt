@@ -195,7 +195,7 @@ for name, p in [("A", p_A), ("B", p_B)]:
 ---
 ## Case 6 · Better log-loss, worse decisions
 
-**Setup.** A retention team sends a discount to customers predicted to churn. A missed churner costs \$200; a discount sent to someone who'd have stayed costs \$20. A new model has better log-loss than the old one. Ship it?
+**Setup.** A retention team sends a discount to customers predicted to churn. A missed churner costs \\$200; a discount sent to someone who'd have stayed costs \\$20. A new model has better log-loss than the old one. Ship it?
 
 %%code
 n6 = 20_000; y6 = (rng.random(n6) < 0.15).astype(int); s6 = rng.normal(0, 1, n6) + 1.4 * y6

@@ -17,7 +17,7 @@ IP = ROOT / "interview_prep"
 
 def _cells(file_name, cell_type, tag=None):
     found = []
-    for path in sorted(IP.rglob("*.ipynb")):
+    for path in sorted(p for p in IP.rglob("*.ipynb") if ".ipynb_checkpoints" not in p.parts):
         for cell in json.loads(path.read_text(encoding="utf-8"))["cells"]:
             meta = cell.get("metadata", {})
             if cell["cell_type"] == cell_type and meta.get("source", {}).get("file") == file_name:

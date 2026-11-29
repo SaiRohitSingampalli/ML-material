@@ -31,7 +31,7 @@ def texts():
         yield str(p.relative_to(ROOT)), p.read_text(), None
     for p in [ROOT / "README.md", ROOT / "notebooks" / "README.md", ROOT / "COVERAGE.md"]:
         yield str(p.relative_to(ROOT)), p.read_text(), None
-    for p in sorted((ROOT / "interview_prep").rglob("*.ipynb")):
+    for p in sorted(q for q in (ROOT / "interview_prep").rglob("*.ipynb") if ".ipynb_checkpoints" not in q.parts):
         for i, cell in enumerate(json.loads(p.read_text(encoding="utf-8"))["cells"]):
             if cell["cell_type"] == "markdown":
                 own = cell.get("metadata", {}).get("source", {}).get("file")

@@ -45,11 +45,11 @@ Before touching a model, pin down three things with the people who will use it:
 | **What does a mistake cost?** | see below |
 
 **Assumed business numbers** (in a real project, you get these from the finance/retention teams):
-- Contacting a customer + discount costs **$30**.
-- A customer we keep is worth **$300** in future revenue.
+- Contacting a customer + discount costs **\\$30**.
+- A customer we keep is worth **\\$300** in future revenue.
 - If we contact someone who *would* churn, the offer saves them **40%** of the time.
 
-So contacting a true churner gains on average 0.4 × $300 − $30 = **+$90**; contacting a loyal customer wastes **−$30**. Doing nothing costs nothing (relative to today).
+So contacting a true churner gains on average 0.4 × \\$300 − \\$30 = **+\\$90**; contacting a loyal customer wastes **−\\$30**. Doing nothing costs nothing (relative to today).
 
 **Metrics.** For *ranking* customers by risk: **ROC-AUC** and **PR-AUC** (notebook 03). For the *decision*: **expected profit**. Accuracy is not useful here — the classes are imbalanced and the two kinds of mistake cost very different amounts.
 
@@ -313,7 +313,7 @@ Both models are well calibrated (points near the diagonal; ECE ≈ average gap).
 The model outputs a probability *p*. We contact a customer when *p* ≥ threshold. Two ways to choose:
 
 **(a) From the costs directly.** Contact if the expected gain is positive:
-$$ p \cdot \$90 + (1-p)\cdot(-\$30) > 0 \;\;\Longleftrightarrow\;\; p > \frac{30}{90 + 30} = 0.25 $$
+$$ p \cdot \\$90 + (1-p)\cdot(-\\$30) > 0 \;\;\Longleftrightarrow\;\; p > \frac{30}{90 + 30} = 0.25 $$
 This only works if probabilities are calibrated — which we just checked.
 
 **(b) Empirically:** sweep thresholds on the out-of-fold predictions and pick the one with the highest profit. Also handles **capacity limits** ("the team can only make 600 calls").
@@ -426,7 +426,7 @@ Retrain on a schedule or when monitoring flags a drop, and **A/B test** a new mo
 | **Data** | 6,000 customers, single snapshot; cleaning in `churn_utils.py` |
 | **Model** | tuned logistic regression inside a preprocessing pipeline (impute, scale, one-hot) |
 | **Performance** | see `models/churn_model.json`; profit beats the month-to-month rule |
-| **Decision rule** | contact if p ≥ threshold, derived from $90 gain / $30 cost |
+| **Decision rule** | contact if p ≥ threshold, derived from \\$90 gain / \\$30 cost |
 | **Limitations** | assumes the 40% save rate; snapshot data (no time split); not validated on new markets |
 
 ## Key takeaways

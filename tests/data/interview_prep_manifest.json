@@ -13,7 +13,7 @@
  },
  "Calculus_Notes.md": {
   "lines": 491,
-  "sha256": "ec473c8c71a95fee0bee74df5a1390f93080a265b8f79c7a503d1564a6375b4e"
+  "sha256": "9839a349f3b82b3e23b93d4c1da9750b4f07bf2baccd3782fb07b0023367b652"
  },
  "Computer_Vision_Notes.md": {
   "lines": 99,
@@ -25,7 +25,7 @@
  },
  "GenAI_Engineering_Notes.md": {
   "lines": 427,
-  "sha256": "9b914c6c2de66296652672f1c5e3a1c7eeff6d0c5be7ae5932e0ecdd9d2f2d14"
+  "sha256": "427127b68d7ded355bddadab18a796c48c039492abe86dbf70b9f6f2a222a303"
  },
  "Graph_Neural_Networks_Notes.md": {
   "lines": 80,
@@ -33,7 +33,7 @@
  },
  "Linear_Algebra_Notes.md": {
   "lines": 428,
-  "sha256": "ed60e0b8bcaff0e41dd06a43e33cbf817c61be4db5a0427dd80e9b2cfd2182a3"
+  "sha256": "c64931c5835235a03790244d40b4468fc54c25852394e830fbc0c4ff00f30b2f"
  },
  "ML_Interview_Notes.md": {
   "lines": 1135,
@@ -49,7 +49,7 @@
  },
  "Probability_Statistics_Notes.md": {
   "lines": 738,
-  "sha256": "6f7df437b9cf4d8a4cdbb37d52bc33afc8078a90ab90956371a296e2d8c76bae"
+  "sha256": "d64ada2c515adaaa06de074ce4aab7d30094ece5297e16755708fc89b6dc3852"
  },
  "RL_Interview_Notes.md": {
   "lines": 536,

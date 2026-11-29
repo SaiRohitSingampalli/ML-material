@@ -26,7 +26,7 @@ plt.rcParams["axes.grid"] = True; plt.rcParams["grid.alpha"] = 0.3
 %%md
 ## 1. The environment: a small shop's support system
 
-The agent works for an online shop. Customers complain about orders; the **refund policy** says damaged or lost orders up to $200 are refunded automatically, everything else is escalated to a human. The agent has five tools:
+The agent works for an online shop. Customers complain about orders; the **refund policy** says damaged or lost orders up to \\$200 are refunded automatically, everything else is escalated to a human. The agent has five tools:
 
 | Tool | Effect |
 |---|---|
@@ -474,7 +474,7 @@ for name, ctx in [("keep everything", keep_all), ("truncate to last 6", truncate
 
 ## 7. Cost and latency
 
-Agent cost is dominated by **input tokens re-read at every step**. With illustrative prices of \$3 per million input tokens and \$15 per million output tokens (check your provider's current prices), and an assumed 0.8 s of latency per model call plus 25 ms per 1,000 input tokens:
+Agent cost is dominated by **input tokens re-read at every step**. With illustrative prices of \\$3 per million input tokens and \\$15 per million output tokens (check your provider's current prices), and an assumed 0.8 s of latency per model call plus 25 ms per 1,000 input tokens:
 
 %%code
 PRICE_IN, PRICE_OUT = 3 / 1e6, 15 / 1e6

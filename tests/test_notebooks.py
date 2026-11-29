@@ -11,8 +11,8 @@ from nbclient import NotebookClient
 
 ROOT = Path(__file__).resolve().parents[1]
 COURSE = sorted((ROOT / "notebooks").glob("[0-9][0-9]_*.ipynb"))
-INTERVIEW = sorted(p for p in (ROOT / "interview_prep").rglob("*.ipynb")
-                   if any(c.cell_type == "code" for c in nbformat.read(p, as_version=4).cells))
+INTERVIEW = sorted(p for p in (ROOT / "interview_prep").rglob("*.ipynb") if ".ipynb_checkpoints" not in p.parts
+                   and any(c.cell_type == "code" for c in nbformat.read(p, as_version=4).cells))
 
 
 def _execute(path):

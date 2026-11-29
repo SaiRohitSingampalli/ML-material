@@ -206,7 +206,7 @@ PartialDependenceDisplay.from_estimator(gbm, X_train, [("tenure_months", "monthl
 plt.suptitle("Right: 2-D partial dependence (churn probability) — highest at high charges × low tenure"); plt.tight_layout(); plt.show()
 
 %%md
-⚠️ **PDP pitfall:** setting tenure to 2 months for a customer with $4,000 of total charges creates an *impossible* customer. With correlated features, PDPs average over unrealistic combinations. **ALE plots** (accumulated local effects) fix this by only comparing nearby, realistic values.
+⚠️ **PDP pitfall:** setting tenure to 2 months for a customer with \\$4,000 of total charges creates an *impossible* customer. With correlated features, PDPs average over unrealistic combinations. **ALE plots** (accumulated local effects) fix this by only comparing nearby, realistic values.
 
 ## 5. Shapley values and SHAP (local, and global by aggregation)
 
