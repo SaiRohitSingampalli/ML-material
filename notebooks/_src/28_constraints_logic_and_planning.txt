@@ -543,4 +543,4 @@ print("Ex 3: tom's grandchildren:", sorted({resolve("G", s) for s in solve([("gr
 - **STRIPS planning** describes actions declaratively; the **ignore-delete-lists** relaxation gives powerful domain-independent heuristics.
 - Modern systems combine learned components with these solvers for correctness.
 
-**Interview track:** `AI_Foundations_Notes.md` Part 6 · next: notebook 29 (normalizing flows and flow matching), the start of the GenAI track.
+**Interview track:** AI-foundations notes [Part 6](../interview_prep/08_ai_foundations/06_constraints_logic_planning.ipynb) · next: notebook 29 (normalizing flows and flow matching), the start of the GenAI track.

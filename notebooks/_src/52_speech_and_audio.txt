@@ -361,4 +361,4 @@ print(f"Ex 3: phone error rate at 10 dB SNR — clean-trained model {per_of(rec,
 - MFCCs remove pitch, not vocal-tract length; generalising across speakers and noise needs varied training data, **noise augmentation** (and sometimes **SpecAugment**), and test conditions that match deployment.
 - **ASR** with CTC handles unknown alignment; modern systems use RNN-T or attention encoder–decoders (Whisper) and self-supervised pretraining (wav2vec 2.0).
 
-**Interview track:** `Advanced_Topics_Notes.md` Part 6 · next: notebook 53 (classical methods round-up).
+**Interview track:** advanced-topics notes [Part 6](../interview_prep/09_specialised_topics/09_speech_and_audio.ipynb) · next: notebook 53 (classical methods round-up).

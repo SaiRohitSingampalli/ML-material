@@ -330,4 +330,4 @@ for T_ in [1.0, 2.0, 8.0]:
 - **Distillation** transfers a teacher's soft predictions into a small student — most useful with a large (even unlabelled) transfer set; on a handful of examples it may not help.
 - **Low-rank factorisation** and **depthwise-separable convolutions** cut parameters and FLOPs; measure real latency on the target hardware.
 
-**Interview track:** `Advanced_Topics_Notes.md` Part 5 · next: notebook 52 (speech and audio).
+**Interview track:** advanced-topics notes [Part 5](../interview_prep/04_deep_learning/10_efficiency_distributed_training_production.ipynb) · next: notebook 52 (speech and audio).

@@ -500,4 +500,4 @@ for rule in ["additive", "delta"]:
 - **Gates** (on attention outputs, decays, residual mixing) and **constrained residual streams** (mHC) are the current stability tools.
 - **RoPE** models don't extrapolate by themselves; **PI, NTK scaling and YaRN** plus a short fine-tune extend context.
 
-**Interview track:** `Advanced_Topics_Notes.md` Part 8 · next: notebook 55 (training reasoning with chains of thought).
+**Interview track:** advanced-topics notes [Part 8](../interview_prep/04_deep_learning/11_modern_attention_and_long_context.ipynb) · next: notebook 55 (training reasoning with chains of thought).

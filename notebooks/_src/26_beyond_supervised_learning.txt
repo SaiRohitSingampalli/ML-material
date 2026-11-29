@@ -475,4 +475,4 @@ for a in [0.2, 0.1, 0.01, 0.001]:
 - **Conformal prediction** wraps any model with guaranteed marginal coverage, assuming exchangeability.
 - **OOD detection** is necessary because models are confidently wrong on inputs unlike their training data.
 
-**Interview track:** `AI_Foundations_Notes.md` Part 4 · `ML_System_Design_Notes.md` (drift, monitoring) · next: notebook 27 (search and games).
+**Interview track:** AI-foundations notes [Part 4](../interview_prep/08_ai_foundations/04_few_labels_shift_uncertainty.ipynb) · [ML system-design notes](../interview_prep/07_ml_system_design/01_framework_and_cheat_sheet.ipynb) (drift, monitoring) · next: notebook 27 (search and games).

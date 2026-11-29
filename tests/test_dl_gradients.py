@@ -1,8 +1,10 @@
-"""Every hand-written backward pass in dl_from_scratch.py must pass a
+"""Every hand-written backward pass in the deep-learning code (interview_prep track 04) must pass a
 central-difference gradient check — a failure fails the test run."""
 import pytest
 
-import dl_from_scratch as D
+from conftest import load_script
+
+D = load_script("dl_from_scratch")
 
 CHECKS = D.run_gradient_checks()
 

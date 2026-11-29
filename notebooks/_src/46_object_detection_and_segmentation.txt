@@ -529,4 +529,4 @@ print(f"Ex 3: U-Net with CE + Dice loss: mIoU {m_['mIoU']:.3f}, Dice {m_['dice']
 - **U-Net**: encoder–decoder with skip connections; report **mIoU/Dice**, not pixel accuracy.
 - **Instance segmentation** separates touching objects (detect-then-mask, or centre-offset grouping); connected components can't.
 
-**Interview track:** `Computer_Vision_Notes.md` Part 2 · next: notebook 47 (OCR, pose, tracking, depth, 3-D and video).
+**Interview track:** computer-vision notes [Part 2](../interview_prep/09_specialised_topics/02_cv_detection_segmentation.ipynb) · next: notebook 47 (OCR, pose, tracking, depth, 3-D and video).

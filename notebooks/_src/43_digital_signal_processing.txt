@@ -498,4 +498,4 @@ for q in [0.0001, 0.01, 1.0]:
 - **Wavelets** localise in time and frequency and denoise without blurring edges.
 - **Wiener** filters are MSE-optimal given spectra; **Kalman** filters are optimal recursive estimators for linear-Gaussian dynamics and recover unmeasured states.
 
-**Interview track:** `Signal_and_Image_Processing_Notes.md` Part 1 · next: notebook 44 (digital image processing).
+**Interview track:** signal & image processing notes [Part 1](../interview_prep/09_specialised_topics/05_digital_signal_processing.ipynb) · next: notebook 44 (digital image processing).

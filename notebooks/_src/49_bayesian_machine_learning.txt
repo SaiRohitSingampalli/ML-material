@@ -384,4 +384,4 @@ print(f"Ex 3: exploitation only — best after 30 evaluations (median) {np.media
 - **Deep ensembles** and **MC dropout** give practical neural-network uncertainty — check calibration.
 - **Bayesian optimisation** (GP + expected improvement) finds good optima of expensive functions in few evaluations.
 
-**Interview track:** `Advanced_Topics_Notes.md` Part 2 · next: notebook 50 (trustworthy ML).
+**Interview track:** advanced-topics notes [Part 2](../interview_prep/09_specialised_topics/10_bayesian_machine_learning.ipynb) · next: notebook 50 (trustworthy ML).

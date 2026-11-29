@@ -12,8 +12,10 @@ import pytest
 from sklearn import metrics as skm
 from sklearn.preprocessing import MinMaxScaler, StandardScaler
 
-import ml_from_scratch as M
-import ml_from_scratch_part2 as M2
+from conftest import load_script
+
+M = load_script("ml_from_scratch")
+M2 = load_script("ml_from_scratch_part2")
 
 
 @pytest.mark.parametrize("X, labels", [

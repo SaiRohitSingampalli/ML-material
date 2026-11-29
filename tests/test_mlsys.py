@@ -1,5 +1,5 @@
-"""mlsys_from_scratch.py: the lessons hold, and the numbers quoted in
-ML_System_Design_Notes.md are the numbers the code actually prints."""
+"""ML system-design code (interview_prep track 07): the lessons hold, and the numbers quoted in
+the notes are the numbers the code actually prints."""
 import contextlib
 import io
 import re
@@ -7,7 +7,9 @@ from pathlib import Path
 
 import pytest
 
-import mlsys_from_scratch as S
+from conftest import load_script, notes_text
+
+S = load_script("mlsys_from_scratch")
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -81,7 +83,7 @@ def test_sample_size_formula():
 
 @pytest.mark.slow
 def test_numbers_quoted_in_notes_match_code_output():
-    notes = (ROOT / "ML_System_Design_Notes.md").read_text()
+    notes = notes_text("ML_System_Design_Notes.md")
     out = "".join(_run(k) for k in sorted(S.DEMOS))
     quoted = ["0.990", "0.876", "0.948", "26.0%", "75.4%", "23.5%", "18.7%", "84.0%",
               "0.828", "0.807", "0.344", "24.4%", "0.795", "2.27", "0.263", "0.299"]

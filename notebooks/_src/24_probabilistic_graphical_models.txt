@@ -492,4 +492,4 @@ EMIT = EMIT_saved
 - **MRFs** use undirected potentials; the Ising model denoises images.
 - **Observing ≠ intervening**: $P(B\mid A) \ne P(B \mid do(A))$.
 
-**Interview track:** `AI_Foundations_Notes.md` Part 2 · `ML_Interview_Notes.md` §6 (EM, HMMs, VI) · next: notebook 25 (learning theory).
+**Interview track:** AI-foundations notes [Part 2](../interview_prep/08_ai_foundations/02_probabilistic_graphical_models.ipynb) · [ML interview notes](../interview_prep/03_classical_ml/01_ml_overview_and_toolkit.ipynb) §6 (EM, HMMs, VI) · next: notebook 25 (learning theory).

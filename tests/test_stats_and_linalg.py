@@ -3,8 +3,10 @@ import numpy as np
 import pytest
 from scipy import stats as ss
 
-import linear_algebra_from_scratch as L
-import stats_from_scratch as S
+from conftest import load_script
+
+L = load_script("linear_algebra_from_scratch")
+S = load_script("stats_from_scratch")
 
 
 def test_welch_t_test_matches_scipy():

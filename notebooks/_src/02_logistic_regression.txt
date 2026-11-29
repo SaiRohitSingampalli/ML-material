@@ -81,7 +81,7 @@ A beautiful fact: the gradient of log-loss through a sigmoid simplifies to
 
 $$ \frac{\partial \ell}{\partial w} = (p - y)\,x, \qquad \frac{\partial \ell}{\partial b} = (p - y) $$
 
-— *prediction minus truth, times the input*. That's exactly the same form as linear regression's gradient. (The derivation: $\sigma'(z) = \sigma(z)(1-\sigma(z))$ cancels the denominators in the log-loss derivative. It's in `DL_Interview_Notes.md` §1.2.)
+— *prediction minus truth, times the input*. That's exactly the same form as linear regression's gradient. (The derivation: $\sigma'(z) = \sigma(z)(1-\sigma(z))$ cancels the denominators in the log-loss derivative. It's in deep-learning interview notes [§1.2](../interview_prep/04_deep_learning/01_backpropagation_and_autograd.ipynb).)
 
 %%code
 # 🐍 Pure Python logistic regression (works for any number of features)
@@ -301,4 +301,4 @@ print("stable: ", softmax(Z))
 %%md
 **Next:** [03 · Model Evaluation](03_model_evaluation.ipynb) — how to tell whether a model is actually good.
 
-*Going deeper / interview prep:* `ML_Interview_Notes.md` §3.3 · `DL_Interview_Notes.md` §1.2 (the sigmoid/softmax gradient cancellation) · `Probability_Statistics_Notes.md` §3.2 (maximum likelihood) · code: `ml_from_scratch.py` → `LogisticRegression`, `SoftmaxRegression`.
+*Going deeper / interview prep:* ML interview notes [§3.3](../interview_prep/03_classical_ml/07_logistic_softmax_perceptron.ipynb) · deep-learning interview notes [§1.2](../interview_prep/04_deep_learning/01_backpropagation_and_autograd.ipynb) (the sigmoid/softmax gradient cancellation) · probability & statistics notes [§3.2](../interview_prep/02_probability_and_statistics/03_estimation_mle_map_bootstrap.ipynb) (maximum likelihood) · code: [the from-scratch `ml_from_scratch` code](../interview_prep/03_classical_ml/01_ml_overview_and_toolkit.ipynb) → `LogisticRegression`, `SoftmaxRegression`.

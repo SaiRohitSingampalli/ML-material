@@ -359,4 +359,4 @@ print(f"Ex 3: quadratic-time path, 100 steps: MMD² {mmd2(euler_sample(v_sq, 150
 - The learned paths **curve** (averaging), so quality depends on the number of steps; **reflow** straightens them for few-step sampling.
 - Diffusion is flow matching with a particular Gaussian path; noise, data, velocity and score predictions are interchangeable parameterisations.
 
-**Interview track:** `GenAI_Engineering_Notes.md` Part 1 · `DL_Interview_Notes.md` (generative models) · next: notebook 30 (conditional generation, guidance, latent diffusion and DiT).
+**Interview track:** GenAI engineering notes [Part 1](../interview_prep/04_deep_learning/08_generative_models.ipynb) · [deep-learning interview notes](../interview_prep/04_deep_learning/01_backpropagation_and_autograd.ipynb) (generative models) · next: notebook 30 (conditional generation, guidance, latent diffusion and DiT).

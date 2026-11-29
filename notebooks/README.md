@@ -1,9 +1,9 @@
 # Learn ML from Scratch — Notebook Track
 
 This folder is the **learning track**. It's written for someone seeing these ideas for the first time.
-The `.md` notes and `*_from_scratch.py` files in the parent folder are the **interview track**: dense, complete and meant for revision.
+The **[interview-prep notebooks](../interview_prep/00_START_HERE.ipynb)** in the parent folder are the **interview track**: dense, complete and meant for revision, organised by algorithm.
 
-Learn a topic here first, then use the notes to go deeper and prepare for interviews.
+Learn a topic here first, then use the interview-prep notebooks to go deeper and prepare for interviews.
 Every notebook ends with links to the matching sections.
 
 ## How each notebook is built
@@ -93,7 +93,7 @@ Every concept follows the same pattern:
 | 34 | [Self-Supervised and Multimodal Learning](34_self_supervised_and_multimodal.ipynb) | linear probes · **SimCLR** and **InfoNCE** three ways · **collapse** · **masked autoencoding** · **CLIP**: zero-shot classification, prompt ensembling, retrieval · a tiny **vision–language model** · **hallucination** probes |
 | 35 | [Distributed Training](35_distributed_training.ipynb) | memory and **6ND** compute arithmetic · **ring all-reduce** from scratch · gradient accumulation · real **DistributedDataParallel** on two CPU processes · large batches and the critical batch size · **fp16/bf16** and loss scaling · **ZeRO/FSDP** · **tensor and pipeline parallelism** · activation checkpointing |
 
-**Part 8 — Applied LLM engineering.** Notebooks 38–42. They build on 16–17 and 31–33 and teach the "50 most-asked GenAI interview concepts" (indexed with one-line answers in `GenAI_Engineering_Notes.md` Part 13). No real LLM can be downloaded here, so they use tiny transformers trained in the notebook or clearly labelled simulations; the mechanisms and measurements carry over, the magnitudes do not.
+**Part 8 — Applied LLM engineering.** Notebooks 38–42. They build on 16–17 and 31–33 and teach the "50 most-asked GenAI interview concepts" (indexed with one-line answers in [interview-prep notebook 05.14](../interview_prep/05_nlp_and_llms/14_genai_engineering_overview_and_review.ipynb)). No real LLM can be downloaded here, so they use tiny transformers trained in the notebook or clearly labelled simulations; the mechanisms and measurements carry over, the magnitudes do not.
 
 | # | Notebook | You'll learn |
 |---|---|---|
@@ -168,7 +168,7 @@ You can also open them in **Google Colab**: upload the `.ipynb` file. NumPy, sci
 The course has 56 notebooks, from a dot product to LLM post-training, agents, RAG, LLMOps, knowledge graphs, signal and image processing, computer vision, deep RL, Bayesian and trustworthy ML, efficient architectures, speech, classical methods, modern attention, reasoning, and a real-data capstone. [`../COVERAGE.md`](../COVERAGE.md) shows how thoroughly each topic is covered. Some natural extensions:
 - **Real datasets:** rerun notebooks 08–11 on a public dataset (e.g. Telco churn from Kaggle) and notebooks 15–17 on MNIST/CIFAR-10 or a larger text corpus.
 - **Bigger models:** fine-tune a pretrained vision model (`torchvision`) or language model (Hugging Face `transformers`), using the transfer-learning and LoRA ideas from notebooks 15 and 17.
-- **Interview practice:** work through the `*_Interview_Notes.md` files. Every notebook links to the matching sections.
+- **Interview practice:** work through the [interview-prep notebooks](../interview_prep/00_START_HERE.ipynb). Every course notebook links to the matching ones.
 
 ## Rebuilding
 

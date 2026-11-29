@@ -376,4 +376,4 @@ print(f"Ex 3: CQL α = 10: return {evaluate(a_q):.0f} | mean max-Q {qm10:.1f} | 
 - **Offline RL** must stay close to the data (**CQL** and friends) because values of unseen actions can't be corrected.
 - RL is high-variance: several seeds, careful implementation, and a reward that means what you think.
 
-**Interview track:** `Advanced_Topics_Notes.md` Part 1 · `RL_Interview_Notes.md` Parts 5–7.
+**Interview track:** advanced-topics notes [Part 1](../interview_prep/06_reinforcement_learning/06_function_approximation_and_dqn.ipynb) · RL interview notes Parts 5–7 ([06.06](../interview_prep/06_reinforcement_learning/06_function_approximation_and_dqn.ipynb), [06.07](../interview_prep/06_reinforcement_learning/07_policy_gradients_actor_critic_ppo.ipynb), [06.08](../interview_prep/06_reinforcement_learning/08_advanced_and_applied_rl.ipynb)).

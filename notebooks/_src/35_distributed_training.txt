@@ -388,4 +388,4 @@ print(f"Ex 3: accumulated (undivided) / full-batch gradient ratio = {(g3 / full)
 - **bf16** (fp32 range) with fp32 master weights is the standard; fp16 needs **loss scaling**.
 - **ZeRO/FSDP** shard optimiser states, gradients and weights; **tensor** and **pipeline** parallelism split the computation; **checkpointing** trades compute for activation memory.
 
-**Interview track:** `GenAI_Engineering_Notes.md` Part 6 · `DL_Interview_Notes.md` (optimisation, mixed precision) · next: notebook 36 (the diagnosis lab).
+**Interview track:** GenAI engineering notes [Part 6](../interview_prep/04_deep_learning/10_efficiency_distributed_training_production.ipynb) · [deep-learning interview notes](../interview_prep/04_deep_learning/01_backpropagation_and_autograd.ipynb) (optimisation, mixed precision) · next: notebook 36 (the diagnosis lab).

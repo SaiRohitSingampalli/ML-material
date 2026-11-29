@@ -417,4 +417,4 @@ print(f"Ex 3: untrained draft: acceptance {acc:.0%}, {tc} target passes for 60 t
 - **Speculative decoding** produces identical outputs with fewer target passes.
 - Cost per token depends more on **utilisation and batching** than on the hardware price.
 
-**Interview track:** `GenAI_Engineering_Notes.md` Part 4 · `ML_System_Design_Notes.md` (serving, capacity planning) · next: notebook 34 (self-supervised and multimodal learning).
+**Interview track:** GenAI engineering notes [Part 4](../interview_prep/05_nlp_and_llms/08_llm_internals_efficiency_serving.ipynb) · [ML system-design notes](../interview_prep/07_ml_system_design/01_framework_and_cheat_sheet.ipynb) (serving, capacity planning) · next: notebook 34 (self-supervised and multimodal learning).

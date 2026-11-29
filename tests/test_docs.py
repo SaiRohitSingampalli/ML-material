@@ -1,4 +1,4 @@
-"""Documentation integrity: cross-references resolve and Contents links work."""
+"""Documentation integrity: cross-references resolve and every notebook is listed."""
 import pytest
 import re
 import subprocess
@@ -7,8 +7,6 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "tools"))
-import make_toc  # noqa: E402
 
 
 def test_all_cross_references_resolve():
@@ -16,35 +14,17 @@ def test_all_cross_references_resolve():
     assert r.returncode == 0, r.stdout[-3000:]
 
 
-def test_contents_links_point_at_real_headings():
-    for path in ROOT.glob("*_Notes.md"):
-        text = path.read_text()
-        toc = re.search(r"<!-- toc -->(.*?)<!-- /toc -->", text, re.S)
-        assert toc, f"{path.name} has no Contents list (run tools/make_toc.py)"
-        body = text.replace(toc.group(0), "")
-        seen, anchors, in_code = Counter(), set(), False
-        for line in body.splitlines():
-            if line.startswith("```"):
-                in_code = not in_code; continue
-            m = re.match(r"^#{1,6} (.+)", line)
-            if m and not in_code:
-                anchors.add(make_toc.slug(m.group(1), seen))
-        for link in re.findall(r"\]\(#([^)]+)\)", toc.group(1)):
-            assert link in anchors, f"{path.name}: dead Contents link #{link}"
+def test_interview_prep_index_lists_every_notebook():
+    index = (ROOT / "interview_prep" / "00_START_HERE.ipynb").read_text()
+    for path in sorted((ROOT / "interview_prep").glob("[0-9][0-9]_*/*.ipynb")):
+        rel = f"{path.parent.name}/{path.name}"
+        assert rel in index, f"{rel} missing from interview_prep/00_START_HERE.ipynb"
 
 
-def test_contents_lists_are_up_to_date():
-    for path in ROOT.glob("*_Notes.md"):
-        text = path.read_text()
-        current = re.search(r"<!-- toc -->\n\*\*Contents\*\*\n\n(.*?)\n<!-- /toc -->", text, re.S).group(1)
-        stripped = re.sub(r"<!-- toc -->.*?<!-- /toc -->\n*", "", text, flags=re.S)
-        assert current == make_toc.build_toc(stripped), f"{path.name}: run tools/make_toc.py"
-
-
-def test_code_files_named_in_notes_exist():
-    for path in list(ROOT.glob("*.md")) + list((ROOT / "notebooks").glob("*.md")):
-        for name in set(re.findall(r"`(\w+_from_scratch\w*\.py)`", path.read_text())):
-            assert (ROOT / name).exists(), f"{path.name} references missing {name}"
+def test_no_former_notes_or_scripts_left_behind():
+    """The notes and from-scratch scripts were moved into interview_prep/; no stray copies remain."""
+    leftovers = sorted(p.name for p in list(ROOT.glob("*_Notes.md")) + list(ROOT.glob("*_from_scratch*.py")))
+    assert not leftovers, leftovers
 
 
 def test_every_notebook_is_built_and_listed():
@@ -78,3 +58,16 @@ def test_notebook_matches_its_source(src):
     assert len(actual) == len(expected), f"{src.stem}: {len(actual)} cells in the notebook, {len(expected)} in the source"
     for i, (a, e) in enumerate(zip(actual, expected)):
         assert a == e, f"{src.stem}: cell {i} differs from the source — rebuild with build.py --execute"
+
+
+def test_links_in_course_material_resolve():
+    """README, COVERAGE and the course notebooks' text link to files that exist (e.g. the interview-prep notebooks)."""
+    import json
+    link = re.compile(r"\]\(([^)\s]+)\)")
+    docs = [(ROOT / n, (ROOT / n).read_text()) for n in ("README.md", "COVERAGE.md", "notebooks/README.md")]
+    for path in sorted((ROOT / "notebooks").glob("[0-9][0-9]_*.ipynb")):
+        cells = json.loads(path.read_text(encoding="utf-8"))["cells"]
+        docs.append((path, "\n".join("".join(c["source"]) for c in cells if c["cell_type"] == "markdown")))
+    bad = [f"{p.relative_to(ROOT)} -> {t}" for p, text in docs for t in link.findall(text)
+           if not re.match(r"^[a-z]+:", t) and not t.startswith("#") and not (p.parent / t.split("#")[0]).exists()]
+    assert not bad, "\n".join(bad[:20])

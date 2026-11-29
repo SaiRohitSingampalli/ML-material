@@ -1,5 +1,22 @@
 # Changelog
 
+## 2026-11-28 (later still) — Interview material moved into notebooks, organised by algorithm
+
+### Changed
+- All interview material is now in **`interview_prep/`: 118 Jupyter notebooks in 10 tracks** (linear algebra and calculus; probability and statistics; classical ML; deep learning; NLP, LLMs and GenAI engineering; RL; ML system design; AI foundations; specialised topics; AI system design), one per algorithm or topic, plus `00_START_HERE.ipynb`. Each notebook holds the relevant notes sections and the matching from-scratch code and demos.
+- The 15 notes files (`*_Notes.md`, ≈ 9,000 lines) and 9 from-scratch scripts (`*_from_scratch*.py`, ≈ 17,500 lines) were moved **verbatim** and then removed. Every moved cell records its original file and line; `tests/test_interview_prep.py` rebuilds each original file from the cells and checks it against a fingerprint taken before removal (ignoring blank lines, trailing spaces and link targets), so nothing was lost or altered.
+- Code that a notebook builds on is loaded from its sibling notebooks by a short setup cell (definition cells are tagged `defs`), so each notebook runs on its own; the scripts' shared utilities and cross-section dependencies were resolved automatically.
+- Links inside the notes now point to the new notebooks; old-style references (`ML_Interview_Notes.md` §3.6, `Advanced_Topics_Notes.md` Part 8) resolve through `interview_prep/reference_map.json` and the table in `00_START_HERE.ipynb`, and `tools/check_references.py` checks them.
+- Course notebooks' "Going deeper / interview prep" lines, the READMEs and COVERAGE's Notes column now link straight to the interview-prep notebooks.
+- Tests load the from-scratch code from the notebooks (`tests/conftest.py: load_script`); the slow suite executes every interview-prep notebook with code instead of the scripts. `tools/make_toc.py` (Contents lists for the notes files) was removed; the CI timeout for the slow suite was raised to 5 hours.
+
+
+## 2026-11-28 (later) — AI system design notes
+
+### Added
+- `AI_System_Design_Notes.md`: an answer framework for LLM system-design interviews; building blocks (AI gateway and routing, context assembly, prefix/exact/semantic/retrieval caches, agent memory, tools and MCP, loop control, durable execution, sandboxing and prompt-injection defence, guardrails, observability, eval-gated CI/CD, multi-tenancy); back-of-envelope cost, latency and KV-memory arithmetic; contextual retrieval, ColBERT, ColPali and query routing; tree of thought and DSPy; diffusion LLMs, on-device models and realtime voice agents; ten worked case studies; EU AI Act timeline after the 2026 digital omnibus, NIST AI RMF, ISO 42001; framework landscape; behavioural questions; rapid-fire questions. Written after comparing the course with the topics of the open-source *AI System Design Guide* (ombharatiya/ai-system-design-guide); no text was copied.
+
+
 ## 2026-11-28 — Part 13: modern attention and reasoning; RAG in production; GNN notes
 
 ### Added

@@ -279,7 +279,7 @@ plt.suptitle("First-layer feature maps: some filters respond to particular edges
 %%md
 ## 7. 🔢 Running the trained CNN with our own NumPy code
 
-To prove there's no magic inside `nn.Conv2d`, we copy the trained weights into a NumPy implementation of the forward pass and check that it gives exactly the same outputs. A multi-channel convolution is just our `conv2d_numpy` summed over input channels, plus a bias. (Training also needs the backward pass. The gradient of a convolution is itself a convolution — see `dl_from_scratch.py` for a full implementation.)
+To prove there's no magic inside `nn.Conv2d`, we copy the trained weights into a NumPy implementation of the forward pass and check that it gives exactly the same outputs. A multi-channel convolution is just our `conv2d_numpy` summed over input channels, plus a bias. (Training also needs the backward pass. The gradient of a convolution is itself a convolution — see [the from-scratch `dl_from_scratch` code](../interview_prep/04_deep_learning/01_backpropagation_and_autograd.ipynb) for a full implementation.)
 
 %%code
 def conv_layer_numpy(x, W, b, pad=1):
@@ -421,4 +421,4 @@ print("by hand: 128 × 64 × 3 × 3 + 128 =", 128 * 64 * 3 * 3 + 128, "| PyTorch
 %%md
 **Next:** [16 · Sequence Models & Transformers](16_sequence_models_and_transformers.ipynb) — RNNs, LSTMs, attention, and the architecture behind modern LLMs.
 
-*Going deeper / interview prep:* `DL_Interview_Notes.md` Part 5 (convolution maths, backward passes, the three inductive biases, architecture lineage, vision tasks beyond classification), §2.4 (BatchNorm), §4.3 (augmentation), §9.1 (transfer learning) · code: `dl_from_scratch.py` (convolution forward *and* backward from scratch).
+*Going deeper / interview prep:* deep-learning interview notes [Part 5](../interview_prep/04_deep_learning/05_convolutional_networks.ipynb) (convolution maths, backward passes, the three inductive biases, architecture lineage, vision tasks beyond classification), [§2.4](../interview_prep/04_deep_learning/02_layers_activations_initialization_normalization.ipynb) (BatchNorm), [§4.3](../interview_prep/04_deep_learning/04_regularization_and_training.ipynb) (augmentation), [§9.1](../interview_prep/04_deep_learning/09_representation_and_multimodal_learning.ipynb) (transfer learning) · code: [the from-scratch `dl_from_scratch` code](../interview_prep/04_deep_learning/01_backpropagation_and_autograd.ipynb) (convolution forward *and* backward from scratch).

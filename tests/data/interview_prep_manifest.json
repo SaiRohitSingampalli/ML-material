@@ -1,0 +1,98 @@
+{
+ "AI_Foundations_Notes.md": {
+  "lines": 241,
+  "sha256": "a7f2a8008a888a657fe9faa7ec774cd96c607e5be3a2dcf852bcf71b0c3cfb30"
+ },
+ "AI_System_Design_Notes.md": {
+  "lines": 235,
+  "sha256": "673ca1639c6171effa03c0ad0d624a9e47afd180488d2234e46ac200d58d187a"
+ },
+ "Advanced_Topics_Notes.md": {
+  "lines": 270,
+  "sha256": "bb101f45700a101baa2bc49123ca2e13c650075883ed4948776ba4ffa805a9aa"
+ },
+ "Calculus_Notes.md": {
+  "lines": 491,
+  "sha256": "ec473c8c71a95fee0bee74df5a1390f93080a265b8f79c7a503d1564a6375b4e"
+ },
+ "Computer_Vision_Notes.md": {
+  "lines": 99,
+  "sha256": "ced6d44b97537e675569861642abffa7284a866910dc2d521647e2b0db00c1e6"
+ },
+ "DL_Interview_Notes.md": {
+  "lines": 711,
+  "sha256": "bc700d2b19ef7a232cd438bd59010658325be8cecdfeae8df0a842976c1385e6"
+ },
+ "GenAI_Engineering_Notes.md": {
+  "lines": 427,
+  "sha256": "9b914c6c2de66296652672f1c5e3a1c7eeff6d0c5be7ae5932e0ecdd9d2f2d14"
+ },
+ "Graph_Neural_Networks_Notes.md": {
+  "lines": 80,
+  "sha256": "f38f362322668d150f6515d6cb3c7f93d039381030c8958bd8c8128580ca74dd"
+ },
+ "Linear_Algebra_Notes.md": {
+  "lines": 428,
+  "sha256": "ed60e0b8bcaff0e41dd06a43e33cbf817c61be4db5a0427dd80e9b2cfd2182a3"
+ },
+ "ML_Interview_Notes.md": {
+  "lines": 1135,
+  "sha256": "6c68b191e40a71d635a7715f39527c102f7bbcca2174b7566b4c475cf9e8c18e"
+ },
+ "ML_System_Design_Notes.md": {
+  "lines": 549,
+  "sha256": "1c478a8335afa9b9d16ddbd00886532f1ddadfa1b026992ae3a07a9d89a5bdb7"
+ },
+ "NLP_LLM_Interview_Notes.md": {
+  "lines": 603,
+  "sha256": "26bd0f9bacfa5e4053145ef09b8a97ca1366d2617c875ac076368eac1c26999f"
+ },
+ "Probability_Statistics_Notes.md": {
+  "lines": 738,
+  "sha256": "6f7df437b9cf4d8a4cdbb37d52bc33afc8078a90ab90956371a296e2d8c76bae"
+ },
+ "RL_Interview_Notes.md": {
+  "lines": 536,
+  "sha256": "937656983928c55c2dd98cbe46a27e51adb8c2e91546815b94e658bd41d19ef4"
+ },
+ "Signal_and_Image_Processing_Notes.md": {
+  "lines": 103,
+  "sha256": "66e3853a58e67bf7d213bed48b104947e42d6842fbba4cc31badc70a44ffaa30"
+ },
+ "calculus_from_scratch.py": {
+  "lines": 733,
+  "sha256": "7293f7c9b8cb0a96fef2eef3c5bf82ed0ac03b03dff362dd6272941042620271"
+ },
+ "dl_from_scratch.py": {
+  "lines": 2092,
+  "sha256": "62e0a159e01922420d681b76929d45f8ec32e771373ff8810e679e79f64aa779"
+ },
+ "linear_algebra_from_scratch.py": {
+  "lines": 769,
+  "sha256": "2d298a32fc8cbf7ad5c4640ff910aecb6194d476b047e3b0df6f6229dee0f76b"
+ },
+ "ml_from_scratch.py": {
+  "lines": 1894,
+  "sha256": "9834c5e04ade3c92c4195775531810e883a31988723e2cfc070770e9fe0ab005"
+ },
+ "ml_from_scratch_part2.py": {
+  "lines": 2026,
+  "sha256": "71de44214f144413abdd15343f8d8d4da8d692881c58272da6264fc5243ba55e"
+ },
+ "mlsys_from_scratch.py": {
+  "lines": 765,
+  "sha256": "4c6ac21651d7b89f5bcbe67045f04a78befb2e13bc05f2d7c96040e33a17b6ea"
+ },
+ "nlp_from_scratch.py": {
+  "lines": 1821,
+  "sha256": "4f8cf430fee245c92738e9c63a968b654853a97c08d45d1da81609fa288e8f47"
+ },
+ "rl_from_scratch.py": {
+  "lines": 1670,
+  "sha256": "104438d318889d56de4a34ed15104a8e764e149abdf981e982b88bd6db9c8b0b"
+ },
+ "stats_from_scratch.py": {
+  "lines": 1473,
+  "sha256": "9739bab6b044fd91f24ed49d4304a4c4ca40c7c42190a097659b6d5563bed5c8"
+ }
+}

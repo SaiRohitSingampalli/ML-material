@@ -404,4 +404,4 @@ for b in [20, 50, 500]:
 - **Continual learning**: sequential training forgets; **replay** is the strong baseline; **EWC** helps most with separate heads.
 - **Calibration**: measure ECE; **temperature scaling** fixes over-confidence without changing accuracy.
 
-**Interview track:** `Advanced_Topics_Notes.md` Part 3 · next batch: efficient architectures, speech and audio, classical methods.
+**Interview track:** advanced-topics notes [Part 3](../interview_prep/09_specialised_topics/11_trustworthy_ml.ipynb) · next batch: efficient architectures, speech and audio, classical methods.

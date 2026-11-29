@@ -354,7 +354,7 @@ LIME and SHAP broadly agree on the top drivers. LIME is fast and intuitive but *
 
 ## 7. Pitfalls — read this before presenting explanations
 
-1. **Explanations describe the *model*, not the world.** "Electronic check → higher churn" doesn't mean switching a customer's payment method will keep them. That's a **causal** question — it needs experiments (A/B tests) or causal inference (see `Probability_Statistics_Notes.md` Part 10).
+1. **Explanations describe the *model*, not the world.** "Electronic check → higher churn" doesn't mean switching a customer's payment method will keep them. That's a **causal** question — it needs experiments (A/B tests) or causal inference (see probability & statistics notes [Part 10](../interview_prep/02_probability_and_statistics/10_causal_inference.ipynb)).
 2. **Correlated features** split or swap credit (Section 3) and make PDPs evaluate impossible data points (Section 4).
 3. **A bad model has meaningful-looking explanations.** Check performance first.
 4. **Base value matters.** SHAP values are relative to the background/average prediction; change the background and the numbers change.
@@ -420,4 +420,4 @@ print("together:", round(group_importance(gbm, X_test, y_test, ["tenure_months",
 %%md
 **Next:** [11 · Gradient Boosting in Practice](11_gradient_boosting_in_practice.ipynb) — XGBoost, LightGBM and CatBoost, and the settings that matter.
 
-*Going deeper / interview prep:* `ML_Interview_Notes.md` §2.8 (interpretability) · `Probability_Statistics_Notes.md` Part 10 (causal inference — why explanations aren't causes) · `ML_System_Design_Notes.md` Part 6 (responsible ML) · code: `ml_from_scratch_part2.py` → `permutation_importance`.
+*Going deeper / interview prep:* ML interview notes [§2.8](../interview_prep/03_classical_ml/04_feature_engineering_interpretability.ipynb) (interpretability) · probability & statistics notes [Part 10](../interview_prep/02_probability_and_statistics/10_causal_inference.ipynb) (causal inference — why explanations aren't causes) · ML system-design notes [Part 6](../interview_prep/07_ml_system_design/07_responsible_ml_and_case_studies.ipynb) (responsible ML) · code: [the from-scratch `ml_from_scratch_part2` code](../interview_prep/03_classical_ml/20_optimizers_from_scratch.ipynb) → `permutation_importance`.
